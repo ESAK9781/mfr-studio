@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyDownEvent, Render, SharedString, Window, actions, div, hsla, prelude::*, px,
+    KeyDownEvent, Render, SharedString, Window, actions, div, prelude::*, px,
 };
 use mfr_core::MfrDocument;
 use mfr_export::{
@@ -28,7 +28,7 @@ use mfr_sign::{
     default_provider, sign_pdf_bytes,
 };
 
-use crate::theme::Theme;
+use crate::theme::{Theme, render_footer_hint, render_keycap};
 
 actions!(mfr, [OpenExport]);
 
@@ -539,19 +539,24 @@ impl ExportSignModal {
         let base = div()
             .id(id)
             .px_3()
-            .py_1()
-            .rounded_sm()
+            .py(px(5.0))
+            .rounded_md()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .child(label.into());
         if !enabled {
-            return base.text_color(t.text_muted).bg(t.bg_elevated).opacity(0.5);
+            return base
+                .text_color(t.text_muted)
+                .bg(t.bg_panel)
+                .border_1()
+                .border_color(t.border_subtle())
+                .opacity(0.5);
         }
         if primary {
             base.bg(t.accent)
-                .text_color(t.bg_app)
+                .text_color(t.on_accent)
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
+                .hover(|s| s.opacity(0.9))
         } else {
             base.bg(t.bg_elevated)
                 .text_color(t.text_primary)
@@ -567,29 +572,67 @@ impl ExportSignModal {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(5.0))
             .children(ExportTarget::ALL.into_iter().map(|target| {
                 let selected = self.target == target;
                 div()
                     .id(SharedString::from(format!("export-{}", target.label())))
                     .px_3()
-                    .py_2()
-                    .rounded_sm()
+                    .py(px(9.0))
+                    .rounded_md()
                     .border_1()
-                    .border_color(if selected { t.accent } else { t.border })
-                    .bg(if selected { t.bg_hover } else { t.bg_elevated })
+                    .border_color(if selected {
+                        t.accent_border()
+                    } else {
+                        t.border_subtle()
+                    })
+                    .bg(if selected { t.accent_soft() } else { t.bg_panel })
                     .cursor_pointer()
-                    .hover(move |s| s.bg(t.bg_hover))
+                    .hover(move |s| {
+                        if selected {
+                            s
+                        } else {
+                            s.bg(t.bg_hover)
+                        }
+                    })
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if selected { t.accent } else { t.text_primary })
-                            .child(target.label()),
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if selected { t.accent } else { t.text_primary })
+                                    .child(target.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(target.description()),
+                            ),
                     )
-                    .child(div().text_xs().text_color(t.text_muted).child(target.description()))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.border })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |dot| {
+                                dot.child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent))
+                            }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.select_target(target, cx)))
             }))
     }
@@ -610,16 +653,16 @@ impl ExportSignModal {
         Some(
             div()
                 .p_3()
-                .rounded_sm()
+                .rounded_md()
                 .border_1()
-                .border_color(t.error)
-                .bg(t.bg_elevated)
+                .border_color(t.error_border())
+                .bg(t.error_soft())
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.error)
                         .child(headline),
@@ -636,6 +679,7 @@ impl ExportSignModal {
                     div()
                         .flex()
                         .gap_2()
+                        .pt(px(2.0))
                         .child(
                             self.button("auto-fix", "Auto-Fix Errors", true, !self.busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.auto_fix(cx))),
@@ -657,16 +701,16 @@ impl ExportSignModal {
         let t = self.theme;
         let mut panel = div()
             .p_3()
-            .rounded_sm()
+            .rounded_md()
             .border_1()
-            .border_color(t.border)
+            .border_color(t.border_subtle())
             .bg(t.bg_panel)
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_muted)
                     .child(format!("SMART CARD · {}", self.provider.name())),
@@ -692,15 +736,20 @@ impl ExportSignModal {
                 let selected = i == self.selected_cert;
                 div()
                     .id(SharedString::from(format!("cert-{i}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .px_3()
+                    .py(px(6.0))
+                    .rounded_md()
                     .border_1()
-                    .border_color(if selected { t.accent } else { t.border })
-                    .bg(if selected { t.bg_hover } else { t.bg_elevated })
+                    .border_color(if selected {
+                        t.accent_border()
+                    } else {
+                        t.border_subtle()
+                    })
+                    .bg(if selected { t.accent_soft() } else { t.bg_elevated })
                     .cursor_pointer()
                     .flex()
                     .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
                             .text_xs()
@@ -741,19 +790,29 @@ impl ExportSignModal {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().text_color(t.text_muted).child("Smart card PIN"))
                     .child(
                         div()
-                            .h(px(28.0))
-                            .px_2()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child("SMART CARD PIN"),
+                    )
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .px(px(10.0))
                             .flex()
                             .items_center()
-                            .rounded_sm()
+                            .rounded_md()
                             .border_1()
                             .border_color(t.accent)
-                            .bg(t.bg_elevated)
+                            .bg(t.bg_input)
                             .text_sm()
-                            .text_color(t.text_primary)
+                            .text_color(if masked.is_empty() {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            })
                             .child(if masked.is_empty() {
                                 "Type your PIN, then press Enter".to_string()
                             } else {
@@ -810,51 +869,82 @@ impl Render for ExportSignModal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .bg(t.backdrop())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key_down(event, cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
             .child(
                 div()
+                    .id("export-modal-dialog")
                     .w(px(540.0))
                     .max_h(px(720.0))
-                    .p_4()
-                    .rounded_md()
+                    .rounded_lg()
                     .border_1()
-                    .border_color(t.border)
-                    .bg(t.bg_panel)
+                    .border_color(t.border_strong())
+                    .bg(t.bg_elevated)
+                    .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Header bar
                     .child(
                         div()
+                            .px_4()
+                            .py(px(10.0))
+                            .bg(t.bg_panel)
+                            .border_b_1()
+                            .border_color(t.border_subtle())
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child("Export"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Export & Sign"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_faint())
+                                            .child("AFH 33-337"),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("export-close")
-                                    .px_2()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                                    .child("Esc")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                                    .child(render_keycap("Esc", t)),
                             ),
                     )
-                    .children(self.render_lint_banner(cx))
-                    .child(self.render_formats(cx))
-                    .when(self.target.is_signed(), |el| el.child(self.render_cac_panel(cx)))
+                    // Body
                     .child(
                         div()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(self.render_lint_banner(cx))
+                            .child(self.render_formats(cx))
+                            .when(self.target.is_signed(), |el| el.child(self.render_cac_panel(cx))),
+                    )
+                    // Footer bar
+                    .child(
+                        div()
+                            .px_4()
+                            .py(px(10.0))
+                            .bg(t.bg_panel)
+                            .border_t_1()
+                            .border_color(t.border_subtle())
                             .flex()
                             .items_center()
                             .justify_between()
@@ -862,14 +952,21 @@ impl Render for ExportSignModal {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
                                     .when_some(status, |el, (color, message)| {
-                                        el.text_color(color).child(message)
+                                        el.text_xs().text_color(color).child(message)
+                                    })
+                                    .when(self.status.is_none(), |el| {
+                                        el.child(render_footer_hint("↵", action_label, t))
+                                            .child(render_footer_hint("Esc", "Close", t))
                                     }),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         self.button("export-cancel", "Close", false, !self.busy)
