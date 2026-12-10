@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use chrono::Utc;
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, Subscription, Window, actions, div,
-    prelude::*, px,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
 };
 use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates,
@@ -18,7 +20,10 @@ use crate::diagnostics::{
     DiagnosticsAction, DiagnosticsDrawerState, render_diagnostics_drawer,
 };
 use crate::modals::export_sign::{ExportModalEvent, ExportSignModal, OpenExport};
-use crate::modals::palette::{PaletteAction, PaletteState, render_command_palette};
+use crate::modals::palette::{
+    PaletteAction, PaletteState, build_mcp_config_json, render_command_palette,
+    resolve_mcp_binary_path,
+};
 use crate::modals::people::{
     InsertTarget, PeopleModal, PeopleModalEvent, apply_person_to_document,
     has_unsaved_signature_person, person_draft_from_signature, rank_and_filter_people,
@@ -34,6 +39,7 @@ actions!(
     mfr_workspace,
     [
         OpenCommandPalette,
+        OpenRecentLibrary,
         OpenTemplateGallery,
         OpenPeopleModal,
         ToggleDiagnosticsDrawer,
@@ -43,11 +49,185 @@ actions!(
     ]
 );
 
+/// Debounce interval for background auto-save after local edits.
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Polling interval for SQLite `PRAGMA data_version` live MCP sync.
+const MCP_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
 /// Currently active modal overlay in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     CommandPalette,
+    RecentLibrary,
     TemplateGallery,
+}
+
+/// Interactive state for the `Cmd/Ctrl+O` Recent MFRs instant search switcher.
+#[derive(Debug, Default, Clone)]
+pub struct LibraryModalState {
+    pub query: String,
+    pub selected_index: usize,
+}
+
+impl LibraryModalState {
+    pub fn reset(&mut self) {
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.query.push_str(&filtered);
+            self.selected_index = 0;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.query.pop();
+        self.selected_index = 0;
+    }
+
+    pub fn move_selection(&mut self, delta: isize, total: usize) {
+        if total == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let current = self.selected_index.min(total - 1) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.selected_index = next;
+    }
+}
+
+/// Outcome of a `PRAGMA data_version` external sync poll against SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalSyncOutcome {
+    /// `PRAGMA data_version` has not changed since the last check.
+    Unchanged,
+    /// External writer updated the currently open document and it was reloaded live.
+    UpdatedActiveDocument,
+    /// External writer updated the currently open document, but local unsaved edits were preserved.
+    PreservedLocalEdits,
+    /// External writer changed other documents, personnel, or templates; sidebar/caches refreshed.
+    RefreshedLibraryOnly,
+}
+
+/// Selects the initial document on startup:
+/// 1. Crash-recovery autosave snapshot (if any),
+/// 2. Most recently saved document in the library, or
+/// 3. A fresh default-author-prefilled MFR (saved into the store if available).
+pub fn startup_document(
+    store: Option<&LocalStore>,
+    default_author: Option<&PersonRecord>,
+) -> MfrDocument {
+    if let Some(s) = store {
+        if let Ok(Some(autosaved)) = s.load_latest_autosave() {
+            return autosaved;
+        }
+        if let Ok(docs) = s.list_documents()
+            && let Some(latest) = docs.into_iter().next()
+        {
+            return latest;
+        }
+    }
+    let doc = instantiate_builtin_with_author("mfr-meeting", default_author);
+    if let Some(s) = store {
+        let _ = s.save_document(&doc);
+    }
+    doc
+}
+
+/// Creates a new independent copy of `source` with a fresh UUID and `" (Copy)"` subject suffix.
+pub fn duplicate_document(source: &MfrDocument) -> MfrDocument {
+    let now = Utc::now();
+    let mut copy = source.clone();
+    copy.id = Uuid::new_v4();
+    copy.created_at = now;
+    copy.updated_at = now;
+    let base = copy.subject.trim();
+    copy.subject = if base.is_empty() {
+        "Untitled MFR (Copy)".to_string()
+    } else {
+        format!("{base} (Copy)")
+    };
+    copy
+}
+
+/// Searches documents via SQLite FTS5 when a store is available, falling back to in-memory
+/// case-insensitive substring matching.
+pub fn search_library_documents(
+    store: Option<&LocalStore>,
+    cached: &[MfrDocument],
+    query: &str,
+) -> Vec<MfrDocument> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return cached.to_vec();
+    }
+    if let Some(s) = store
+        && let Ok(found) = s.search_documents(trimmed)
+    {
+        return found;
+    }
+    let q = trimmed.to_lowercase();
+    cached
+        .iter()
+        .filter(|doc| {
+            doc.subject.to_lowercase().contains(&q)
+                || doc
+                    .memorandum_for
+                    .iter()
+                    .any(|m| m.to_lowercase().contains(&q))
+                || doc
+                    .paragraphs
+                    .iter()
+                    .any(|p| p.text.to_lowercase().contains(&q))
+                || doc.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Polls SQLite `PRAGMA data_version` and synchronizes external changes (e.g. from `mfr-mcp`)
+/// into the workspace without clobbering active unsaved edits.
+pub fn sync_from_store(
+    store: &LocalStore,
+    last_data_version: &mut i64,
+    active_doc: &mut MfrDocument,
+    doc_dirty: bool,
+    recent_documents: &mut Vec<MfrDocument>,
+    cached_people: &mut Vec<PersonRecord>,
+    custom_templates: &mut Vec<CustomTemplate>,
+) -> ExternalSyncOutcome {
+    let Ok(version) = store.data_version() else {
+        return ExternalSyncOutcome::Unchanged;
+    };
+    if version == *last_data_version {
+        return ExternalSyncOutcome::Unchanged;
+    }
+    *last_data_version = version;
+
+    if let Ok(docs) = store.list_documents() {
+        *recent_documents = docs;
+    }
+    if let Ok(people) = store.list_personnel() {
+        *cached_people = people;
+    }
+    if let Ok(templates) = store.list_custom_templates() {
+        *custom_templates = templates;
+    }
+
+    if let Ok(Some(external_doc)) = store.get_document(active_doc.id)
+        && external_doc != *active_doc
+    {
+        if doc_dirty {
+            return ExternalSyncOutcome::PreservedLocalEdits;
+        }
+        *active_doc = external_doc;
+        return ExternalSyncOutcome::UpdatedActiveDocument;
+    }
+
+    ExternalSyncOutcome::RefreshedLibraryOnly
 }
 
 /// Root minimalist GPUI workspace view.
@@ -57,6 +237,7 @@ pub struct WorkspaceView {
     pub show_preview: bool,
     pub show_diagnostics: bool,
     pub document: MfrDocument,
+    pub recent_documents: Vec<MfrDocument>,
     pub cached_people: Vec<PersonRecord>,
     pub custom_templates: Vec<CustomTemplate>,
     pub store: Option<LocalStore>,
@@ -68,6 +249,7 @@ pub struct WorkspaceView {
     pub highlighted_target: Option<DiagnosticTarget>,
     pub active_modal: Option<ActiveModal>,
     pub palette_state: PaletteState,
+    pub library_state: LibraryModalState,
     pub template_gallery_state: TemplateGalleryState,
     pub preview: PreviewState,
     /// Editor field the structured editor should focus (set by preview clicks).
@@ -78,6 +260,15 @@ pub struct WorkspaceView {
     people_modal: Option<Entity<PeopleModal>>,
     _people_modal_sub: Option<Subscription>,
     people_status: Option<String>,
+    /// Persistence / auto-save / live MCP sync state.
+    doc_dirty: bool,
+    local_edit_seq: u64,
+    scheduled_edit_seq: u64,
+    autosave_task: Option<Task<()>>,
+    _sync_poll_task: Option<Task<()>>,
+    _window_activation_sub: Option<Subscription>,
+    last_data_version: i64,
+    save_status: Option<String>,
     /// Center structured editor pane (Tasker 11).
     pub editor: Entity<EditorPane>,
 }
@@ -129,12 +320,41 @@ impl WorkspaceView {
             .iter()
             .find(|p| p.is_default_author)
             .or_else(|| cached_people.first());
-        let document = instantiate_builtin_with_author("mfr-meeting", default_author);
+        let document = startup_document(store.as_ref(), default_author);
+        let recent_documents = store
+            .as_ref()
+            .and_then(|s| s.list_documents().ok())
+            .unwrap_or_else(|| vec![document.clone()]);
+        let last_data_version = store
+            .as_ref()
+            .and_then(|s| s.data_version().ok())
+            .unwrap_or(0);
         let rendered = layout_document(&document);
         let layout = rendered.metrics.clone();
         let diagnostics = lint_document(&document, &layout);
         let workspace = cx.weak_entity();
         let editor = cx.new(|cx| EditorPane::new(workspace, window, cx));
+
+        // Live MCP sync: poll SQLite `PRAGMA data_version` every 1.5s in the background
+        // and immediately on window activation/focus.
+        let sync_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(MCP_SYNC_POLL_INTERVAL).await;
+                let keep_running = this
+                    .update(cx, |ws, cx| {
+                        ws.poll_external_sync(cx);
+                    })
+                    .is_ok();
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
+        let window_activation_sub = Some(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.poll_external_sync(cx);
+            }
+        }));
 
         Self {
             theme: Theme::dark(),
@@ -142,6 +362,7 @@ impl WorkspaceView {
             show_preview: true,
             show_diagnostics: false,
             document,
+            recent_documents,
             cached_people,
             custom_templates,
             store,
@@ -153,6 +374,7 @@ impl WorkspaceView {
             highlighted_target: None,
             active_modal: None,
             palette_state: PaletteState::default(),
+            library_state: LibraryModalState::default(),
             template_gallery_state: TemplateGalleryState::default(),
             preview: PreviewState::default(),
             focused_field: None,
@@ -162,6 +384,14 @@ impl WorkspaceView {
             people_modal: None,
             _people_modal_sub: None,
             people_status: None,
+            doc_dirty: false,
+            local_edit_seq: 0,
+            scheduled_edit_seq: 0,
+            autosave_task: None,
+            _sync_poll_task: sync_poll_task,
+            _window_activation_sub: window_activation_sub,
+            last_data_version,
+            save_status: Some("Saved".into()),
         }
     }
 
@@ -321,9 +551,226 @@ impl WorkspaceView {
     }
 
     pub fn recompute(&mut self) {
+        self.recompute_clean();
+        self.doc_dirty = true;
+        self.local_edit_seq = self.local_edit_seq.wrapping_add(1);
+        self.save_status = Some("Saving...".into());
+    }
+
+    /// Recomputes layout & lint without marking the active document dirty (used after
+    /// loading from disk or applying an external MCP sync update).
+    fn recompute_clean(&mut self) {
         self.rendered = layout_document(&self.document);
         self.layout = self.rendered.metrics.clone();
         self.diagnostics = lint_document(&self.document, &self.layout);
+    }
+
+    /// Schedules a debounced 500ms auto-save using GPUI's native background timer.
+    /// Calling this again within 500ms cancels the previous pending timer.
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // Persist a lightweight crash-recovery snapshot immediately? No — keep keystrokes
+        // <8ms by deferring SQLite writes to the 500ms debounce timer.
+        let generation = self.local_edit_seq;
+        self.autosave_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.local_edit_seq == generation {
+                    ws.flush_save_now();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Immediately persists the active document to `LocalStore` and refreshes the library list.
+    pub fn flush_save_now(&mut self) {
+        self.autosave_task = None;
+        if let Some(store) = &self.store {
+            if store.save_document(&self.document).is_ok() {
+                let _ = store.clear_autosave(self.document.id);
+                self.doc_dirty = false;
+                self.save_status = Some("Saved".into());
+                if let Ok(docs) = store.list_documents() {
+                    self.recent_documents = docs;
+                }
+            }
+        } else {
+            self.doc_dirty = false;
+            self.save_status = Some("Saved (memory)".into());
+        }
+    }
+
+    /// Refreshes cached library documents from `LocalStore`.
+    pub fn refresh_recent_documents(&mut self) {
+        if let Some(store) = &self.store
+            && let Ok(docs) = store.list_documents()
+        {
+            self.recent_documents = docs;
+        }
+    }
+
+    /// Polls SQLite `PRAGMA data_version` and merges external MCP changes live without
+    /// clobbering active unsaved keystrokes.
+    pub fn poll_external_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let outcome = sync_from_store(
+            store,
+            &mut self.last_data_version,
+            &mut self.document,
+            self.doc_dirty,
+            &mut self.recent_documents,
+            &mut self.cached_people,
+            &mut self.custom_templates,
+        );
+        match outcome {
+            ExternalSyncOutcome::Unchanged => {}
+            ExternalSyncOutcome::UpdatedActiveDocument => {
+                self.recompute_clean();
+                self.save_status = Some("Synced from MCP".into());
+                self.sync_people_modal(cx);
+                cx.notify();
+            }
+            ExternalSyncOutcome::PreservedLocalEdits => {
+                self.save_status = Some("MCP update deferred (unsaved local edits)".into());
+                self.sync_people_modal(cx);
+                cx.notify();
+            }
+            ExternalSyncOutcome::RefreshedLibraryOnly => {
+                self.save_status = Some("Library synced from MCP".into());
+                self.sync_people_modal(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens an existing document from the library, flushing any unsaved edits first.
+    pub fn open_recent_document(&mut self, id: Uuid) {
+        if self.document.id == id {
+            self.active_modal = None;
+            return;
+        }
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        let loaded = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get_document(id).ok().flatten())
+            .or_else(|| self.recent_documents.iter().find(|d| d.id == id).cloned());
+        if let Some(doc) = loaded {
+            self.document = doc;
+            self.highlighted_target = None;
+            self.doc_dirty = false;
+            self.autosave_task = None;
+            self.scheduled_edit_seq = self.local_edit_seq;
+            self.save_status = Some("Saved".into());
+            self.recompute_clean();
+        }
+        self.active_modal = None;
+    }
+
+    /// Creates a duplicate of the specified document (or active doc), saves it, and opens it.
+    pub fn duplicate_recent_document(&mut self, id: Uuid) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        let source = if self.document.id == id {
+            Some(self.document.clone())
+        } else {
+            self.store
+                .as_ref()
+                .and_then(|s| s.get_document(id).ok().flatten())
+                .or_else(|| self.recent_documents.iter().find(|d| d.id == id).cloned())
+        };
+        let Some(src) = source else {
+            return;
+        };
+        let copy = duplicate_document(&src);
+        if let Some(store) = &self.store {
+            let _ = store.save_document(&copy);
+        }
+        self.document = copy;
+        self.highlighted_target = None;
+        self.doc_dirty = false;
+        self.autosave_task = None;
+        self.scheduled_edit_seq = self.local_edit_seq;
+        self.save_status = Some("Duplicated & saved".into());
+        self.recompute_clean();
+        self.refresh_recent_documents();
+    }
+
+    /// Deletes a document from the library. If it was the active document, switches to the
+    /// next most recent document or creates a fresh default-author MFR.
+    pub fn delete_recent_document(&mut self, id: Uuid) {
+        if let Some(store) = &self.store {
+            let _ = store.delete_document(id);
+        }
+        self.recent_documents.retain(|d| d.id != id);
+        if self.document.id == id {
+            self.doc_dirty = false;
+            self.autosave_task = None;
+            if let Some(next) = self.recent_documents.first().cloned() {
+                self.document = next;
+            } else {
+                let author = self.default_author().cloned();
+                let fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+                if let Some(store) = &self.store {
+                    let _ = store.save_document(&fresh);
+                }
+                self.document = fresh;
+                self.refresh_recent_documents();
+            }
+            self.highlighted_target = None;
+            self.scheduled_edit_seq = self.local_edit_seq;
+            self.save_status = Some("Deleted".into());
+            self.recompute_clean();
+        }
+    }
+
+    /// Creates a new blank MFR pre-filled with the default author and persists it immediately.
+    pub fn create_new_document(&mut self) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        let author = self.default_author().cloned();
+        let fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+        if let Some(store) = &self.store {
+            let _ = store.save_document(&fresh);
+        }
+        self.document = fresh;
+        self.highlighted_target = None;
+        self.doc_dirty = false;
+        self.autosave_task = None;
+        self.scheduled_edit_seq = self.local_edit_seq;
+        self.save_status = Some("Saved".into());
+        self.recompute_clean();
+        self.refresh_recent_documents();
+    }
+
+    pub fn open_recent_library(&mut self) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        self.refresh_recent_documents();
+        self.library_state.reset();
+        self.active_modal = Some(ActiveModal::RecentLibrary);
+    }
+
+    fn copy_mcp_config(&mut self, cx: &mut Context<Self>) {
+        let binary_path = resolve_mcp_binary_path();
+        let json = build_mcp_config_json(&binary_path);
+        cx.write_to_clipboard(ClipboardItem::new_string(json));
+        self.save_status = Some("Copied MCP config JSON to clipboard".into());
+    }
+
+    fn filtered_library_documents(&self) -> Vec<MfrDocument> {
+        search_library_documents(
+            self.store.as_ref(),
+            &self.recent_documents,
+            &self.library_state.query,
+        )
     }
 
     /// Preview click-to-focus hook: records the field the structured editor should focus.
@@ -333,20 +780,28 @@ impl WorkspaceView {
     }
 
     pub fn load_template(&mut self, template_id: &str) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
         let author = self.default_author().cloned();
         self.document = instantiate_builtin_with_author(template_id, author.as_ref());
         self.highlighted_target = None;
         self.recompute();
+        self.flush_save_now();
     }
 
     pub fn load_custom_template(&mut self, id: Uuid) {
         let Some(tpl) = self.custom_templates.iter().find(|t| t.id == id).cloned() else {
             return;
         };
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
         let author = self.default_author().cloned();
         self.document = instantiate_custom_with_author(&tpl, author.as_ref());
         self.highlighted_target = None;
         self.recompute();
+        self.flush_save_now();
     }
 
     pub fn refresh_custom_templates(&mut self) {
@@ -414,9 +869,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn execute_palette_action(&mut self, action: PaletteAction) {
+    fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
         self.active_modal = None;
         match action {
+            PaletteAction::OpenRecentLibrary => {
+                self.open_recent_library();
+                return;
+            }
             PaletteAction::OpenTemplateGallery => {
                 self.open_template_gallery();
                 return;
@@ -427,6 +886,10 @@ impl WorkspaceView {
             }
             PaletteAction::LoadBuiltinTemplate(id) => {
                 self.load_template(&id);
+                return;
+            }
+            PaletteAction::CopyMcpConfig => {
+                self.copy_mcp_config(cx);
                 return;
             }
             PaletteAction::SetDocumentKind(kind) => {
@@ -600,6 +1063,10 @@ impl WorkspaceView {
                         let total = self.palette_state.filtered_commands().len();
                         self.palette_state.move_selection(-1, total);
                     }
+                    ActiveModal::RecentLibrary => {
+                        let total = self.filtered_library_documents().len();
+                        self.library_state.move_selection(-1, total);
+                    }
                     ActiveModal::TemplateGallery => {
                         if self.template_gallery_state.mode == TemplateGalleryMode::Browse {
                             let total = self
@@ -618,6 +1085,10 @@ impl WorkspaceView {
                         let total = self.palette_state.filtered_commands().len();
                         self.palette_state.move_selection(1, total);
                     }
+                    ActiveModal::RecentLibrary => {
+                        let total = self.filtered_library_documents().len();
+                        self.library_state.move_selection(1, total);
+                    }
                     ActiveModal::TemplateGallery => {
                         if self.template_gallery_state.mode == TemplateGalleryMode::Browse {
                             let total = self
@@ -634,7 +1105,18 @@ impl WorkspaceView {
                 match modal {
                     ActiveModal::CommandPalette => {
                         if let Some(action) = self.palette_state.selected_action() {
-                            self.execute_palette_action(action);
+                            self.execute_palette_action(action, cx);
+                        }
+                    }
+                    ActiveModal::RecentLibrary => {
+                        let docs = self.filtered_library_documents();
+                        if let Some(doc) = docs.get(
+                            self.library_state
+                                .selected_index
+                                .min(docs.len().saturating_sub(1)),
+                        ) {
+                            let id = doc.id;
+                            self.open_recent_document(id);
                         }
                     }
                     ActiveModal::TemplateGallery => match self.template_gallery_state.mode {
@@ -668,6 +1150,7 @@ impl WorkspaceView {
             "backspace" => {
                 match modal {
                     ActiveModal::CommandPalette => self.palette_state.backspace(),
+                    ActiveModal::RecentLibrary => self.library_state.backspace(),
                     ActiveModal::TemplateGallery => self.template_gallery_state.backspace(),
                 }
                 cx.notify();
@@ -678,6 +1161,7 @@ impl WorkspaceView {
                 {
                     match modal {
                         ActiveModal::CommandPalette => self.palette_state.push_str(text),
+                        ActiveModal::RecentLibrary => self.library_state.push_str(text),
                         ActiveModal::TemplateGallery => self.template_gallery_state.push_str(text),
                     }
                     cx.notify();
@@ -840,17 +1324,192 @@ impl WorkspaceView {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let templates = builtin_templates();
+        let active_id = self.document.id;
 
         div()
-            .w(px(230.0))
+            .id("workspace-sidebar")
+            .w(px(236.0))
             .h_full()
             .bg(t.bg_panel)
             .border_r_1()
             .border_color(t.border)
             .p_3()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_4()
+            // Recent MFRs Library section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("RECENT MFRS"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("sidebar-new-mfr")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(t.bg_elevated)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_xs()
+                                            .text_color(t.accent)
+                                            .hover(move |s| s.bg(t.bg_hover))
+                                            .cursor_pointer()
+                                            .child("+ New")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.create_new_document();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-search-library")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(t.bg_elevated)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                            .cursor_pointer()
+                                            .child("⌘O")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_recent_library();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(self.recent_documents.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("No saved MFRs yet."),
+                        )
+                    })
+                    .children(self.recent_documents.iter().take(8).map(|doc| {
+                        let id = doc.id;
+                        let is_active = id == active_id;
+                        let title = if doc.subject.trim().is_empty() {
+                            "Untitled MFR".to_string()
+                        } else {
+                            doc.subject.clone()
+                        };
+                        let subtitle = format!(
+                            "{} · {}",
+                            doc.formatted_date(),
+                            doc.kind.display_name()
+                        );
+                        div()
+                            .id(SharedString::from(format!("recent-doc-{id}")))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_sm()
+                            .bg(if is_active { t.bg_hover } else { t.bg_panel })
+                            .border_l_2()
+                            .border_color(if is_active { t.accent } else { t.bg_panel })
+                            .hover(move |s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_recent_document(id);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(t.text_primary)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("dup-doc-{id}")))
+                                                    .px(px(4.0))
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .hover(move |s| {
+                                                        s.bg(t.bg_elevated).text_color(t.accent)
+                                                    })
+                                                    .child("Dup")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.duplicate_recent_document(id);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("del-doc-{id}")))
+                                                    .px(px(4.0))
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .hover(move |s| {
+                                                        s.bg(t.bg_elevated).text_color(t.error)
+                                                    })
+                                                    .child("×")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.delete_recent_document(id);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child(subtitle),
+                            )
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -999,6 +1658,269 @@ impl WorkspaceView {
             )
     }
 
+    fn render_recent_library_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let docs = self.filtered_library_documents();
+        let selected = self
+            .library_state
+            .selected_index
+            .min(docs.len().saturating_sub(1));
+        let active_id = self.document.id;
+        let query_is_empty = self.library_state.query.is_empty();
+        let query_display = if query_is_empty {
+            "Search MFRs by subject, body, recipient, or tag...".to_string()
+        } else {
+            self.library_state.query.clone()
+        };
+
+        div()
+            .id("library-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000088))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(72.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_modal = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("library-dialog")
+                    .w(px(620.0))
+                    .max_h(px(480.0))
+                    .bg(t.bg_elevated)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded_md()
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.accent)
+                                            .child("LIBRARY"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if query_is_empty {
+                                                t.text_muted
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .child(query_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .bg(t.bg_panel)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child("ESC"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("library-list")
+                            .flex_1()
+                            .max_h(px(350.0))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(docs.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py_6()
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child("No matching MFRs."),
+                                )
+                            })
+                            .children(docs.into_iter().enumerate().map(|(idx, doc)| {
+                                let id = doc.id;
+                                let is_selected = idx == selected;
+                                let is_active = id == active_id;
+                                let title = if doc.subject.trim().is_empty() {
+                                    "Untitled MFR".to_string()
+                                } else {
+                                    doc.subject.clone()
+                                };
+                                let meta = format!(
+                                    "{} · {} · {} words",
+                                    doc.kind.display_name(),
+                                    doc.formatted_date(),
+                                    doc.word_count()
+                                );
+                                div()
+                                    .id(SharedString::from(format!("library-item-{id}")))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if is_selected {
+                                        t.bg_hover
+                                    } else {
+                                        t.bg_elevated
+                                    })
+                                    .hover(move |s| s.bg(t.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_recent_document(id);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_selected {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(t.text_primary)
+                                                            .child(title),
+                                                    )
+                                                    .when(is_active, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(4.0))
+                                                                .rounded_sm()
+                                                                .bg(t.bg_panel)
+                                                                .border_1()
+                                                                .border_color(t.accent)
+                                                                .text_xs()
+                                                                .text_color(t.accent)
+                                                                .child("Open"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child(meta),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "library-dup-{id}"
+                                                    )))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_sm()
+                                                    .bg(t.bg_panel)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .hover(move |s| s.text_color(t.accent))
+                                                    .child("Duplicate")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.duplicate_recent_document(id);
+                                                            this.active_modal = None;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "library-del-{id}"
+                                                    )))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_sm()
+                                                    .bg(t.bg_panel)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .hover(move |s| s.text_color(t.error))
+                                                    .child("Delete")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.delete_recent_document(id);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .bg(t.bg_panel)
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("Up/Down Navigate  ·  Enter Open  ·  Esc Close")
+                            .child("Cmd/Ctrl+O"),
+                    ),
+            )
+    }
+
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let summary = lint_summary(&self.diagnostics);
@@ -1038,6 +1960,13 @@ impl WorkspaceView {
                         self.layout.page_count,
                         self.layout.font_size_pt as u32
                     ))
+                    .when_some(self.save_status.as_ref(), |el, msg| {
+                        el.child(
+                            div()
+                                .text_color(if self.doc_dirty { t.warning } else { t.text_muted })
+                                .child(msg.clone()),
+                        )
+                    })
                     .when_some(self.people_status.as_ref(), |el, msg| {
                         el.child(div().text_color(t.accent).child(msg.clone()))
                     }),
@@ -1063,6 +1992,11 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scheduled_edit_seq != self.local_edit_seq {
+            self.scheduled_edit_seq = self.local_edit_seq;
+            self.schedule_autosave(cx);
+        }
+
         let t = self.theme;
         let active_modal = self.active_modal;
 
@@ -1097,6 +2031,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OpenExport, window, cx| this.open_export(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
                 this.open_command_palette();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentLibrary, _, cx| {
+                this.open_recent_library();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenTemplateGallery, _, cx| {
@@ -1158,11 +2096,14 @@ impl Render for WorkspaceView {
                         cx.notify();
                     },
                     |this, action, cx| {
-                        this.execute_palette_action(action);
+                        this.execute_palette_action(action, cx);
                         cx.notify();
                     },
                     cx,
                 ))
+            })
+            .when(active_modal == Some(ActiveModal::RecentLibrary), |el| {
+                el.child(self.render_recent_library_modal(cx))
             })
             .when(active_modal == Some(ActiveModal::TemplateGallery), |el| {
                 el.child(render_template_gallery(
@@ -1184,5 +2125,181 @@ impl Render for WorkspaceView {
 impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfr_core::Paragraph;
+
+    fn sample_author() -> PersonRecord {
+        PersonRecord {
+            id: Uuid::new_v4(),
+            first_name: "Jordan".into(),
+            middle_initial: Some("A".into()),
+            last_name: "Vance".into(),
+            suffix: None,
+            rank: Rank::Maj,
+            branch: Branch::USAF,
+            credentials: None,
+            duty_title: "Squadron Commander".into(),
+            org_symbol: "20 CS/CC".into(),
+            org_name: Some("20TH COMMUNICATIONS SQUADRON".into()),
+            street_address: None,
+            city_state_zip: None,
+            dsn_phone: Some("555-1234".into()),
+            comm_phone: None,
+            email: Some("jordan.vance@us.af.mil".into()),
+            is_default_author: true,
+            use_count: 1,
+            last_used_at: Some(Utc::now()),
+        }
+    }
+
+    #[test]
+    fn startup_document_prefills_default_author_and_recovers_autosave() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let author = sample_author();
+
+        // Empty store -> fresh doc with default author pre-filled and persisted.
+        let initial = startup_document(Some(&store), Some(&author));
+        assert!(
+            initial
+                .signature
+                .as_ref()
+                .is_some_and(|s| s.name_line.contains("JORDAN A. VANCE"))
+        );
+        assert_eq!(store.list_documents().unwrap().len(), 1);
+
+        // Saving a newer document makes startup open the most recent saved MFR.
+        let mut newer = MfrDocument::new_mfr("Quarterly Training Plan");
+        newer.paragraphs = vec![Paragraph::new(0, "Complete annual training by Friday.")];
+        store.save_document(&newer).unwrap();
+        let reopened = startup_document(Some(&store), Some(&author));
+        assert_eq!(reopened.id, newer.id);
+
+        // An unsaved crash-recovery autosave takes precedence on startup.
+        let mut recovered = newer.clone();
+        recovered.subject = "Quarterly Training Plan (Recovered)".into();
+        store.save_autosave(&recovered).unwrap();
+        let from_autosave = startup_document(Some(&store), Some(&author));
+        assert_eq!(from_autosave.subject, "Quarterly Training Plan (Recovered)");
+    }
+
+    #[test]
+    fn duplicate_and_search_library_documents_work() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let mut doc = MfrDocument::new_mfr("Fuel Conservation Policy");
+        doc.paragraphs = vec![Paragraph::new(0, "Reduce idle time on flightline vehicles.")];
+        store.save_document(&doc).unwrap();
+
+        let copy = duplicate_document(&doc);
+        assert_ne!(copy.id, doc.id);
+        assert_eq!(copy.subject, "Fuel Conservation Policy (Copy)");
+        store.save_document(&copy).unwrap();
+
+        let cached = store.list_documents().unwrap();
+        assert_eq!(cached.len(), 2);
+
+        let hits = search_library_documents(Some(&store), &cached, "flightline");
+        assert_eq!(hits.len(), 2);
+
+        // Fallback search without store
+        let fallback_hits = search_library_documents(None, &cached, "Copy");
+        assert_eq!(fallback_hits.len(), 1);
+        assert_eq!(fallback_hits[0].id, copy.id);
+    }
+
+    #[test]
+    fn live_mcp_sync_updates_clean_doc_and_preserves_dirty_edits() {
+        let dir = std::env::temp_dir().join(format!("mfr-app-mcp-sync-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.db");
+
+        let app_store = LocalStore::open_path(&db_path).unwrap();
+        let mcp_store = LocalStore::open_path(&db_path).unwrap();
+
+        let mut active_doc = MfrDocument::new_mfr("Initial Subject");
+        app_store.save_document(&active_doc).unwrap();
+
+        let mut last_ver = app_store.data_version().unwrap();
+        let mut recent = app_store.list_documents().unwrap();
+        let mut people = app_store.list_personnel().unwrap();
+        let mut templates = app_store.list_custom_templates().unwrap();
+
+        // No external write -> Unchanged.
+        assert_eq!(
+            sync_from_store(
+                &app_store,
+                &mut last_ver,
+                &mut active_doc,
+                false,
+                &mut recent,
+                &mut people,
+                &mut templates,
+            ),
+            ExternalSyncOutcome::Unchanged
+        );
+
+        // External MCP agent edits the active document + adds a new person -> live reload when clean.
+        let mut mcp_edited = active_doc.clone();
+        mcp_edited.subject = "Updated by MCP Agent".into();
+        mcp_store.save_document(&mcp_edited).unwrap();
+        mcp_store.upsert_person(&sample_author()).unwrap();
+
+        assert_eq!(
+            sync_from_store(
+                &app_store,
+                &mut last_ver,
+                &mut active_doc,
+                false,
+                &mut recent,
+                &mut people,
+                &mut templates,
+            ),
+            ExternalSyncOutcome::UpdatedActiveDocument
+        );
+        assert_eq!(active_doc.subject, "Updated by MCP Agent");
+        assert_eq!(people.len(), 1);
+
+        // External MCP agent edits again while user has unsaved local edits -> NEVER clobber!
+        active_doc.subject = "User Typing In Progress".into();
+        let mut mcp_second = mcp_edited.clone();
+        mcp_second.subject = "Conflicting MCP Write".into();
+        mcp_store.save_document(&mcp_second).unwrap();
+
+        assert_eq!(
+            sync_from_store(
+                &app_store,
+                &mut last_ver,
+                &mut active_doc,
+                true,
+                &mut recent,
+                &mut people,
+                &mut templates,
+            ),
+            ExternalSyncOutcome::PreservedLocalEdits
+        );
+        assert_eq!(active_doc.subject, "User Typing In Progress");
+
+        // External MCP agent creates a brand new document -> appears in recent_documents.
+        let mcp_new = MfrDocument::new_mfr("New MCP Draft");
+        mcp_store.save_document(&mcp_new).unwrap();
+        assert_eq!(
+            sync_from_store(
+                &app_store,
+                &mut last_ver,
+                &mut active_doc,
+                true,
+                &mut recent,
+                &mut people,
+                &mut templates,
+            ),
+            ExternalSyncOutcome::PreservedLocalEdits
+        );
+        assert!(recent.iter().any(|d| d.id == mcp_new.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

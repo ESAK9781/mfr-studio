@@ -7,9 +7,11 @@ use crate::theme::Theme;
 /// Executable action dispatched by the Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
+    OpenRecentLibrary,
     OpenTemplateGallery,
     SaveAsTemplate,
     LoadBuiltinTemplate(String),
+    CopyMcpConfig,
     SetDocumentKind(DocumentKind),
     SetLetterheadMode(LetterheadMode),
     ToggleSeal,
@@ -90,6 +92,22 @@ impl PaletteState {
 /// Builds the full catalog of Command Palette actions.
 pub fn command_catalog() -> Vec<PaletteCommand> {
     let mut cmds = vec![
+        PaletteCommand {
+            id: "open-recent-library".into(),
+            title: "Open Recent MFRs / Search Library...".into(),
+            category: "Library",
+            shortcut: Some("Cmd/Ctrl+O"),
+            keywords: "open recent library search documents switch mfr".into(),
+            action: PaletteAction::OpenRecentLibrary,
+        },
+        PaletteCommand {
+            id: "copy-mcp-config".into(),
+            title: "Copy MCP Config".into(),
+            category: "MCP",
+            shortcut: None,
+            keywords: "copy mcp config model context protocol json claude cursor t3 agent server".into(),
+            action: PaletteAction::CopyMcpConfig,
+        },
         PaletteCommand {
             id: "template-gallery".into(),
             title: "New Document from Template...".into(),
@@ -328,6 +346,56 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
     }
 
     cmds
+}
+
+/// Resolves the path to the local `mfr-mcp` binary, preferring a sibling of the running
+/// `mfr-app` executable (e.g. inside `MFR Studio.app/Contents/MacOS/mfr-mcp` or
+/// `target/{debug,release}/mfr-mcp`) and falling back to `"mfr-mcp"` on `PATH`.
+pub fn resolve_mcp_binary_path() -> String {
+    let binary_name = if cfg!(target_os = "windows") {
+        "mfr-mcp.exe"
+    } else {
+        "mfr-mcp"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(binary_name);
+        if sibling.exists() {
+            return sibling.to_string_lossy().into_owned();
+        }
+        // Inside an `.app` bundle or cargo target dir, suggest the sibling path even if
+        // `mfr-mcp` hasn't been built yet so the user knows where it will live.
+        let dir_str = dir.to_string_lossy();
+        if dir_str.contains(".app/Contents/MacOS")
+            || dir_str.ends_with("/target/release")
+            || dir_str.ends_with("/target/debug")
+        {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    binary_name.to_string()
+}
+
+/// Builds a ready-to-paste JSON MCP server configuration block pointing at `binary_path`.
+///
+/// Hand-formatted with proper JSON string escaping so `mfr-app` requires zero extra crates.
+pub fn build_mcp_config_json(binary_path: &str) -> String {
+    let mut escaped = String::with_capacity(binary_path.len());
+    for ch in binary_path.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"mfr-studio\": {{\n      \"command\": \"{escaped}\",\n      \"args\": []\n    }}\n  }}\n}}"
+    )
 }
 
 /// Hand-written case-insensitive fuzzy subsequence scorer (zero external dependencies).
@@ -689,5 +757,22 @@ mod tests {
         assert_eq!(state.query, "dia");
         state.reset();
         assert!(state.query.is_empty());
+    }
+
+    #[test]
+    fn copy_mcp_config_command_and_json_output() {
+        let results = filter_commands("copy mcp", command_catalog());
+        assert!(!results.is_empty());
+        assert_eq!(results[0].action, PaletteAction::CopyMcpConfig);
+
+        let json = build_mcp_config_json("/Applications/MFR Studio.app/Contents/MacOS/mfr-mcp");
+        assert!(json.contains("\"mcpServers\""));
+        assert!(json.contains("\"mfr-studio\""));
+        assert!(json.contains("/Applications/MFR Studio.app/Contents/MacOS/mfr-mcp"));
+        assert!(json.contains("\"args\": []"));
+
+        // Verify Windows backslash escaping produces valid JSON.
+        let win_json = build_mcp_config_json(r#"C:\Tools\mfr-mcp.exe"#);
+        assert!(win_json.contains(r#"C:\\Tools\\mfr-mcp.exe"#));
     }
 }
