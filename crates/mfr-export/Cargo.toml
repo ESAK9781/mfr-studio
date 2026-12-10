@@ -1,0 +1,10 @@
+[package]
+name = "mfr-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mfr-core.workspace = true
+mfr-layout.workspace = true
+thiserror.workspace = true

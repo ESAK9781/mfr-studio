@@ -1,0 +1,10 @@
+[package]
+name = "mfr-sign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

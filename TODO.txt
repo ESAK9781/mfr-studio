@@ -1,0 +1,267 @@
+================================================================================
+MFR STUDIO — INDEXED AGENT TASKER LIST (TODO.txt)
+================================================================================
+Read AGENTS.md and SPEC.md before starting any tasker.
+Each tasker is indexed [01]..[17] so you can assign a worktree agent by number
+(e.g., "Complete Tasker 01 from TODO.txt").
+
+EXECUTION WAVES:
+  Wave 1 (Run in parallel now):    01, 02, 03, 04, 05, 06, 07
+  Wave 2 (After Wave 1 merges):    08, 09, 10
+  Wave 3 (After Wave 2 merges):    11, 12, 13, 14, 15
+  Wave 4 (After Wave 3 merges):    16, 17
+
+MINIMAL DEPENDENCY POLICY:
+  Prefer std, use default-features = false, never add tokio / gpui-component /
+  rfd / printpdf / image codecs. Run `cargo test --workspace` with 0 warnings.
+================================================================================
+
+--------------------------------------------------------------------------------
+WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
+--------------------------------------------------------------------------------
+
+[ ] TASKER 01 | Wave 1 | Crate: crates/mfr-layout/
+    Title: Full AFH 33-337 Layout & Pagination Engine
+    Deps:  None
+    Scope: ONLY modify crates/mfr-layout/. Zero new external crates.
+    Goal:
+      - Implement deterministic US Letter (612 x 792 pt) layout engine returning
+        RenderedDocument { pages: Vec<RenderedPage>, metrics: LayoutMetrics }.
+      - Compute exact element coordinates in points:
+        * Letterhead on Page 1 only (0.625" top 12pt line 1, 3pt below 10.5pt line 2, optional seal).
+        * Date at 1.75" from top, flush right.
+        * Dynamic margins (>=20 lines: 1.0", 10-19: 1.25", 1-9: 1.5") or strict 1.0".
+        * 7-level paragraph label alignment (1., a., (1), (a), underlined 1, underlined a, [1])
+          with ALL continuation lines (line 2+) wrapping flush left.
+        * Continuation pages: plain bond, page number 0.5" from top flush right starting
+          at page 2 (never page 1), text starting 4 lines below page number.
+        * Widow/orphan protection: >=2 lines/page, avoid splitting <4-line paragraphs,
+          NEVER orphan signature block alone on a continuation page (auto-scale 12->11->10pt).
+        * Attachments overflow: emit "# Attachments (listed on next page)" + separate page.
+        * Export exact SignatureRect coordinates (primary 4.5" right + optional junior left).
+      - Keep compute_layout_metrics(&MfrDocument) backward-compatible.
+      - Add thorough unit tests for all rules above.
+
+[ ] TASKER 02 | Wave 1 | Crate: crates/mfr-lint/
+    Title: Complete Tongue & Quill Linter & Auto-Fix Engine
+    Deps:  None
+    Scope: ONLY modify crates/mfr-lint/ (DO NOT create/edit src/style.rs — reserved for Tasker 07).
+           Zero new external crates.
+    Goal:
+      - Implement all structural/formatting rules in SPEC.md Section 3:
+        * TNQ-HDR-001..006 (MFR omits FROM:, Title Case SUBJECT:, military date consistency,
+          multiple names in SUBJECT:, FROM: city/state/ZIP spacing, HQ with MAJCOM CC/CV).
+        * TNQ-BODY-001..004 (single-paragraph numbering, orphan subparagraph a. without b.,
+          depth > 7, missing contact info in final paragraph of Official Memorandums).
+        * TNQ-SIG-001..005 (spell out Colonel/General ranks, orphan signature block,
+          forbidden phrases "for"/"in the absence of"/"Acting Commander", >3 lines or
+          academic/legal degrees PhD/JD/MBA, Authority Line misuse).
+        * TNQ-ATCH-001..002 (vague "as stated"/"a/s" wording, unreferenced attachments).
+      - Implement FixAction + apply_fix() for all auto-fixable rules, plus
+        apply_all_safe_fixes() and lint_summary().
+      - Ensure < 1ms execution on a 5-page MFR. Add unit tests for every rule & auto-fix.
+
+[ ] TASKER 03 | Wave 1 | Crate: crates/mfr-store/
+    Title: SQLite Personnel Cache, Document Library & Custom Templates
+    Deps:  None
+    Scope: ONLY modify crates/mfr-store/. Zero new external crates.
+    Goal:
+      - Add versioned SQLite migrations (PRAGMA user_version):
+        * FTS5 virtual table (documents_fts) indexing subject, body text, memorandum_for,
+          and tags + search_documents(query).
+        * Full Personnel Cache CRUD: upsert_person, get_person, delete_person,
+          get_default_author, set_default_author (atomic transaction), record_person_use
+          (frecency), export_personnel_json, import_personnel_json.
+        * custom_templates table: save_custom_template, list_custom_templates, delete_custom_template.
+        * autosave_snapshots table: save_autosave, load_latest_autosave, clear_autosave.
+      - Add comprehensive in-memory SQLite unit tests.
+
+[ ] TASKER 04 | Wave 1 | Crate: crates/mfr-core/
+    Title: Core Document Helpers, .mfr.json Schema & Outline Operations
+    Deps:  None
+    Scope: ONLY modify crates/mfr-core/. Only existing workspace deps (may use serde_json).
+    Goal:
+      - Add versioned MfrFileEnvelope { schema_version: u32, document: MfrDocument }
+        with to_json_pretty() / from_json().
+      - Add panic-free outline methods on MfrDocument: insert_paragraph_after,
+        indent_paragraph (clamped <=6 and <=prev.depth+1), outdent_paragraph,
+        delete_paragraph (keeps >=1), move_paragraph_up/down.
+      - Add set_document_kind(new_kind, author) auto-updating FROM:, memorandum_for,
+        and 2-line vs 3-line signature block.
+      - Add order_dual_signatures(a, b) -> (junior_left, senior_right).
+      - Add expand_template_variables ({{TODAY}}, {{AUTHOR_NAME}}, {{AUTHOR_ORG}},
+        {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}) and add_indorsement().
+      - Add thorough unit tests.
+
+[ ] TASKER 05 | Wave 1 | Crate: crates/mfr-export/
+    Title: Markdown & Plain-Text Exporters + Smart Clipboard Formatter
+    Deps:  None
+    Scope: ONLY modify crates/mfr-export/ (src/markdown.rs, src/plaintext.rs, src/lib.rs).
+           Leave Pdf and Docx stubs untouched (Taskers 08 & 09). Zero new external crates.
+    Goal:
+      - Full PlainTextExporter supporting all 6 DocumentKind variants (including
+        ExplanatoryNote, CompactNote, InTurnMemo, IndorsementMemo), 78-column flush-left
+        wrapping, References, Authority Line, single/dual SignatureBlock, //SIGNED//,
+        Attachments, cc:, DISTRIBUTION:, and AFD.
+      - Clean structured MarkdownExporter.
+      - export_clipboard_text() optimized for pasting into email/Word.
+      - Golden/snapshot unit tests for all variants.
+
+[ ] TASKER 06 | Wave 1 | Crate: crates/mfr-sign/
+    Title: Smart Card / CAC Hardware Discovery & Signing Backends
+    Deps:  None
+    Scope: ONLY modify crates/mfr-sign/ (src/macos.rs, src/windows.rs, src/pkcs11.rs,
+           src/mock.rs, src/lib.rs). Leave sign_pdf_bytes() stub for Tasker 10.
+    Goal:
+      - Implement SmartCardProvider for:
+        * macOS (#[cfg(target_os = "macos")]): Security.framework / CryptoTokenKit.
+        * Windows (#[cfg(target_os = "windows")]): CryptoAPI / CNG.
+        * Cross-platform PKCS#11 (feature-gated, OpenSC / ActivClient).
+        * default_provider() selecting the native OS backend.
+      - Filter certs to valid non-expired Digital Signature certs (KeyUsage digitalSignature
+        or nonRepudiation; exclude PIV Auth & Email Encryption).
+      - Zeroize PIN strings immediately via zeroize::Zeroizing<String>.
+      - Add MockSmartCardProvider (cfg(any(test, feature = "mock"))) with ephemeral test keypair.
+      - Add unit tests for filtering, mock signing, and parse_dod_cn.
+
+[ ] TASKER 07 | Wave 1 | Crate: crates/mfr-lint/src/style.rs
+    Title: Military-Aware Spell Check & Style Checker
+    Deps:  None
+    Scope: Create crates/mfr-lint/src/style.rs and add minimal hook in src/lib.rs.
+           Zero new external crates.
+    Goal:
+      - TNQ-STYLE-001: Flag weak modifiers (very, extremely, really, basically) and
+        passive voice heuristics (AFH 33-337 p. 162).
+      - TNQ-STYLE-002: Flag unexpanded acronyms on first use with built-in USAF/DoD
+        whitelist (USAF, DoD, MFR, AFI, AFMAN, OPR, MAJCOM, TDY, DSN, CAC, CUI, etc.).
+      - TNQ-STYLE-003: AFH 33-337 p. 190 confusables (affect/effect, ensure/insure,
+        principal/principle, advise/advice, stationary/stationery, duplicate words).
+      - Unit tests verifying zero false positives on USAF ranks and office symbols.
+
+--------------------------------------------------------------------------------
+WAVE 2 — PRECISION PDF/DOCX EXPORTERS & CMS/PKCS#7 PDF SIGNING (AFTER WAVE 1)
+--------------------------------------------------------------------------------
+
+[ ] TASKER 08 | Wave 2 | Crate: crates/mfr-export/src/pdf.rs
+    Title: Pixel-Accurate AFH 33-337 PDF Exporter
+    Deps:  Tasker 01
+    Scope: Create crates/mfr-export/src/pdf.rs and wire ExportFormat::Pdf in src/lib.rs.
+           Add ONLY pdf-writer = "0.15" (no printpdf/azul/typst/image).
+    Goal:
+      - Render RenderedDocument from mfr-layout to valid PDF 1.7 bytes using Type1
+        standard fonts (Times-Roman, Times-Bold, Times-Italic, Helvetica-Bold).
+      - Exact US Letter geometry, Page 1 letterhead, continuation page numbers (0.5" top
+        right starting Page 2), underlined Level 5/6 labels, 4.5" signature block(s).
+      - Optional reserve_signature_field flag creating an unsigned AcroForm /Sig widget
+        at SignatureRect.
+      - Unit tests validating PDF structure, page count, and text operators.
+
+[ ] TASKER 09 | Wave 2 | Crate: crates/mfr-export/src/docx.rs
+    Title: Native Word (.docx) Exporter
+    Deps:  Tasker 01
+    Scope: Create crates/mfr-export/src/docx.rs and wire ExportFormat::Docx in src/lib.rs.
+           Use docx-rs with default-features = false (NO image/codec crates) or minimal zip/OOXML.
+    Goal:
+      - Produce editable .docx files with exact US Letter twips, dynamic margins,
+        Times New Roman 12pt (or auto-fit 11pt/10pt), first-page-only letterhead header,
+        continuation page numbers starting Page 2, exact tab stops, flush-left wrap,
+        4.5" signature block with keep_next/keep_lines orphan prevention.
+      - Unit tests verifying ZIP/.docx validity and word/document.xml structure.
+
+[ ] TASKER 10 | Wave 2 | Crate: crates/mfr-sign/src/pdf_sign.rs
+    Title: PDF CMS/PKCS#7 Incremental Digital Signing (CAC / PAdES)
+    Deps:  Taskers 06, 08
+    Scope: Create crates/mfr-sign/src/pdf_sign.rs and wire sign_pdf_bytes() in src/lib.rs.
+           Minimal pure-Rust crypto/DER crates only (sha2, der/cms).
+    Goal:
+      - Implement sign_pdf_bytes() using PDF incremental updates (%%EOF append) so
+        dual-signing preserves both signatures as valid.
+      - Embed /Filter /Adobe.PPKLite, /SubFilter /adbe.pkcs7.detached, /ByteRange,
+        DER CMS SignedData with leaf cert, and visible appearance stream at request.rect.
+      - Integration tests signing a real Tasker 08 PDF with MockSmartCardProvider
+        (both single and dual signature).
+
+--------------------------------------------------------------------------------
+WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
+--------------------------------------------------------------------------------
+
+[ ] TASKER 11 | Wave 3 | Crate: crates/mfr-app/ (text_input.rs, editor.rs)
+    Title: GPUI Keyboard-First Structured Heading & Outline Editor
+    Deps:  Tasker 04
+    Scope: Create text_input.rs + editor.rs, wire center pane in workspace.rs.
+           Pure gpui 0.3 only — NO gpui-component.
+    Goal:
+      - Fast GPUI text input & multiline editor (selection, clipboard, undo/redo).
+      - Tab/Shift+Tab indent/outdent with live renumbering, Enter new sibling / outdent
+        empty subparagraph, Backspace merge/delete, "today" date expansion, inline
+        Title Case quick-fix pill.
+      - Compact controls for DocumentKind, Letterhead, Date, MEMORANDUM FOR, ATTENTION:,
+        FROM:, SUBJECT:, References, Authority Line, Signature(s), Attachments, cc:, DISTRIBUTION:.
+
+[ ] TASKER 12 | Wave 3 | Crate: crates/mfr-app/src/preview.rs
+    Title: Pixel-Accurate GPUI Live US Letter Preview
+    Deps:  Tasker 01
+    Scope: Create preview.rs and wire right pane in workspace.rs. Zero new deps.
+    Goal:
+      - Render RenderedDocument pages as scrollable, zoomable US Letter sheets
+        (Fit, 75%, 100%, 125%, Cmd/Ctrl+=/-).
+      - Toggleable margin/alignment guides (Cmd/Ctrl+Shift+G) for 1.0" margins, 1.75"
+        date line, and 4.5" signature axis.
+      - Click-to-focus corresponding editor field from preview.
+
+[ ] TASKER 13 | Wave 3 | Crate: crates/mfr-app/src/modals/people.rs
+    Title: Personnel Cache Manager & Quick Signature Picker Modal
+    Deps:  Taskers 03, 06
+    Scope: Create modals/people.rs and wire Cmd/Ctrl+Shift+S in workspace.rs. Zero new deps.
+    Goal:
+      - Frecency-sorted fuzzy-search Personnel Picker (<3 keystrokes to insert into
+        Signature, Dual Signature, MEMORANDUM FOR, ATTENTION:, FROM:, cc:, or Contact).
+      - Inline Add/Edit/Delete Person, "Set as Default Author", "Import from CAC"
+        (using mfr-sign default_provider + parse_dod_cn), and "Save to People" pill.
+
+[ ] TASKER 14 | Wave 3 | Crate: crates/mfr-app/ (modals/palette.rs, templates.rs, diagnostics.rs)
+    Title: Command Palette, Diagnostics Drawer & Template Gallery
+    Deps:  Taskers 02, 03
+    Scope: Create modals/palette.rs, modals/templates.rs, diagnostics.rs; wire in workspace.rs.
+    Goal:
+      - Cmd/Ctrl+K fuzzy Command Palette for all actions.
+      - Bottom Diagnostics Drawer with AFH 33-337 citations, click-to-jump, and
+        one-click "Fix" / "Fix All" buttons.
+      - Cmd/Ctrl+N Template Gallery (built-in + custom templates + "Save as Template").
+
+[ ] TASKER 15 | Wave 3 | Crate: crates/mfr-app/src/modals/export_sign.rs
+    Title: Export & Smart Card / CAC Signing Flow UI
+    Deps:  Taskers 08, 09, 10
+    Scope: Create modals/export_sign.rs and wire Cmd/Ctrl+E in workspace.rs.
+           Use GPUI built-in prompt_for_new_path & background_executor (NO rfd/tokio).
+    Goal:
+      - Unified Export modal: PDF, PDF + Sign with CAC, DOCX, Markdown, Plain Text, Clipboard.
+      - Pre-export Tongue & Quill Error warning banner with "Auto-Fix Errors" / "Export Anyway".
+      - CAC signing flow: background cert discovery, Subject CN/Issuer/Expiry display,
+        masked PIN input (Zeroizing<String>), background signing, clear status feedback.
+
+--------------------------------------------------------------------------------
+WAVE 4 — PACKAGING, PERSISTENCE WIRING & GOLDEN QA (AFTER WAVE 3)
+--------------------------------------------------------------------------------
+
+[ ] TASKER 16 | Wave 4 | Crate: crates/mfr-app/ + scripts/ + .github/
+    Title: Auto-Save Persistence, Document Library, Native App Icon Bundling & CI
+    Deps:  Wave 3
+    Scope: Wire LocalStore in workspace.rs, add scripts/bundle_macos.sh and .github/workflows/ci.yml.
+    Goal:
+      - Debounced 500ms auto-save, Recent MFRs library with instant search (Cmd/Ctrl+O),
+        default author pre-fill on startup.
+      - macOS .app bundle script embedding assets/icon.icns and Info.plist.
+      - GitHub Actions CI running cargo test --workspace and cargo clippy --workspace.
+
+[ ] TASKER 17 | Wave 4 | Crate: Workspace integration tests (tests/)
+    Title: AFH 33-337 Golden Test Suite & Performance Benchmarks
+    Deps:  Wave 3
+    Scope: Add integration tests in tests/. Zero new dependencies (std::time::Instant).
+    Goal:
+      - Golden fixtures reproducing AFH 33-337 pp. 178-189 examples (Official Memo,
+        Subdividing Paragraphs, Indorsement, IN TURN, AAR, Trip Report, Separate-Page MFR,
+        Explanatory Note MFR, Compact Note MFR).
+      - Assert 0 lint errors, valid pagination, all 4 export formats, single & dual CAC
+        PDF signing, and performance budgets (lint <1ms, layout <2ms, export <50ms).
+================================================================================

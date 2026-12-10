@@ -1,0 +1,9 @@
+[package]
+name = "mfr-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mfr-core.workspace = true
+serde.workspace = true

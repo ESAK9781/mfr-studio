@@ -1,0 +1,13 @@
+[package]
+name = "mfr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mfr-core.workspace = true
+mfr-lint.workspace = true
+mfr-layout.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+uuid.workspace = true
