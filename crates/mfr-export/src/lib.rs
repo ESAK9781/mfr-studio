@@ -1,13 +1,14 @@
 //! Multi-format exporters (PDF, DOCX, Markdown, Plain Text) for AFH 33-337 memorandums.
 
 pub mod docx;
+mod flow;
 pub mod markdown;
 pub mod pdf;
 pub mod plaintext;
 
 pub use docx::DocxExporter;
 pub use markdown::MarkdownExporter;
-pub use pdf::{PdfExportOptions, PdfExporter, signature_rect_to_pdf_coords};
+pub use pdf::{PdfExportOptions, PdfExporter, layout_for_export, signature_rect_to_pdf_coords};
 pub use plaintext::{PlainTextExporter, export_clipboard_text};
 
 use mfr_core::{AttachmentItem, MfrDocument, ReferenceItem, format_date};
@@ -915,5 +916,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- Tasker 23 export-audit regressions -------------------------------------------
+
+    #[test]
+    fn markdown_escapes_user_text_so_markup_characters_render_literally() {
+        let mut doc = official_memo_fixture();
+        doc.subject = "Test *bold* and _under_ with <tag> | pipe `tick` \\ slash".into();
+        doc.memorandum_for = vec!["79_FS/CC".into()];
+        doc.paragraphs = vec![
+            Paragraph::new(0, "2. looks like a list and has *stars* and file_name.txt"),
+            Paragraph::new(1, "# not a heading"),
+        ];
+        doc.signature = Some(SignatureBlock {
+            name_line: "A *B* C_D, Maj, USAF".into(),
+            title_or_office_line: "Chief | Boss".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc.dual_signature_left = None;
+        doc.automated_file_designator = Some("afd`tick".into());
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+
+        assert!(md.contains(
+            "- **SUBJECT:** Test \\*bold\\* and \\_under\\_ with \\<tag> \\| pipe \\`tick\\` \\\\ slash"
+        ), "{md}");
+        assert!(md.contains("- **MEMORANDUM FOR:** 79\\_FS/CC"), "{md}");
+        assert!(md.contains("1. 2. looks like a list and has \\*stars\\* and file\\_name.txt"), "{md}");
+        assert!(md.contains("   - **a.** # not a heading"), "{md}");
+        assert!(md.contains("> **A \\*B\\* C\\_D, Maj, USAF**\\\n> Chief \\| Boss"), "{md}");
+        assert!(md.contains("`` afd`tick ``"), "{md}");
+
+        // Unnumbered single paragraphs that would start a list/heading are neutralized too.
+        let mut single = separate_page_mfr_fixture();
+        single.paragraphs = vec![Paragraph::new(0, "3. not a list, # not a heading")];
+        let md = String::from_utf8(export_document(&single, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(md.contains("\n3\\. not a list, # not a heading\n"), "{md}");
+
+        // Compact notes escape their body and last name too.
+        let mut compact = compact_note_fixture();
+        compact.paragraphs = vec![Paragraph::new(0, "ran *test_suite*")];
+        let md = String::from_utf8(export_document(&compact, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(md.contains("ran \\*test\\_suite\\*"), "{md}");
+    }
+
+    #[test]
+    fn markdown_signature_pipe_in_dual_table_cell_is_escaped_once() {
+        let mut doc = official_memo_fixture();
+        doc.dual_signature_left.as_mut().unwrap().title_or_office_line = "A | B".into();
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(md.contains("A \\| B"), "{md}");
+        assert!(!md.contains("A \\\\| B"), "double-escaped pipe: {md}");
     }
 }

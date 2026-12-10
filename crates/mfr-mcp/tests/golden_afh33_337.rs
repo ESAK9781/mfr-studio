@@ -11,7 +11,7 @@ mod common;
 use common::fixtures::{self, Golden};
 use common::*;
 use mfr_core::{DocumentKind, MfrDocument, MfrFileEnvelope, Paragraph};
-use mfr_export::{ExportFormat, PdfExporter, export_document};
+use mfr_export::{ExportFormat, PdfExporter, export_document, layout_for_export};
 use mfr_layout::{ElementKind, SignatureRole, layout_document};
 use mfr_lint::{FixAction, Severity, apply_all_safe_fixes, apply_fix, lint_summary};
 use mfr_sign::mock::{MockCertKind, MockSmartCardProvider};
@@ -111,7 +111,7 @@ fn dual_signature_variants_are_lint_clean_and_paginate() {
 #[test]
 fn every_golden_fixture_exports_valid_bytes_in_all_four_formats() {
     for g in fixtures::all() {
-        let pages = layout_document(&g.doc).pages.len();
+        let pages = layout_for_export(&g.doc, None).pages.len();
         let ex = export_and_validate(g.name, &g.doc, pages);
 
         // Content that must survive every format.
@@ -175,7 +175,7 @@ fn signing_with_a_reserved_acroform_field_pdf_still_validates() {
     let card = MockSmartCardProvider::new();
     for g in fixtures::all() {
         let reserved = PdfExporter::new().reserve_signature_field(true).render(&g.doc).unwrap();
-        let pages = layout_document(&g.doc).pages.len();
+        let pages = layout_for_export(&g.doc, None).pages.len();
         assert_valid_pdf(&format!("{} reserved", g.name), &reserved, pages);
         assert!(reserved.windows(9).any(|w| w == b"/AcroForm"), "{}: no AcroForm", g.name);
         assert!(reserved.windows(4).any(|w| w == b"/Sig"), "{}: no /Sig field", g.name);
@@ -250,7 +250,7 @@ fn indorsement_p182_renders_ordinal_blocks_in_every_format() {
     assert_eq!(doc.indorsements.len(), 2);
     assert_eq!(doc.indorsements[0].ordinal_label(), "1st Ind");
     assert_eq!(doc.indorsements[1].ordinal_label(), "2nd Ind");
-    let ex = export_and_validate("indorsement", &doc, layout_document(&doc).pages.len());
+    let ex = export_and_validate("indorsement", &doc, layout_for_export(&doc, None).pages.len());
     for text in [&ex.plaintext, &ex.markdown, &ex.docx_xml] {
         assert!(text.contains("1st Ind"), "{text}");
         assert!(text.contains("2nd Ind"));

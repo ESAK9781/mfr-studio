@@ -5,7 +5,7 @@
 
 use std::f32::consts::PI;
 
-use mfr_core::MfrDocument;
+use mfr_core::{DocumentKind, MfrDocument};
 use mfr_layout::{
     FontFace, LayoutMetrics, Rect as LayoutRect, RenderedDocument, RenderedElement, RenderedPage,
     SignatureRect, SignatureRole, TextAlign, layout_document, layout_document_at,
@@ -13,7 +13,10 @@ use mfr_layout::{
 use pdf_writer::types::{AnnotationFlags, FieldType, LineCapStyle, SigFlags};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect as PdfRect, Ref, Str, TextStr};
 
-use crate::{ExportError, ExportFormat, Exporter, Result};
+use crate::{
+    ExportError, ExportFormat, Exporter, Result, flow, format_attachment_description,
+    format_subject_with_suspense,
+};
 
 /// Configuration options for [`PdfExporter`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,7 +53,7 @@ impl PdfExporter {
 
     /// Lays out `doc` via [`mfr_layout::layout_document`] and renders it to PDF 1.7 bytes.
     pub fn render(&self, doc: &MfrDocument) -> Result<Vec<u8>> {
-        let rendered = layout_document(doc);
+        let rendered = layout_for_export(doc, None);
         self.render_layout(doc, &rendered)
     }
 
@@ -232,14 +235,59 @@ impl Exporter for PdfExporter {
     }
 
     fn export_bytes(&self, doc: &MfrDocument, metrics: &LayoutMetrics) -> Result<Vec<u8>> {
-        let mut rendered = layout_document(doc);
+        let mut rendered = layout_for_export(doc, None);
         if metrics.font_size_pt > 0.0
             && (rendered.metrics.font_size_pt - metrics.font_size_pt).abs() > 0.01
         {
-            rendered = layout_document_at(doc, metrics.font_size_pt);
+            rendered = layout_for_export(doc, Some(metrics.font_size_pt));
         }
         self.render_layout(doc, &rendered)
     }
+}
+
+/// Lays `doc` out for PDF export.
+///
+/// `mfr_layout::layout_document` models the standard memorandum (letterhead, heading, outline
+/// body, signature, attachments, `cc:`, `DISTRIBUTION:`). Three things are reconciled here so
+/// the PDF matches the DOCX / Markdown / plain-text exporters and AFH 33-337:
+///
+/// * attachment descriptions, `SUBJECT:` suspense suffixes use the shared exporter formatting
+///   (`desc (U) (2) (sep cover) (NOTAL)`, suspense in the document's date format);
+/// * explanatory-note and compact-note MFRs get their own note layout (AFH 33-337 p. 188)
+///   instead of being drawn as a full MFR with an empty `SUBJECT:`;
+/// * indorsements (`1st Ind`, `2nd Ind`, ... p. 182) are appended after the original memorandum.
+pub fn layout_for_export(doc: &MfrDocument, font_size_pt: Option<f32>) -> RenderedDocument {
+    let normalized = normalize_for_layout(doc);
+    let rendered = match font_size_pt {
+        Some(size) => layout_document_at(&normalized, size),
+        None => layout_document(&normalized),
+    };
+    match normalized.kind {
+        DocumentKind::MfrExplanatoryNote | DocumentKind::MfrCompactNote => {
+            flow::layout_note(&normalized, &rendered.metrics)
+        }
+        _ => {
+            let mut rendered = rendered;
+            flow::append_indorsements(&mut rendered, &normalized);
+            rendered
+        }
+    }
+}
+
+/// Pre-formats fields whose rendering in `mfr-layout` differs from the shared exporter
+/// helpers, so the layout engine prints exactly the shared text.
+fn normalize_for_layout(doc: &MfrDocument) -> MfrDocument {
+    let mut norm = doc.clone();
+    norm.subject = format_subject_with_suspense(doc);
+    norm.suspense_date = None;
+    for item in &mut norm.attachments {
+        item.description = format_attachment_description(item);
+        item.classification = None;
+        item.copies = None;
+        item.separate_cover = false;
+        item.notal = false;
+    }
+    norm
 }
 
 /// Converts a top-left-origin [`SignatureRect`] from `mfr-layout` into PDF bottom-left-origin
@@ -940,5 +988,272 @@ mod tests {
             bytes[offset..].starts_with(b"xref\n"),
             "startxref offset {offset} did not point to xref table"
         );
+    }
+
+    // ---- Tasker 23 export-audit regressions -------------------------------------------
+
+    fn all_elements(r: &RenderedDocument) -> Vec<&RenderedElement> {
+        r.pages.iter().flat_map(|p| p.elements.iter()).collect()
+    }
+
+    fn find<'a>(r: &'a RenderedDocument, text: &str) -> &'a RenderedElement {
+        all_elements(r)
+            .into_iter()
+            .find(|e| e.text == text)
+            .unwrap_or_else(|| panic!("element {text:?} not rendered"))
+    }
+
+    fn signer(name: &str, title: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: title.into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    fn indorsed_memo(ind_paragraphs: usize) -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Request for Approval of Annual Training Schedule");
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        doc.from = Some(OriginAddress {
+            org_symbol: "79 FS/CC".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        doc.paragraphs = vec![Paragraph::new(0, "Request approval of the attached schedule.")];
+        doc.signature = Some(signer("CHRIS T. WING, Lt Col, USAF", "Commander"));
+        let filler = "Concur with the request and recommend approval of the schedule as submitted by the squadron after coordination with all affected agencies.";
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.date = "2026-10-20".parse().unwrap();
+        ind.paragraphs = (0..ind_paragraphs)
+            .map(|i| Paragraph::new(0, format!("Paragraph {}: {filler} {filler}", i + 1)))
+            .collect();
+        ind.signature = Some(signer("ALEX Q. GROUP, Colonel, USAF", "Commander"));
+        doc
+    }
+
+    #[test]
+    fn indorsements_are_rendered_two_lines_below_the_original_signature() {
+        let doc = indorsed_memo(2);
+        let r = layout_for_export(&doc, None);
+        assert_eq!(r.pages.len(), 1);
+
+        let orig_title = find(&r, "Commander"); // first match = original signer's title
+        let hdr = find(&r, "1st Ind, 20 OG/CC");
+        let lh = r.line_height_pt;
+        assert!(
+            (hdr.baseline_y_pt - orig_title.baseline_y_pt - 2.0 * lh).abs() < 0.01,
+            "1st Ind must start on the 2nd line below the last element of the memo"
+        );
+        assert!((hdr.x_pt - r.metrics.margins.left_pt).abs() < 0.01);
+
+        // Date flush right on the same line as `1st Ind`.
+        let date = find(&r, "20 October 2026");
+        assert_eq!(date.baseline_y_pt, hdr.baseline_y_pt);
+        assert!(
+            (date.x_pt + date.width_pt - (LETTER_WIDTH_PT - r.metrics.margins.right_pt)).abs()
+                < 0.01
+        );
+
+        // `MEMORANDUM FOR  20 FW/CC` one blank line below, exactly two spaces.
+        let mf = all_elements(&r)
+            .into_iter()
+            .find(|e| e.text == "MEMORANDUM FOR  " && e.y_pt > hdr.y_pt)
+            .expect("indorsement MEMORANDUM FOR");
+        assert!((mf.baseline_y_pt - hdr.baseline_y_pt - 2.0 * lh).abs() < 0.01);
+
+        // Indorser signature at 4.5".
+        let sig = find(&r, "ALEX Q. GROUP, Colonel, USAF");
+        assert!((sig.x_pt - 4.5 * INCH_PT).abs() < 0.01);
+        assert!(sig.baseline_y_pt > mf.baseline_y_pt);
+        // ... and a signing rectangle was registered for it.
+        assert_eq!(r.signatures.len(), 2);
+
+        // End to end through the exporter: text is present in the PDF content stream.
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let streams = extract_streams(&bytes);
+        assert!(streams[0].contains("(1st Ind, 20 OG/CC) Tj"));
+        assert!(streams[0].contains("(20 FW/CC) Tj"));
+    }
+
+    #[test]
+    fn indorsement_overflow_continues_on_numbered_pages_without_orphan_signature() {
+        let doc = indorsed_memo(14);
+        let r = layout_for_export(&doc, None);
+        assert!(r.pages.len() >= 2, "expected overflow onto a continuation page");
+        assert_eq!(r.metrics.page_count, r.pages.len());
+
+        // Page 1 never numbered; continuation pages numbered flush right at 0.5".
+        assert!(
+            !r.pages[0]
+                .elements
+                .iter()
+                .any(|e| e.kind == mfr_layout::ElementKind::PageNumber)
+        );
+        for page in &r.pages[1..] {
+            let num = page
+                .elements
+                .iter()
+                .find(|e| e.kind == mfr_layout::ElementKind::PageNumber)
+                .expect("continuation page number");
+            assert_eq!(num.text, (page.index + 1).to_string());
+            assert!((num.y_pt - PAGE_NUMBER_TOP_PT).abs() < 0.01);
+            let top_text = page
+                .elements
+                .iter()
+                .filter(|e| e.kind != mfr_layout::ElementKind::PageNumber)
+                .map(|e| e.y_pt)
+                .fold(f32::MAX, f32::min);
+            assert!(
+                (top_text - mfr_layout::continuation_text_top(r.line_height_pt)).abs() < 0.01,
+                "continuation text starts 4 lines below the page number"
+            );
+        }
+
+        // The indorser's signature is never alone on its page: >= 2 body text rows precede it.
+        let sig = find(&r, "ALEX Q. GROUP, Colonel, USAF");
+        let sig_page = r
+            .pages
+            .iter()
+            .find(|p| p.elements.iter().any(|e| std::ptr::eq(e, sig)))
+            .unwrap();
+        let text_rows_above: std::collections::BTreeSet<i32> = sig_page
+            .elements
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    mfr_layout::ElementKind::ParagraphText | mfr_layout::ElementKind::ParagraphLabel
+                ) && e.baseline_y_pt < sig.baseline_y_pt
+            })
+            .map(|e| e.baseline_y_pt.round() as i32)
+            .collect();
+        assert!(text_rows_above.len() >= 2, "signature orphaned on its page");
+
+        // Nothing is clipped below the bottom margin.
+        let bottom = LETTER_HEIGHT_PT - r.metrics.margins.bottom_pt;
+        for e in all_elements(&r) {
+            assert!(e.y_pt + r.line_height_pt <= bottom + 0.5, "{} overflows", e.text);
+        }
+    }
+
+    #[test]
+    fn explanatory_note_renders_note_layout_not_a_full_mfr() {
+        let mut doc = MfrDocument::new_mfr("");
+        doc.kind = DocumentKind::MfrExplanatoryNote;
+        doc.date = "2026-02-18".parse().unwrap();
+        doc.paragraphs = vec![Paragraph::new(0, "This is an explanatory note.")];
+        doc.signature = Some(signer("BESTIN D. BLUE", "ACSC/CCS"));
+        let r = layout_for_export(&doc, None);
+        let texts: Vec<&str> = all_elements(&r).iter().map(|e| e.text.as_str()).collect();
+
+        assert!(!texts.iter().any(|t| t.contains("SUBJECT")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("MEMORANDUM FOR")), "{texts:?}");
+        assert!(
+            !all_elements(&r).iter().any(|e| matches!(
+                e.kind,
+                mfr_layout::ElementKind::LetterheadDepartment
+                    | mfr_layout::ElementKind::LetterheadOrganization
+            )),
+            "notes carry no letterhead"
+        );
+        assert!(r.pages[0].seal.is_none());
+
+        // `MEMO FOR RECORD` flush left, short date flush right, on one line.
+        let hdr = find(&r, "MEMO FOR RECORD");
+        let date = find(&r, "18 Feb 26");
+        assert_eq!(hdr.baseline_y_pt, date.baseline_y_pt);
+        assert!((hdr.x_pt - r.metrics.margins.left_pt).abs() < 0.01);
+        assert!(
+            (date.x_pt + date.width_pt - (LETTER_WIDTH_PT - r.metrics.margins.right_pt)).abs()
+                < 0.01
+        );
+        assert!((hdr.y_pt - 72.0).abs() < 0.01, "note starts at the 1.0\" top margin");
+
+        // Last-name sign-off block at 4.5", two blank lines below the text.
+        let body = find(&r, "This is an explanatory note.");
+        let name = find(&r, "BESTIN D. BLUE");
+        assert!((name.x_pt - 4.5 * INCH_PT).abs() < 0.01);
+        assert!((name.baseline_y_pt - body.baseline_y_pt - 3.0 * r.line_height_pt).abs() < 0.01);
+
+        // MR ATTACHED variant swaps the header text.
+        doc.memorandum_for = vec!["MR ATTACHED".into()];
+        let r2 = layout_for_export(&doc, None);
+        find(&r2, "MR ATTACHED");
+    }
+
+    #[test]
+    fn compact_note_renders_inline_mr_with_last_name_and_short_date() {
+        let mut doc = MfrDocument::new_mfr("");
+        doc.kind = DocumentKind::MfrCompactNote;
+        doc.date = "2026-02-19".parse().unwrap();
+        doc.paragraphs = vec![Paragraph::new(0, "Discussed roster with Capt Doe.")];
+        doc.signature = Some(signer("BESTIN D. BLUE", "ACSC/CCS"));
+        let r = layout_for_export(&doc, None);
+        assert_eq!(r.pages.len(), 1);
+        let line = find(&r, "MR:  Discussed roster with Capt Doe. (BLUE, 19 Feb)");
+        assert!((line.x_pt - r.metrics.margins.left_pt).abs() < 0.01);
+        assert!(
+            !all_elements(&r).iter().any(|e| e.text.contains("SUBJECT")),
+            "compact note has no SUBJECT:"
+        );
+
+        // Signing space is reserved at 4.5" just below the text, inside the page.
+        assert_eq!(r.signatures.len(), 1);
+        let sig = r.signatures[0];
+        assert!((sig.x_pt - 4.5 * INCH_PT).abs() < 0.01);
+        assert!(sig.y_pt >= line.y_pt + r.line_height_pt - 0.01);
+        assert!(sig.y_pt + sig.height_pt <= LETTER_HEIGHT_PT - r.metrics.margins.bottom_pt + 0.01);
+        let pdf = PdfExporter::new().reserve_signature_field(true).render(&doc).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/AcroForm"));
+    }
+
+    #[test]
+    fn attachment_and_suspense_text_matches_the_other_exporters() {
+        let mut doc = multi_page_official_memo();
+        doc.date_format = DateFormat::Civilian;
+        doc.suspense_date = Some("2026-11-30".parse().unwrap());
+        let r = layout_for_export(&doc, None);
+        let texts: Vec<String> = all_elements(&r).iter().map(|e| e.text.clone()).collect();
+        let joined = texts.join("\n");
+
+        // AFH 33-337 p. 171: description first, then (U) / copies, then (sep cover) / (NOTAL).
+        assert!(joined.contains("20 FW Readiness Checklist, 10 Oct 26 (U) (2)"), "{joined}");
+        assert!(
+            joined.contains("ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)"),
+            "{joined}"
+        );
+        assert!(!joined.contains("(U) 20 FW"));
+
+        // Suspense follows the document's date format, like DOCX / Markdown / text.
+        assert!(joined.contains("(SUSPENSE:"), "{joined}");
+        assert!(joined.contains("November 30, 2026"), "{joined}");
+        assert!(!joined.contains("30 November 2026)"));
+
+        // Matches the plain-text exporter's attachment lines verbatim.
+        let txt = crate::export_document(&doc, ExportFormat::PlainText).unwrap();
+        let txt = String::from_utf8(txt).unwrap();
+        assert!(txt.contains("1. 20 FW Readiness Checklist, 10 Oct 26 (U) (2)"));
+    }
+
+    #[test]
+    fn note_and_indorsement_layouts_honor_font_override_and_never_panic_when_empty() {
+        let mut doc = indorsed_memo(1);
+        doc.indorsements[0].paragraphs.clear();
+        doc.indorsements[0].signature = None;
+        doc.indorsements[0].memorandum_for.clear();
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.7"));
+
+        let mut note = MfrDocument::new_mfr("");
+        note.kind = DocumentKind::MfrExplanatoryNote;
+        note.paragraphs.clear();
+        note.signature = None;
+        let r = layout_for_export(&note, Some(11.0));
+        assert!((r.metrics.font_size_pt - 11.0).abs() < 0.01);
+        assert!(PdfExporter::new().render(&note).is_ok());
     }
 }

@@ -14,7 +14,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use common::fixtures;
 use common::*;
 use mfr_core::MfrDocument;
-use mfr_export::{ExportFormat, export_document};
+use mfr_export::{ExportFormat, export_document, layout_for_export};
 use mfr_layout::{SignatureRole, layout_document};
 use mfr_sign::mock::{MockCertKind, MockSmartCardProvider};
 use mfr_store::LocalStore;
@@ -379,6 +379,8 @@ fn every_golden_fixture_lints_and_exports_identically_through_mcp() {
         assert_eq!(lint["lint_summary"]["errors"], 0, "{}: {lint}", g.name);
 
         let pages = layout_document(&g.doc).pages.len();
+        // The PDF also carries indorsement pages that `layout_document` does not model.
+        let pdf_pages = layout_for_export(&g.doc, None).pages.len();
         let metrics = agent.call("get_layout_metrics", json!({ "document_id": id }));
         assert_eq!(metrics["page_count"], pages, "{}", g.name);
         assert_eq!(metrics["signature_orphaned"], false, "{}", g.name);
@@ -394,7 +396,7 @@ fn every_golden_fixture_lints_and_exports_identically_through_mcp() {
             let bytes = exported_bytes(&r);
             let lib = export_document(&g.doc, kind).unwrap();
             match kind {
-                ExportFormat::Pdf => assert_valid_pdf(g.name, &bytes, pages),
+                ExportFormat::Pdf => assert_valid_pdf(g.name, &bytes, pdf_pages),
                 ExportFormat::Docx => {
                     assert_valid_docx(g.name, &bytes);
                 }

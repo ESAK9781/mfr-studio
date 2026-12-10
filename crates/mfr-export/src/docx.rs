@@ -208,6 +208,15 @@ fn build_document_xml(
         }
     }
 
+    // WordprocessingML requires a paragraph after a trailing table (the dual-signature table
+    // can be the last block of the body); a 1 pt exact-height paragraph keeps Word from
+    // "repairing" the file without adding visible space or a spurious page.
+    if body.ends_with("</w:tbl>") {
+        body.push_str(
+            "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr></w:p>",
+        );
+    }
+
     // Section properties: US Letter, dynamic margins, differentFirstPage headers.
     body.push_str(&format!(
         "<w:sectPr>\
@@ -2506,5 +2515,31 @@ mod tests {
                 assert_xml_well_formed(name, xml);
             }
         }
+    }
+
+    #[test]
+    fn docx_body_never_ends_with_a_bare_table() {
+        // Dual signatures with no attachments / cc / distribution: the table is the last block.
+        let mut doc = official_memo_fixture();
+        doc.attachments.clear();
+        doc.courtesy_copies.clear();
+        doc.distribution.clear();
+        doc.automated_file_designator = None;
+        doc.indorsements.clear();
+        let bytes = export_document(&doc, ExportFormat::Docx).unwrap();
+        let files = parse_and_validate_zip(&bytes);
+        let xml = zip_text(&files, "word/document.xml");
+
+        let tbl_end = xml.rfind("</w:tbl>").expect("dual signature table");
+        let after = &xml[tbl_end + "</w:tbl>".len()..];
+        assert!(
+            after.starts_with("<w:p>"),
+            "a paragraph must follow the trailing table, got: {}",
+            &after[..after.len().min(80)]
+        );
+        // 1 pt exact-height spacer: invisible and never forces a page break.
+        assert!(after.contains("w:line=\"20\" w:lineRule=\"exact\""));
+        assert!(after.contains("<w:sectPr>"));
+        assert_xml_well_formed("word/document.xml", &xml);
     }
 }
