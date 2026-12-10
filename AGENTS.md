@@ -8,7 +8,7 @@ This repository builds **MFR Studio**, an ultra-fast, minimalist desktop applica
 
 When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete tasker 06"*):
 
-1. **Read your tasker** in `TODO.txt` (indexed `01` through `17`).
+1. **Read your tasker** in `TODO.txt` (indexed `01` through `19`).
 2. **Read `SPEC.md`** for exact AFH 33-337 rules, data models, and architecture. Reference `afh33-337.pdf` (Chapter 14, PDF pages 171–198) if you need to verify any Air Force correspondence standard.
 3. **Respect crate & file boundaries strictly.** Multiple agents run concurrently in separate git worktrees. Only modify files listed in your tasker's `Scope` to prevent merge conflicts.
 4. **Do NOT mark `TODO.txt` edited** unless explicitly asked (editing `TODO.txt` from parallel worktrees causes unnecessary merge conflicts — let the coordinator update status when merging).
@@ -38,6 +38,7 @@ When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete 
     ├── mfr-store/      # Local SQLite persistence (documents, FTS5, personnel cache, templates)
     ├── mfr-export/     # Multi-format exporters (PDF, DOCX, Markdown, Plain Text)
     ├── mfr-sign/       # Smart card / CAC / PIV certificate discovery & PDF CMS/PKCS#7 signing
+    ├── mfr-mcp/        # Pure-Rust MCP stdio server (tools, resources, prompts for AI agents)
     └── mfr-app/        # Minimalist GPUI desktop UI
 ```
 
@@ -61,4 +62,4 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 
 - The workspace uses `gpui = "0.3"` and `gpui_platform = { version = "0.3", features = ["runtime_shaders"] }` so macOS builds work with CommandLineTools alone (no full Xcode installation required).
 - Launch the app locally with: `cargo run -p mfr-app`
-- Security for `mfr-sign`: Smart card PINs must be held in `zeroize::Zeroizing<String>`, wiped immediately after signing, and **never** logged or persisted to disk.
+- Security for `mfr-sign` & `mfr-mcp`: Smart card PINs must be held in `zeroize::Zeroizing<String>`, wiped immediately after signing, and **never** logged, persisted to disk, or accepted over MCP JSON-RPC.

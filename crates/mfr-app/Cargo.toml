@@ -8,9 +8,17 @@ license.workspace = true
 mfr-core.workspace = true
 mfr-lint.workspace = true
 mfr-layout.workspace = true
+mfr-export.workspace = true
+mfr-sign.workspace = true
 mfr-store = { path = "../mfr-store" }
-mfr-sign = { path = "../mfr-sign" }
 gpui.workspace = true
 gpui_platform.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+
+# Linux / other: load PKCS#11 middleware (OpenSC, ActivClient) at runtime for CAC signing.
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+mfr-sign = { workspace = true, features = ["pkcs11"] }
+
+[dev-dependencies]
+mfr-sign = { workspace = true, features = ["mock"] }
