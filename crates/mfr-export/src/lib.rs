@@ -1,8 +1,10 @@
 //! Multi-format exporters (PDF, DOCX, Markdown, Plain Text) for AFH 33-337 memorandums.
 
+pub mod docx;
 pub mod markdown;
 pub mod plaintext;
 
+pub use docx::DocxExporter;
 pub use markdown::MarkdownExporter;
 pub use plaintext::{PlainTextExporter, export_clipboard_text};
 
@@ -42,9 +44,7 @@ pub fn export_document(doc: &MfrDocument, format: ExportFormat) -> Result<Vec<u8
         ExportFormat::Pdf => Err(ExportError::Failed(
             "PDF exporter implementation assigned to Task E1".into(),
         )),
-        ExportFormat::Docx => Err(ExportError::Failed(
-            "DOCX exporter implementation assigned to Task E2".into(),
-        )),
+        ExportFormat::Docx => DocxExporter.export_bytes(doc, &metrics),
     }
 }
 
@@ -812,9 +812,10 @@ mod tests {
         assert!(!md.contains("**FROM:**"));
         assert!(!clip.contains("FROM:"));
 
-        // Pdf and Docx stubs must remain intact for Taskers 08 & 09
+        // Pdf stub remains intact for Tasker 08; Docx is implemented in Tasker 09
         assert!(export_document(&doc, ExportFormat::Pdf).is_err());
-        assert!(export_document(&doc, ExportFormat::Docx).is_err());
+        let docx_bytes = export_document(&doc, ExportFormat::Docx).unwrap();
+        assert!(docx_bytes.starts_with(b"PK\x03\x04"));
     }
 
     #[test]
