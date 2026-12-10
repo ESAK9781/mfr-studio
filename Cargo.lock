@@ -3185,6 +3185,7 @@ dependencies = [
 name = "mfr-layout"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "mfr-core",
  "serde",
 ]

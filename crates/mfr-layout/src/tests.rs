@@ -591,3 +591,238 @@ fn layout_is_deterministic() {
     assert_eq!(compute_layout_metrics(&doc), layout_document(&doc).metrics);
 }
 
+
+// ---------------------------------------------------------------------------------------
+// Tasker 22 AFH 33-337 audit regressions
+// ---------------------------------------------------------------------------------------
+
+fn texts(r: &RenderedDocument, kind: ElementKind) -> Vec<String> {
+    elements(r, kind).into_iter().map(|(_, e)| e.text.clone()).collect()
+}
+
+#[test]
+fn explanatory_note_mfr_header_short_date_and_last_name_signoff() {
+    // AFH 33-337 p. 188: `MEMO FOR RECORD` flush left + short date flush right, no SUBJECT:,
+    // no letterhead, no full signature block (last name only).
+    let mut doc = doc_with(vec![
+        Paragraph::new(0, "This is an explanatory note MR."),
+        Paragraph::new(0, "Second paragraph."),
+    ]);
+    doc.kind = DocumentKind::MfrExplanatoryNote;
+    doc.date = chrono::NaiveDate::from_ymd_opt(2014, 2, 18).unwrap();
+    doc.signature = Some(signature("BESTIN D. BLUE"));
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+
+    assert!(elements(&r, ElementKind::LetterheadDepartment).is_empty());
+    assert!(r.pages[0].seal.is_none());
+    assert!(elements(&r, ElementKind::Subject).is_empty());
+    let header = first(&r, ElementKind::MemorandumFor);
+    assert_eq!(header.text, "MEMO FOR RECORD");
+    assert!(approx(header.x_pt, r.metrics.margins.left_pt));
+    assert!(approx(header.y_pt, NOTE_TOP_PT));
+    let date = first(&r, ElementKind::Date);
+    assert_eq!(date.text, "18 Feb 14");
+    assert!(approx(date.y_pt, header.y_pt));
+    assert!(approx(date.x_pt + date.width_pt, LETTER_WIDTH_PT - r.metrics.margins.right_pt));
+
+    // Paragraphs numbered as in an official memo when there is more than one.
+    assert_eq!(texts(&r, ElementKind::ParagraphLabel), vec!["1.", "2."]);
+    let body = first(&r, ElementKind::ParagraphText);
+    assert!(approx(body.y_pt, header.y_pt + 2.0 * lh));
+
+    // Last-name sign-off only, at 4.5", with a one-line signing space.
+    assert_eq!(texts(&r, ElementKind::SignatureBlock), vec!["BLUE"]);
+    let name = first(&r, ElementKind::SignatureBlock);
+    assert!(approx(name.x_pt, SIGNATURE_X_PT));
+    let last_text = elements(&r, ElementKind::ParagraphText).last().unwrap().1.y_pt;
+    assert!(approx(name.y_pt, last_text + 2.0 * lh));
+    assert_eq!(r.signatures.len(), 1);
+    assert!(approx(r.signatures[0].y_pt, name.y_pt - lh));
+
+    // `MR ATTACHED` / `MR ON REVERSE` replace the header text.
+    doc.memorandum_for = vec!["MR ON REVERSE".into()];
+    assert_eq!(first(&layout_document(&doc), ElementKind::MemorandumFor).text, "MR ON REVERSE");
+}
+
+#[test]
+fn compact_note_mfr_inline_text_last_name_and_day_month() {
+    // AFH 33-337 p. 188: `MR:  text`, wrapping flush left, then last name and `19 Feb`.
+    let mut doc = doc_with(vec![Paragraph::new(0, text_of_lines(3))]);
+    doc.kind = DocumentKind::MfrCompactNote;
+    doc.date = chrono::NaiveDate::from_ymd_opt(2014, 2, 19).unwrap();
+    doc.signature = Some(signature("BESTIN D. BLUE"));
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let left = r.metrics.margins.left_pt;
+
+    assert!(elements(&r, ElementKind::LetterheadDepartment).is_empty());
+    assert!(elements(&r, ElementKind::Subject).is_empty());
+    let label = first(&r, ElementKind::MemorandumFor);
+    assert_eq!(label.text, "MR:");
+    assert!(approx(label.y_pt, NOTE_TOP_PT));
+    let lines = elements(&r, ElementKind::ParagraphText);
+    assert!(lines.len() >= 2);
+    assert!(approx(lines[0].1.x_pt, left + text_width_pt("MR:  ", 12.0)));
+    for (_, l) in &lines[1..] {
+        assert!(approx(l.x_pt, left), "compact note wraps flush left");
+    }
+    let name = first(&r, ElementKind::SignatureBlock);
+    assert_eq!(name.text, "BLUE");
+    assert!(approx(name.x_pt, SIGNATURE_X_PT));
+    let dates = elements(&r, ElementKind::Date);
+    assert_eq!(dates.len(), 1);
+    assert_eq!(dates[0].1.text, "19 Feb");
+    assert!(approx(dates[0].1.y_pt, name.y_pt + lh));
+}
+
+#[test]
+fn indorsements_render_below_original_with_military_ordinals() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Original."), Paragraph::new(0, "Two.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.date_format = DateFormat::MilitaryShort;
+    {
+        let ind = doc.add_indorsement("374 OG/CCE", "374 OSS/CCE");
+        ind.date = chrono::NaiveDate::from_ymd_opt(2014, 4, 4).unwrap();
+        ind.paragraphs[0].text = "Please review.".into();
+        ind.signature = Some(signature("MACON D. CATCH, Capt, USAF"));
+    }
+    doc.add_indorsement("374 OSS/CCE", "374 AW/CCE").paragraphs[0].text = "Reviewed.".into();
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+
+    let memo = texts(&r, ElementKind::MemorandumFor);
+    assert!(memo.contains(&"1st Ind, 374 OG/CCE".to_string()), "{memo:?}");
+    assert!(memo.contains(&"2d Ind, 374 OSS/CCE".to_string()), "{memo:?}");
+    assert!(memo.contains(&"374 OSS/CCE".to_string()));
+    assert!(texts(&r, ElementKind::Date).contains(&"4 Apr 14".to_string()));
+    let body = texts(&r, ElementKind::ParagraphText);
+    assert!(body.contains(&"Please review.".to_string()) && body.contains(&"Reviewed.".to_string()));
+    // A single-paragraph indorsement is not numbered.
+    assert_eq!(texts(&r, ElementKind::ParagraphLabel), vec!["1.", "2."]);
+
+    // 1st Ind starts on the 2nd line below the last element of the original memorandum.
+    let main_sig = elements(&r, ElementKind::SignatureBlock)[1].1.y_pt;
+    let ind_head = elements(&r, ElementKind::MemorandumFor)
+        .into_iter()
+        .find(|(_, e)| e.text.starts_with("1st Ind"))
+        .unwrap()
+        .1;
+    assert!(approx(ind_head.y_pt, main_sig + 2.0 * lh));
+    assert!(elements(&r, ElementKind::SignatureBlock)
+        .iter()
+        .any(|(_, e)| e.text == "MACON D. CATCH, Capt, USAF" && approx(e.x_pt, SIGNATURE_X_PT)));
+}
+
+#[test]
+fn in_turn_is_never_duplicated() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::InTurnMemo;
+    doc.memorandum_for = vec!["HQ USAF/A4".into(), "HQ USAF/A3".into()];
+    let r = layout_document(&doc);
+    let memo = elements(&r, ElementKind::MemorandumFor);
+    let in_turn: Vec<_> = memo.iter().filter(|(_, e)| e.text == "IN TURN").collect();
+    assert_eq!(in_turn.len(), 1);
+    // One line below the last address, aligned with the addresses.
+    assert!(approx(in_turn[0].1.x_pt, memo[1].1.x_pt));
+    assert!(approx(in_turn[0].1.y_pt, memo[2].1.y_pt + r.line_height_pt));
+
+    doc.memorandum_for.push("IN TURN".into());
+    let r = layout_document(&doc);
+    assert_eq!(texts(&r, ElementKind::MemorandumFor).iter().filter(|t| *t == "IN TURN").count(), 1);
+}
+
+#[test]
+fn memorandum_for_two_or_three_symbols_per_line_align_in_columns() {
+    // AFH 33-337 p. 165: `42 ABW/JA  42 ABW/SE  42 ABW/XP`, later lines aligned under them.
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.memorandum_for = vec![
+        "42 ABW/JA\t42 ABW/SE\t42 ABW/XP".into(),
+        "42 MSG/CC  42 MDG/CC  42 CES/CC".into(),
+    ];
+    let r = layout_document(&doc);
+    let memo = elements(&r, ElementKind::MemorandumFor);
+    assert_eq!(memo.len(), 7, "label + 6 symbols");
+    let row1: Vec<_> = memo[1..4].iter().map(|(_, e)| e).collect();
+    let row2: Vec<_> = memo[4..7].iter().map(|(_, e)| e).collect();
+    for (a, b) in row1.iter().zip(&row2) {
+        assert!(approx(a.x_pt, b.x_pt), "columns align");
+        assert!(approx(b.y_pt, a.y_pt + r.line_height_pt));
+    }
+    assert!(approx(row1[0].x_pt, memo[0].1.x_pt + memo[0].1.width_pt));
+    assert!(row1[1].x_pt > row1[0].x_pt + row1[0].width_pt);
+}
+
+#[test]
+fn suspense_suffix_uses_document_date_style() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.subject = "Self-Inspection Checklist Completion".into();
+    doc.date_format = DateFormat::MilitaryShort;
+    doc.suspense_date = chrono::NaiveDate::from_ymd_opt(2014, 9, 23);
+    let r = layout_document(&doc);
+    let subject = texts(&r, ElementKind::Subject).concat();
+    assert!(subject.ends_with("(SUSPENSE: 23 Sep 14)"), "{subject}");
+
+    // An author-typed `(SUSP: ...)` is not duplicated.
+    doc.subject = "Checklist (SUSP: 23 Sep 14)".into();
+    let subject = texts(&layout_document(&doc), ElementKind::Subject).concat();
+    assert_eq!(subject.matches("SUSP").count(), 1, "{subject}");
+}
+
+#[test]
+fn attachment_lines_use_tongue_and_quill_notation() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    let mut a = attachment("SAF CIO/A6 Memo, 30 Jun 12");
+    a.classification = Some("U".into());
+    a.copies = Some(2);
+    let mut b = attachment("AFI XX-XXXX, 14 May 12");
+    b.separate_cover = true;
+    doc.attachments = vec![a, b];
+    let r = layout_document(&doc);
+    let atch = texts(&r, ElementKind::Attachments);
+    assert!(atch.contains(&"SAF CIO/A6 Memo, 30 Jun 12 (U)(2)".to_string()), "{atch:?}");
+    assert!(atch.contains(&"AFI XX-XXXX, 14 May 12 (sep cover)".to_string()), "{atch:?}");
+}
+
+#[test]
+fn references_letters_continue_past_z() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.references = (0..28)
+        .map(|i| mfr_core::ReferenceItem {
+            id: Paragraph::new(0, "").id,
+            citation: format!("AFI {i}"),
+            notal: false,
+        })
+        .collect();
+    let refs = texts(&layout_document(&doc), ElementKind::References);
+    assert!(refs.contains(&"(z) ".to_string()));
+    assert!(refs.contains(&"(aa) ".to_string()));
+    assert!(refs.contains(&"(ab) ".to_string()));
+    assert_eq!(refs.iter().filter(|t| *t == "(a) ").count(), 1);
+}
+
+#[test]
+fn indorsement_signature_never_alone_on_continuation_page() {
+    for n in 30..60 {
+        let mut doc = doc_with(vec![Paragraph::new(0, "Original."), Paragraph::new(0, "Two.")]);
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.auto_fit_font = false;
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.paragraphs = (0..n).map(|_| Paragraph::new(0, "Short line.")).collect();
+        ind.signature = Some(signature("PAT Q. MORGAN, Colonel, USAF"));
+        let r = layout_document(&doc);
+        let (page, _) = elements(&r, ElementKind::SignatureBlock)
+            .into_iter()
+            .find(|(_, e)| e.text.starts_with("PAT"))
+            .unwrap();
+        if page > 0 {
+            let text_lines = r.pages[page]
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .count();
+            assert!(text_lines >= 2, "n={n}: indorsement signature alone on page {page}");
+        }
+    }
+}

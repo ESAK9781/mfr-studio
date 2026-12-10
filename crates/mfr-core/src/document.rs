@@ -125,6 +125,27 @@ pub struct SignatureBlock {
     pub person_id: Option<Uuid>,
 }
 
+impl SignatureBlock {
+    /// Signer's last name from the name line (`BESTIN D. BLUE` / `MARTEL R. WESTHALLER III,
+    /// Col, USAF` -> `BLUE` / `WESTHALLER`), used for the last-name sign-off of Explanatory
+    /// and Compact Note MFRs (AFH 33-337 p. 188). Generational suffixes are skipped.
+    pub fn last_name(&self) -> String {
+        let base = self.name_line.split(',').next().unwrap_or("").trim();
+        let mut tokens: Vec<&str> = base.split_whitespace().collect();
+        if tokens.len() >= 2
+            && tokens.last().is_some_and(|t| {
+                matches!(
+                    t.trim_end_matches('.').to_ascii_uppercase().as_str(),
+                    "JR" | "SR" | "II" | "III" | "IV" | "V"
+                )
+            })
+        {
+            tokens.pop();
+        }
+        tokens.last().copied().unwrap_or("").to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentItem {
     pub id: Uuid,
@@ -133,6 +154,49 @@ pub struct AttachmentItem {
     pub copies: Option<u8>,
     pub separate_cover: bool,
     pub notal: bool,
+}
+
+impl AttachmentItem {
+    /// Closing-list text per AFH 33-337 p. 172 examples: the description followed by the
+    /// classification symbol and copy count in parentheses (`SAF CIO/A6 Memo, 30 Jun 12 (U)(2)`),
+    /// then `(sep cover)` and `(NOTAL)`. Tags already typed into the description are not repeated.
+    pub fn formatted_description(&self) -> String {
+        let mut out = self.description.trim().to_string();
+        let lower = out.to_ascii_lowercase();
+        let mut tags = String::new();
+        if let Some(c) = self.classification.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            let tag = if c.starts_with('(') && c.ends_with(')') {
+                c.to_string()
+            } else {
+                format!("({c})")
+            };
+            if !out.contains(&tag) {
+                tags.push_str(&tag);
+            }
+        }
+        if let Some(copies) = self.copies.filter(|&c| c > 1) {
+            let tag = format!("({copies})");
+            if !out.ends_with(&tag) {
+                tags.push_str(&tag);
+            }
+        }
+        let push = |out: &mut String, tag: &str| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tag);
+        };
+        if !tags.is_empty() {
+            push(&mut out, &tags);
+        }
+        if self.separate_cover && !lower.contains("sep cover") {
+            push(&mut out, "(sep cover)");
+        }
+        if self.notal && !lower.contains("(notal)") {
+            push(&mut out, "(NOTAL)");
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,15 +218,15 @@ pub struct IndorsementBlock {
 }
 
 impl IndorsementBlock {
-    /// Formats the AFH 33-337 ordinal label, e.g. `1st Ind`, `2nd Ind`, `3rd Ind`, `4th Ind`.
+    /// Formats the AFH 33-337 ordinal label using military ordinals (p. 182):
+    /// `1st Ind`, `2d Ind`, `3d Ind`, `4th Ind` (never `2nd` / `3rd`).
     pub fn ordinal_label(&self) -> String {
         let n = self.number;
         let suffix = match n % 100 {
             11..=13 => "th",
             _ => match n % 10 {
                 1 => "st",
-                2 => "nd",
-                3 => "rd",
+                2 | 3 => "d",
                 _ => "th",
             },
         };
@@ -712,11 +776,11 @@ mod tests {
 
         let second = doc.add_indorsement("20 FW/CC", "9 AF/CC");
         assert_eq!(second.number, 2);
-        assert_eq!(second.ordinal_label(), "2nd Ind");
+        assert_eq!(second.ordinal_label(), "2d Ind");
 
         let third = doc.add_indorsement("9 AF/CC", "ACC/CC");
         assert_eq!(third.number, 3);
-        assert_eq!(third.ordinal_label(), "3rd Ind");
+        assert_eq!(third.ordinal_label(), "3d Ind");
 
         let fourth = doc.add_indorsement("ACC/CC", "HQ USAF/A3");
         assert_eq!(fourth.number, 4);
@@ -732,5 +796,57 @@ mod tests {
         assert_eq!(block.ordinal_label(), "13th Ind");
         block.number = 21;
         assert_eq!(block.ordinal_label(), "21st Ind");
+        block.number = 22;
+        assert_eq!(block.ordinal_label(), "22d Ind");
+        block.number = 23;
+        assert_eq!(block.ordinal_label(), "23d Ind");
+    }
+
+    #[test]
+    fn signature_last_name_skips_rank_service_and_suffix() {
+        let sig = |name: &str| SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: String::new(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        };
+        assert_eq!(sig("BESTIN D. BLUE").last_name(), "BLUE");
+        assert_eq!(sig("MARTEL R. WESTHALLER III, Col, USAF, DC").last_name(), "WESTHALLER");
+        assert_eq!(sig("").last_name(), "");
+    }
+
+    #[test]
+    fn attachment_description_follows_tongue_and_quill_examples() {
+        let item = |desc: &str, cls: Option<&str>, copies: Option<u8>, sep: bool, notal: bool| {
+            AttachmentItem {
+                id: Uuid::new_v4(),
+                description: desc.into(),
+                classification: cls.map(Into::into),
+                copies,
+                separate_cover: sep,
+                notal,
+            }
+        };
+        assert_eq!(
+            item("SAF CIO/A6 Memo, 30 Jun 12", Some("U"), Some(2), false, false)
+                .formatted_description(),
+            "SAF CIO/A6 Memo, 30 Jun 12 (U)(2)"
+        );
+        assert_eq!(
+            item("380 FMS/CC Msg, 232300Z May 12", None, Some(1), false, true)
+                .formatted_description(),
+            "380 FMS/CC Msg, 232300Z May 12 (NOTAL)"
+        );
+        assert_eq!(
+            item("AFI XX-XXXX, 14 May 12", None, None, true, false).formatted_description(),
+            "AFI XX-XXXX, 14 May 12 (sep cover)"
+        );
+        // Tags already typed by the author are not duplicated.
+        assert_eq!(
+            item("SAF/CIO Memo, 3 Aug 12 (S)", Some("(S)"), None, false, false)
+                .formatted_description(),
+            "SAF/CIO Memo, 3 Aug 12 (S)"
+        );
     }
 }

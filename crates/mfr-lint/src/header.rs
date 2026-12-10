@@ -399,6 +399,23 @@ mod tests {
     }
 
     #[test]
+    fn hdr_002_accepts_tongue_and_quill_subject_examples() {
+        // AFH 33-337 p. 167: none of these may be flagged as non-Title Case.
+        for subject in [
+            "Letter of Appreciation (SSgt Angela Harkins)",
+            "Self-Inspection Checklist Completion (SUSPENSE: 23 September 2014)",
+            "PACAF Work Center Standard (PACAF Memo, Same Subject, 6 June 2012)",
+            "DoD Records Guidance",
+        ] {
+            let doc = MfrDocument::new_mfr(subject);
+            assert!(!ids(&doc).contains(&"TNQ-HDR-002"), "{subject}");
+        }
+        let mut doc = MfrDocument::new_mfr("self-inspection checklist completion");
+        crate::apply_fix(&mut doc, &FixAction::TitleCaseSubject);
+        assert_eq!(doc.subject, "Self-Inspection Checklist Completion");
+    }
+
+    #[test]
     fn hdr_002_skipped_for_note_kinds() {
         let mut doc = MfrDocument::new_mfr("lower case");
         doc.kind = DocumentKind::MfrCompactNote;
