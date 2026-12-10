@@ -1,0 +1,593 @@
+use super::*;
+use mfr_core::{AttachmentItem, OriginAddress, Paragraph};
+
+const EPS: f32 = 0.01;
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < EPS
+}
+
+const SENTENCE: &str = "This sentence is written to occupy a realistic amount of horizontal space on the page.";
+
+/// A paragraph of roughly `lines` wrapped lines at 12 pt / 1" margins.
+fn text_of_lines(lines: usize) -> String {
+    let mut s = String::new();
+    while wrap_text(&s, 468.0, 468.0, 12.0).len() < lines || s.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(SENTENCE);
+    }
+    s
+}
+
+fn signature(name: &str) -> SignatureBlock {
+    SignatureBlock {
+        name_line: name.to_string(),
+        title_or_office_line: "20 FW/CC".to_string(),
+        organization_line: None,
+        electronic_signed_stamp: false,
+        person_id: None,
+    }
+}
+
+fn doc_with(paragraphs: Vec<Paragraph>) -> MfrDocument {
+    let mut doc = MfrDocument::new_mfr("Layout Engine Test");
+    doc.paragraphs = paragraphs;
+    doc.signature = Some(signature("JOHN A. DOE"));
+    doc
+}
+
+fn elements(r: &RenderedDocument, kind: ElementKind) -> Vec<(usize, &RenderedElement)> {
+    r.pages
+        .iter()
+        .flat_map(|p| p.elements.iter().map(move |e| (p.index, e)))
+        .filter(|(_, e)| e.kind == kind)
+        .collect()
+}
+
+fn first(r: &RenderedDocument, kind: ElementKind) -> &RenderedElement {
+    elements(r, kind)
+        .first()
+        .map(|(_, e)| *e)
+        .unwrap_or_else(|| panic!("missing {kind:?}"))
+}
+
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn short_memo_uses_wider_margins() {
+    let doc = MfrDocument::new_mfr("Short Test");
+    let metrics = compute_layout_metrics(&doc);
+    assert_eq!(metrics.margins.left_pt, 1.5 * INCH_PT);
+    assert_eq!(metrics.page_count, 1);
+    assert_eq!(metrics.font_size_pt, 12.0);
+    assert_eq!(metrics.signature_x_pt, 4.5 * INCH_PT);
+}
+
+#[test]
+fn dynamic_margin_tiers_and_strict_override() {
+    let mut doc = doc_with(vec![Paragraph::new(0, text_of_lines(5))]);
+    assert_eq!(compute_layout_metrics(&doc).margins.left_pt, 1.5 * INCH_PT);
+
+    doc.paragraphs = vec![Paragraph::new(0, text_of_lines(15))];
+    let m = compute_layout_metrics(&doc);
+    assert!((10..20).contains(&m.estimated_body_lines));
+    assert_eq!(m.margins.left_pt, 1.25 * INCH_PT);
+    assert_eq!(m.margins.right_pt, 1.25 * INCH_PT);
+
+    doc.paragraphs = vec![Paragraph::new(0, text_of_lines(25))];
+    assert_eq!(compute_layout_metrics(&doc).margins.left_pt, 1.0 * INCH_PT);
+
+    doc.paragraphs = vec![Paragraph::new(0, "Tiny.")];
+    doc.auto_margins = false;
+    let m = compute_layout_metrics(&doc);
+    assert_eq!(m.margins, PageMargins::standard());
+    assert_eq!(m.margins.bottom_pt, INCH_PT);
+}
+
+#[test]
+fn letterhead_on_first_page_only() {
+    let doc = doc_with(vec![Paragraph::new(0, text_of_lines(80))]);
+    let r = layout_document(&doc);
+    assert!(r.pages.len() >= 2);
+
+    let dept = first(&r, ElementKind::LetterheadDepartment);
+    let org = first(&r, ElementKind::LetterheadOrganization);
+    assert!(approx(dept.y_pt, 0.625 * INCH_PT));
+    assert_eq!(dept.font_size_pt, 12.0);
+    assert_eq!(dept.font, FontFace::CopperplateGothicBold);
+    assert_eq!(dept.align, TextAlign::Center);
+    assert!(approx(dept.x_pt + dept.width_pt / 2.0, LETTER_WIDTH_PT / 2.0));
+    assert!(approx(org.y_pt, dept.y_pt + 12.0 + 3.0));
+    assert_eq!(org.font_size_pt, 10.5);
+    assert_eq!(r.pages[0].seal, Some(SEAL_RECT));
+
+    for page in &r.pages[1..] {
+        assert!(page.is_continuation);
+        assert!(page.seal.is_none());
+        assert!(page.elements.iter().all(|e| !matches!(
+            e.kind,
+            ElementKind::LetterheadDepartment | ElementKind::LetterheadOrganization
+        )));
+    }
+
+    let mut plain = doc.clone();
+    plain.letterhead.mode = LetterheadMode::PlainBond;
+    let r = layout_document(&plain);
+    assert!(elements(&r, ElementKind::LetterheadDepartment).is_empty());
+    assert!(r.pages[0].seal.is_none());
+    // Date position is unaffected by letterhead mode.
+    assert!(approx(first(&r, ElementKind::Date).y_pt, 1.75 * INCH_PT));
+}
+
+#[test]
+fn date_flush_right_at_one_and_three_quarter_inches() {
+    let mut doc = doc_with(vec![Paragraph::new(0, text_of_lines(25))]);
+    doc.auto_margins = false;
+    let r = layout_document(&doc);
+    let date = first(&r, ElementKind::Date);
+    assert!(approx(date.y_pt, 1.75 * INCH_PT));
+    assert!(approx(date.x_pt + date.width_pt, LETTER_WIDTH_PT - INCH_PT));
+    assert_eq!(date.align, TextAlign::Right);
+    assert_eq!(date.text, doc.formatted_date());
+}
+
+#[test]
+fn heading_lines_follow_afh_spacing() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.memorandum_for = vec!["20 OG/CC".into(), "20 MXG/CC".into()];
+    doc.from = Some(OriginAddress {
+        org_symbol: "20 FW/CC".into(),
+        street_address: None,
+        city_state_zip: None,
+    });
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let date = first(&r, ElementKind::Date);
+    let memo = elements(&r, ElementKind::MemorandumFor);
+    // Label, first address, second address aligned under the first.
+    assert_eq!(memo[0].1.text, "MEMORANDUM FOR  ");
+    assert!(approx(memo[0].1.y_pt, date.y_pt + 2.0 * lh));
+    assert!(approx(memo[2].1.x_pt, memo[1].1.x_pt));
+    assert!(approx(memo[2].1.y_pt, memo[1].1.y_pt + lh));
+    let from = first(&r, ElementKind::From);
+    assert!(approx(from.y_pt, memo[2].1.y_pt + 2.0 * lh));
+    let subject = first(&r, ElementKind::Subject);
+    assert_eq!(subject.text, "SUBJECT:  ");
+    assert!(approx(subject.y_pt, from.y_pt + 2.0 * lh));
+    let body = first(&r, ElementKind::ParagraphText);
+    assert!(approx(body.y_pt, subject.y_pt + 2.0 * lh));
+
+    // MFRs omit FROM:.
+    doc.kind = DocumentKind::MfrSeparatePage;
+    let r = layout_document(&doc);
+    assert!(elements(&r, ElementKind::From).is_empty());
+}
+
+#[test]
+fn subject_continuation_aligns_under_title() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.subject = "Very Long Subject ".repeat(12);
+    let r = layout_document(&doc);
+    let subj = elements(&r, ElementKind::Subject);
+    assert!(subj.len() >= 3);
+    assert!(approx(subj[1].1.x_pt, subj[0].1.x_pt + subj[0].1.width_pt));
+    assert!(approx(subj[2].1.x_pt, subj[1].1.x_pt));
+}
+
+#[test]
+fn single_paragraph_is_unnumbered_and_flush_left() {
+    let doc = doc_with(vec![Paragraph::new(0, text_of_lines(3))]);
+    let r = layout_document(&doc);
+    assert!(elements(&r, ElementKind::ParagraphLabel).is_empty());
+    for (_, e) in elements(&r, ElementKind::ParagraphText) {
+        assert!(approx(e.x_pt, r.metrics.margins.left_pt));
+    }
+}
+
+#[test]
+fn seven_level_labels_align_and_continuations_wrap_flush_left() {
+    let long = text_of_lines(3);
+    let paras: Vec<Paragraph> = (0..7).map(|d| Paragraph::new(d, long.clone())).collect();
+    let mut doc = doc_with(paras);
+    doc.auto_margins = false;
+    let r = layout_document(&doc);
+    let left = r.metrics.margins.left_pt;
+
+    let labels = elements(&r, ElementKind::ParagraphLabel);
+    let texts: Vec<&str> = labels.iter().map(|(_, e)| e.text.as_str()).collect();
+    assert_eq!(texts, ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"]);
+    let underlined: Vec<bool> = labels.iter().map(|(_, e)| e.underline).collect();
+    assert_eq!(underlined, [false, false, false, false, true, true, false]);
+    assert!(approx(labels[0].1.x_pt, left));
+
+    let body = elements(&r, ElementKind::ParagraphText);
+    // First text line of each paragraph sits on the same row as its label.
+    let firsts: Vec<&RenderedElement> = labels
+        .iter()
+        .map(|(_, l)| {
+            body.iter()
+                .find(|(_, t)| approx(t.y_pt, l.y_pt))
+                .expect("text on label row")
+                .1
+        })
+        .collect();
+    for d in 0..7 {
+        let label = labels[d].1;
+        let sep = text_width_pt("  ", 12.0);
+        assert!(approx(firsts[d].x_pt, label.x_pt + label.width_pt + sep));
+        if d > 0 {
+            // Label aligns under the first character of the parent's text.
+            assert!(approx(label.x_pt, firsts[d - 1].x_pt));
+        }
+    }
+    // Every line other than a paragraph's first line is flush left.
+    let first_rows: Vec<f32> = labels.iter().map(|(_, l)| l.y_pt).collect();
+    let continuations: Vec<_> = body
+        .iter()
+        .filter(|(_, t)| !first_rows.iter().any(|&y| approx(y, t.y_pt)))
+        .collect();
+    assert!(continuations.len() >= 7);
+    for (_, e) in continuations {
+        assert!(approx(e.x_pt, left));
+    }
+    // Nothing runs past the right margin.
+    let right = LETTER_WIDTH_PT - r.metrics.margins.right_pt;
+    for (_, e) in body {
+        assert!(e.x_pt + e.width_pt <= right + EPS);
+    }
+}
+
+#[test]
+fn single_page_has_no_page_number() {
+    let doc = doc_with(vec![Paragraph::new(0, "Short.")]);
+    let r = layout_document(&doc);
+    assert_eq!(r.pages.len(), 1);
+    assert!(elements(&r, ElementKind::PageNumber).is_empty());
+}
+
+fn multi_page_doc(pages: usize) -> MfrDocument {
+    let mut doc = doc_with(
+        (0..pages * 12)
+            .map(|_| Paragraph::new(0, text_of_lines(3)))
+            .collect(),
+    );
+    doc.auto_fit_font = false;
+    doc
+}
+
+#[test]
+fn continuation_pages_numbered_from_page_two() {
+    let doc = multi_page_doc(3);
+    let r = layout_document(&doc);
+    assert!(r.pages.len() >= 3);
+    let lh = r.line_height_pt;
+    let nums = elements(&r, ElementKind::PageNumber);
+    assert_eq!(nums.len(), r.pages.len() - 1);
+    for (page, e) in nums {
+        assert!(page >= 1);
+        assert_eq!(e.text, (page + 1).to_string());
+        assert!(approx(e.y_pt, 0.5 * INCH_PT));
+        assert!(approx(
+            e.x_pt + e.width_pt,
+            LETTER_WIDTH_PT - r.metrics.margins.right_pt
+        ));
+    }
+    for page in &r.pages[1..] {
+        let top = page
+            .elements
+            .iter()
+            .filter(|e| e.kind != ElementKind::PageNumber)
+            .map(|e| e.y_pt)
+            .fold(f32::MAX, f32::min);
+        assert!(approx(top, 0.5 * INCH_PT + 4.0 * lh));
+    }
+    // Nothing crosses the bottom margin.
+    for page in &r.pages {
+        for e in &page.elements {
+            assert!(e.y_pt + lh <= LETTER_HEIGHT_PT - INCH_PT + EPS);
+        }
+    }
+}
+
+#[test]
+fn two_page_numbering_is_toggleable() {
+    let mut doc = multi_page_doc(2);
+    let pages = layout_document(&doc).pages.len();
+    let mut n = doc.paragraphs.len();
+    while layout_document(&doc).pages.len() != 2 {
+        n = if pages > 2 { n - 1 } else { n + 1 };
+        doc.paragraphs.truncate(n.min(doc.paragraphs.len()));
+        while doc.paragraphs.len() < n {
+            doc.paragraphs.push(Paragraph::new(0, text_of_lines(3)));
+        }
+    }
+    doc.show_page_numbers_on_two_page = true;
+    assert_eq!(elements(&layout_document(&doc), ElementKind::PageNumber).len(), 1);
+    doc.show_page_numbers_on_two_page = false;
+    let r = layout_document(&doc);
+    assert!(elements(&r, ElementKind::PageNumber).is_empty());
+    // Text placement on page 2 is identical either way.
+    let top = r.pages[1].elements.iter().map(|e| e.y_pt).fold(f32::MAX, f32::min);
+    assert!(approx(top, continuation_text_top(r.line_height_pt)));
+}
+
+/// Groups body-text rows by paragraph, keyed by the paragraph's label row order.
+fn paragraph_rows_per_page(r: &RenderedDocument) -> Vec<Vec<usize>> {
+    // For each paragraph (in order) count rows per page.
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for page in &r.pages {
+        let mut rows: Vec<(f32, bool)> = page
+            .elements
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::ParagraphText | ElementKind::ParagraphLabel))
+            .map(|e| (e.y_pt, e.kind == ElementKind::ParagraphLabel))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        rows.dedup_by(|a, b| approx(a.0, b.0));
+        let lh = r.line_height_pt;
+        let mut prev_y: Option<f32> = None;
+        for (y, is_label) in rows {
+            let contiguous = prev_y.is_some_and(|p| approx(y, p + lh));
+            // A label starts a new paragraph; an unlabeled row at the top of a page continues
+            // the previous page's paragraph.
+            if is_label || out.is_empty() || (!contiguous && prev_y.is_some()) {
+                out.push(vec![0; r.pages.len()]);
+            }
+            out.last_mut().unwrap()[page.index] += 1;
+            prev_y = Some(y);
+        }
+    }
+    out
+}
+
+#[test]
+fn widow_orphan_rules_hold_across_many_lengths() {
+    for n in 8..40 {
+        let paras: Vec<Paragraph> = (0..n)
+            .map(|i| Paragraph::new(0, text_of_lines(1 + (i * 7) % 6)))
+            .collect();
+        let mut doc = doc_with(paras);
+        doc.auto_fit_font = false;
+        let r = layout_document(&doc);
+        for counts in paragraph_rows_per_page(&r) {
+            let total: usize = counts.iter().sum();
+            let pages_used = counts.iter().filter(|&&c| c > 0).count();
+            if total < 4 {
+                assert_eq!(pages_used, 1, "short paragraph split (n={n}): {counts:?}");
+            }
+            for &c in &counts {
+                assert!(c == 0 || c >= 2 || pages_used == 1, "widow/orphan (n={n}): {counts:?}");
+            }
+        }
+        // Every continuation page carries at least 2 lines of body text.
+        for page in &r.pages[1..] {
+            let rows = page
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .count();
+            assert!(rows >= 2, "page {} has {rows} text lines (n={n})", page.index);
+        }
+    }
+}
+
+#[test]
+fn signature_never_alone_on_continuation_page() {
+    let mut saw_pull = false;
+    for n in 10..160 {
+        // Alternate uniform and mixed paragraph lengths to hit every break position.
+        let paras: Vec<Paragraph> = (0..n / 2)
+            .map(|i| Paragraph::new(0, text_of_lines(if n % 2 == 0 { 2 } else { 1 + (i * 5) % 7 })))
+            .collect();
+        let mut doc = doc_with(paras);
+        doc.auto_fit_font = false;
+        let r = layout_document(&doc);
+        let (sig_page, _) = elements(&r, ElementKind::SignatureBlock)[0];
+        if sig_page > 0 {
+            let text_rows = r.pages[sig_page]
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .count();
+            assert!(text_rows >= 2, "signature alone on page {sig_page} (n={n})");
+        }
+        if r.lines_pulled_for_signature > 0 {
+            saw_pull = true;
+            assert!(r.metrics.signature_orphaned);
+        }
+    }
+    assert!(saw_pull, "expected at least one layout that needed pull-back");
+}
+
+#[test]
+fn auto_fit_scales_font_to_avoid_orphaned_signature() {
+    let mut found = false;
+    for n in 10..120 {
+        let paras: Vec<Paragraph> = (0..n).map(|_| Paragraph::new(0, text_of_lines(2))).collect();
+        let mut doc = doc_with(paras);
+        doc.auto_fit_font = false;
+        let fixed = layout_document(&doc);
+        if !fixed.metrics.signature_orphaned {
+            continue;
+        }
+        doc.auto_fit_font = true;
+        let fitted = layout_document(&doc);
+        if fitted.metrics.font_size_pt < 12.0 {
+            found = true;
+            assert!(!fitted.metrics.signature_orphaned);
+            assert!([11.0, 10.0].contains(&fitted.metrics.font_size_pt));
+            assert_eq!(fitted.lines_pulled_for_signature, 0);
+            assert!(fitted
+                .pages
+                .iter()
+                .flat_map(|p| &p.elements)
+                .filter(|e| e.font == FontFace::TimesRoman)
+                .all(|e| e.font_size_pt == fitted.metrics.font_size_pt));
+        } else {
+            // Scaling could not help: falls back to 12 pt with pulled text.
+            assert!(fitted.metrics.signature_orphaned);
+            assert!(fitted.lines_pulled_for_signature > 0);
+        }
+    }
+    assert!(found, "expected auto-fit to resolve at least one orphan case");
+}
+
+#[test]
+fn signature_rects_primary_and_junior() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body text."), Paragraph::new(0, "More.")]);
+    doc.auto_margins = false;
+    doc.dual_signature_left = Some(signature("JANE B. ROE"));
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    assert_eq!(r.signatures.len(), 2);
+    let primary = r.signatures.iter().find(|s| s.role == SignatureRole::Primary).unwrap();
+    let junior = r.signatures.iter().find(|s| s.role == SignatureRole::Junior).unwrap();
+    assert!(approx(primary.x_pt, 4.5 * INCH_PT));
+    assert!(approx(junior.x_pt, INCH_PT));
+    assert!(approx(primary.y_pt, junior.y_pt));
+    assert!(approx(primary.height_pt, 3.0 * lh));
+    assert!(junior.x_pt + junior.width_pt < primary.x_pt);
+
+    let name = elements(&r, ElementKind::SignatureBlock)[0].1;
+    let jname = elements(&r, ElementKind::JuniorSignatureBlock)[0].1;
+    assert_eq!(name.text, "JOHN A. DOE");
+    assert_eq!(jname.text, "JANE B. ROE");
+    assert!(approx(name.x_pt, 4.5 * INCH_PT));
+    assert!(approx(jname.x_pt, INCH_PT));
+    assert!(approx(name.y_pt, jname.y_pt));
+    assert!(approx(primary.y_pt + primary.height_pt, name.y_pt));
+    // Signature on the 5th line below the last line of text.
+    let last_text = elements(&r, ElementKind::ParagraphText).last().unwrap().1;
+    assert!(approx(name.y_pt, last_text.y_pt + 5.0 * lh));
+}
+
+#[test]
+fn authority_line_and_signed_stamp_positions() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body text.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.authority_line = Some("FOR THE COMMANDER".into());
+    doc.signature.as_mut().unwrap().electronic_signed_stamp = true;
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let text = first(&r, ElementKind::ParagraphText);
+    let auth = first(&r, ElementKind::AuthorityLine);
+    let stamp = first(&r, ElementKind::SignedStamp);
+    let name = first(&r, ElementKind::SignatureBlock);
+    assert!(approx(auth.x_pt, 4.5 * INCH_PT));
+    assert!(approx(auth.y_pt, text.y_pt + 2.0 * lh));
+    assert!(approx(name.y_pt, auth.y_pt + 5.0 * lh));
+    assert!(approx(stamp.y_pt, name.y_pt - lh));
+    assert!(approx(stamp.x_pt, name.x_pt));
+}
+
+#[test]
+fn long_signature_lines_wrap_under_third_character() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.auto_margins = false;
+    doc.signature.as_mut().unwrap().title_or_office_line =
+        "Commander, Extraordinarily Long Organizational Duty Title Wing".into();
+    let r = layout_document(&doc);
+    let rows = elements(&r, ElementKind::SignatureBlock);
+    assert!(rows.len() >= 3);
+    let title = rows[1].1;
+    let cont = rows[2].1;
+    assert!(approx(title.x_pt, 4.5 * INCH_PT));
+    assert!(approx(cont.x_pt, title.x_pt + text_width_pt("Co", 12.0)));
+}
+
+fn attachment(desc: &str) -> AttachmentItem {
+    AttachmentItem {
+        id: Paragraph::new(0, "").id,
+        description: desc.to_string(),
+        classification: None,
+        copies: None,
+        separate_cover: false,
+        notal: false,
+    }
+}
+
+#[test]
+fn attachments_follow_signature_block() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.attachments = vec![attachment("Memo, 1 Jan 26"), attachment("Roster")];
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let atch = elements(&r, ElementKind::Attachments);
+    let sig_last = elements(&r, ElementKind::SignatureBlock).last().unwrap().1;
+    assert_eq!(atch[0].1.text, "2 Attachments:");
+    assert!(approx(atch[0].1.y_pt, sig_last.y_pt + 3.0 * lh));
+    assert!(approx(atch[0].1.x_pt, r.metrics.margins.left_pt));
+    assert_eq!(atch[1].1.text, "1. ");
+    assert!(!r.attachments_on_separate_page);
+
+    doc.attachments.truncate(1);
+    let r = layout_document(&doc);
+    let atch = elements(&r, ElementKind::Attachments);
+    assert_eq!(atch[0].1.text, "Attachment:");
+    assert_eq!(atch[1].1.text, "Memo, 1 Jan 26");
+}
+
+#[test]
+fn attachments_overflow_to_separate_page() {
+    let mut saw_overflow = false;
+    for n in 20..70 {
+        let paras: Vec<Paragraph> = (0..n).map(|_| Paragraph::new(0, text_of_lines(2))).collect();
+        let mut doc = doc_with(paras);
+        doc.auto_fit_font = false;
+        doc.attachments = (0..8).map(|i| attachment(&format!("Item {i}"))).collect();
+        let r = layout_document(&doc);
+        let atch = elements(&r, ElementKind::Attachments);
+        let (sig_page, _) = elements(&r, ElementKind::SignatureBlock)[0];
+        if !r.attachments_on_separate_page {
+            // Either fits below the signature or moves whole to the next page.
+            assert!(atch.iter().all(|(p, _)| *p == atch[0].0));
+            continue;
+        }
+        saw_overflow = true;
+        assert_eq!(atch[0].0, sig_page);
+        assert_eq!(atch[0].1.text, "8 Attachments (listed on next page)");
+        let last = r.pages.len() - 1;
+        assert!(last > sig_page);
+        let listed: Vec<_> = atch.iter().filter(|(p, _)| *p == last).collect();
+        assert_eq!(listed[0].1.text, "8 Attachments:");
+        assert!(listed.len() > 8);
+        // The list is never split across pages.
+        assert!(atch.iter().all(|(p, _)| *p == sig_page || *p == last));
+        assert!(r.pages[last]
+            .elements
+            .iter()
+            .all(|e| matches!(e.kind, ElementKind::Attachments | ElementKind::PageNumber)));
+    }
+    assert!(saw_overflow, "expected an attachments overflow case");
+}
+
+#[test]
+fn closing_cc_and_distribution_spacing() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.courtesy_copies = vec![mfr_core::CourtesyCopyItem {
+        id: Paragraph::new(0, "").id,
+        recipient: "20 OG/CC".into(),
+        note: Some("wo/Atch".into()),
+    }];
+    doc.distribution = vec!["20 MXG/CC".into()];
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let sig_last = elements(&r, ElementKind::SignatureBlock).last().unwrap().1;
+    let cc = elements(&r, ElementKind::CourtesyCopies);
+    assert_eq!(cc[0].1.text, "cc:");
+    assert!(approx(cc[0].1.y_pt, sig_last.y_pt + 3.0 * lh));
+    assert_eq!(cc[1].1.text, "20 OG/CC wo/Atch");
+    let dist = first(&r, ElementKind::Distribution);
+    assert!(approx(dist.y_pt, cc[1].1.y_pt + 2.0 * lh));
+}
+
+#[test]
+fn layout_is_deterministic() {
+    let doc = multi_page_doc(2);
+    assert_eq!(layout_document(&doc), layout_document(&doc));
+    assert_eq!(compute_layout_metrics(&doc), layout_document(&doc).metrics);
+}
+
