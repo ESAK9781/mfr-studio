@@ -8,7 +8,7 @@ This repository builds **MFR Studio**, an ultra-fast, minimalist desktop applica
 
 When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete tasker 06"*):
 
-1. **Read your tasker** in `TODO.txt` (indexed `01` through `19`).
+1. **Read your tasker** in `TODO.txt` (indexed `01` through `25`).
 2. **Read `SPEC.md`** for exact AFH 33-337 rules, data models, and architecture. Reference `afh33-337.pdf` (Chapter 14, PDF pages 171–198) if you need to verify any Air Force correspondence standard.
 3. **Respect crate & file boundaries strictly.** Multiple agents run concurrently in separate git worktrees. Only modify files listed in your tasker's `Scope` to prevent merge conflicts.
 4. **Do NOT mark `TODO.txt` edited** unless explicitly asked (editing `TODO.txt` from parallel worktrees causes unnecessary merge conflicts — let the coordinator update status when merging).

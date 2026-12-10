@@ -262,12 +262,10 @@ AI agents should be able to connect to MFR Studio and author 100% AFH 33-337 com
 ## 6. Minimalist UI / UX Design
 
 ### Visual Philosophy
-- **Calm, Distraction-Free Chrome**: Ultra-thin titlebar/toolbar (36px), subtle 1px hairlines, muted slate/zinc palette (Dark Mode & Light Mode), zero visual clutter.
-- **Three-Zone Adaptive Layout**:
-  1. **Left Rail (Collapsible, 220px)**: Recent MFRs, Templates button, People Cache button. Hidden by default in Focus Mode.
-  2. **Center Structured Editor (Fluid)**: Clean vertical form for Heading (`Date`, `MEMORANDUM FOR`, optional `FROM:`, `SUBJECT:`, `References`) + Keyboard-first hierarchical Paragraph Editor + Compact Closing controls (`Signature Block`, `Attachments`, `cc:`).
-  3. **Right Live Page Preview (Toggleable, 45% width)**: Accurate scaled US Letter sheet(s) rendered in Times New Roman with subtle optional margin/ruler guides (`Cmd+Shift+G`).
-- **Bottom Status Bar (24px)**: Document type badge | Word & Line count | Page count & Font size (`12pt`) | Linter pill (`0 errors · 2 warnings` — click to pop open compact diagnostics drawer) | Export button.
+- **Calm, Paper-First Chrome**: Opens directly to a sleek **Landing Page** (recent documents + template cards + instant search). When a document is opened, **no sidebars or field panels are open by default**—just an ultra-thin top toolbar (34–36px), a big central US Letter paper canvas, and a minimal bottom status strip (24px).
+- **Direct In-Document Editing**: Users click directly on any element of the US Letter sheet (Date, `MEMORANDUM FOR`, `SUBJECT:`, paragraphs, signature block, attachments, `cc:`) to edit inline in Times New Roman black ink. Subtle gutter/hover controls outside the paper margins let users add sections/subsections, indent/outdent (`Tab`/`Shift+Tab`), reorder paragraphs/references/attachments within AFH 33-337 allowable positions, insert cached signature blocks, and apply one-click Tongue & Quill lint fixes without leaving the document.
+- **On-Demand Overlays**: Command Palette (`Cmd+K`), Persistent Settings (`Cmd+,` — default letterhead/headers, formatting defaults, cached signature blocks/personnel management, MCP config), Personnel Picker (`Cmd+Shift+P`), Template Gallery (`Cmd+N`), Export & CAC Signing (`Cmd+E`), and the Diagnostics Drawer (`Cmd+Shift+D` or clicking the status pill) open cleanly on demand and stay completely hidden while writing.
+- **Native `.mfr` Document Files**: Documents save and open natively as `.mfr` files (versioned `MfrFileEnvelope` JSON) via `Cmd+S` / `Cmd+O`, CLI argument (`mfr-app path/to/doc.mfr`), or macOS Finder double-click (`CFBundleDocumentTypes` / UTI `mil.mfrstudio.mfr`).
 
 ---
 

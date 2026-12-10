@@ -2,7 +2,7 @@
 MFR STUDIO — INDEXED AGENT TASKER LIST (TODO.txt)
 ================================================================================
 Read AGENTS.md and SPEC.md before starting any tasker.
-Each tasker is indexed [01]..[19] so you can assign a worktree agent by number
+Each tasker is indexed [01]..[25] so you can assign a worktree agent by number
 (e.g., "Complete Tasker 01 from TODO.txt").
 
 EXECUTION WAVES:
@@ -10,6 +10,7 @@ EXECUTION WAVES:
   Wave 2 (After Wave 1 merges):    08, 09, 10
   Wave 3 (After Wave 2 merges):    11, 12, 13, 14, 15
   Wave 4 (After Wave 3 merges):    16, 17, 18, 19
+  Wave 5 (UI Overhaul, Settings, .mfr & T&Q Audit): 20, 21, 22, 23, 24, 25
 
 MINIMAL DEPENDENCY POLICY:
   Prefer std, use default-features = false, never add tokio / gpui-component /
@@ -316,4 +317,136 @@ WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
       - Write `docs/MCP.md` documenting setup for T3 Code, Claude Desktop, Cursor, and CLI
         agents plus example agent workflows.
       - Unit tests for all resources and prompts.
+
+--------------------------------------------------------------------------------
+WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
+--------------------------------------------------------------------------------
+
+[ ] TASKER 20 | Wave 5 | Crate: crates/mfr-app/ (landing.rs + workspace.rs routing)
+    Title: Sleek Landing / Home Page (Recent Documents & Template Launcher)
+    Deps:  None
+    Scope: Create crates/mfr-app/src/landing.rs and wire WorkspaceScreen::Landing /
+           WorkspaceScreen::Document routing in workspace.rs & main.rs. Pure gpui 0.3 only.
+    Goal:
+      - Open the app directly to a sleek, modern Landing Page (no editor chrome yet).
+      - Narrow top navbar (34-36px): subtle brand mark, instant search bar filtering
+        recent documents, Open `.mfr` button, Settings (gear) button, Dark/Light toggle.
+      - "New from Template" horizontal card strip (all built-in AFH 33-337 templates +
+        saved custom templates) with clean miniature doc preview & one-click create
+        (applying user's persistent default letterhead/settings & default author!).
+      - "Recent Documents" grid/list from LocalStore showing subject, DocumentKind badge,
+        optional `.mfr` file path, last updated timestamp, word/page count, AFH 33-337
+        compliance dot, and hover actions (Open, Duplicate, Delete). Clicking opens the
+        document straight into the central Document Canvas.
+      - Visually verify via MFR_SCREENSHOT in dark & light themes.
+
+[ ] TASKER 21 | Wave 5 | Crate: crates/mfr-app/ (canvas.rs, text_input.rs, workspace.rs)
+    Title: Direct-Manipulation WYSIWYG Document Canvas & Ultra-Thin Top Toolbar
+    Deps:  None
+    Scope: Create crates/mfr-app/src/canvas.rs, add paper-transparent styling to
+           text_input.rs, and wire the Document screen in workspace.rs. Pure gpui 0.3 only.
+    Goal:
+      - When a document is open, show ONLY a very thin top toolbar (34-36px), a big
+        central US Letter paper canvas, and a minimal bottom status strip (24px) —
+        NO left rail and NO side form panel open by default!
+      - Direct click-to-edit on the US Letter sheet itself: click Date, MEMORANDUM FOR,
+        ATTENTION:, FROM:, SUBJECT:, References, any Body Paragraph, Authority Line,
+        Signature Block(s), Attachments, cc:, or DISTRIBUTION: to edit inline in Times
+        New Roman black ink right on the paper.
+      - In-document gutter/hover controls (outside the paper margins so the sheet stays
+        clean): add paragraph, add/indent/outdent subsection (Tab/Shift+Tab), move
+        paragraphs/references/attachments up/down to AFH 33-337 allowable positions
+        (enforcing valid depth hierarchy), add/toggle optional blocks (ATTENTION:, FROM:,
+        References, Authority Line, Signature Block with quick "Pick Person" from cache,
+        Dual Signature, //SIGNED//, Attachments, cc:, DISTRIBUTION:), and inline lint
+        fix pills right on offending elements.
+      - Ultra-thin top toolbar: Home (<-), DocumentKind pill, + Section, + Subsection,
+        Signature, Letterhead, Guides, Save (.mfr), Zoom (- / Fit / +), clickable
+        AFH 33-337 pill (toggles Diagnostics Drawer on demand), Export/Sign, Settings
+        gear, Theme toggle.
+      - Visually verify via MFR_SCREENSHOT (dark, light, 1280x820, 900x700, inline edit).
+
+[ ] TASKER 22 | Wave 5 | Crates: crates/mfr-core/, crates/mfr-layout/, crates/mfr-lint/
+    Title: Full AFH 33-337 Compliance & Layout Geometry Audit
+    Deps:  None
+    Scope: Audit and fix any AFH 33-337 (afh33-337.pdf, Ch. 14, pp. 171-198) discrepancies
+           across mfr-core, mfr-layout, and mfr-lint. Zero new external crates.
+    Goal:
+      - Line-by-line verification against afh33-337.pdf Ch. 14: dynamic margins by line
+        count, 0.625" letterhead (12pt / 10.5pt, 3pt gap), 1.75" right-aligned date,
+        exact two-space header gaps, MEMORANDUM FOR multi-column/IN TURN/HQ rules,
+        ATTENTION alignment, FROM: omission on all 3 MFR forms & 3-line off-base format
+        (no comma, 2 spaces before ZIP+4), SUBJECT: Title Case & hanging wrap alignment,
+        Reference/References (a)/(b)/(NOTAL), body single-space & double-space gaps,
+        7-level paragraph numbering & parent-text alignment with flush-left wrap on
+        lines 2+, continuation pages (plain bond, 0.5" top-right page number page 2+,
+        4 lines below, widow/orphan & orphan-sig auto-fit 12->11->10pt), Authority Line
+        & Signature Block at 4.5" (5th line below, Col/Gen spelled out, 3-char wrap
+        indent, dual signatures junior-left/senior-right), Attachments (3rd line below,
+        no "as stated"/"a/s", next-page overflow), cc:, DISTRIBUTION:, AFD, and all 3
+        MFR variants (Separate-Page, Explanatory Note, Compact Note).
+      - Fix every bug/edge case found and add regression tests for each fix.
+
+[ ] TASKER 23 | Wave 5 | Crate: crates/mfr-export/
+    Title: Full AFH 33-337 Export Rendering Audit (PDF Visual, DOCX OOXML, MD, TXT)
+    Deps:  None
+    Scope: Audit and fix any rendering/compliance bugs in crates/mfr-export/ (pdf.rs,
+           docx.rs, markdown.rs, plaintext.rs). Zero new external crates.
+    Goal:
+      - Generate real PDF & DOCX outputs for all 6 DocumentKinds + a complex multi-page
+        7-level dual-signature memo with attachments/cc/distribution.
+      - Render generated PDFs to PNGs via macOS PDFKit and visually inspect them to
+        verify exact margins, letterhead, date, spacing, indentation, flush-left wrap,
+        underlined Level 5/6 labels, 4.5" signature placement, continuation page numbers,
+        and zero overlap or clipping.
+      - Audit generated .docx OOXML (document.xml, headers, styles, twips, tab stops,
+        keepNext/keepLines, Times New Roman 12pt, Copperplate first-page letterhead).
+      - Fix every rendering defect found and add regression tests.
+
+[ ] TASKER 24 | Wave 5 | Crate: crates/mfr-app/ (theme.rs, modals/*.rs, diagnostics.rs)
+    Title: Sleek Modern Theme, Narrow Chrome & Modal Polish
+    Deps:  None
+    Scope: Polish crates/mfr-app/src/theme.rs, crates/mfr-app/src/modals/*.rs, and
+           crates/mfr-app/src/diagnostics.rs. Pure gpui 0.3 only. Do not touch canvas.rs,
+           landing.rs, or modals/settings.rs.
+    Goal:
+      - Refine dark & light palettes in theme.rs for a sleek, modern, minimalist feel
+        (crisp 1px hairlines, refined surface elevation, clean typography hierarchy,
+        muted controls that stay out of the way of the white paper sheet).
+      - Polish Command Palette, Personnel Picker, Template Gallery, Export/CAC Signing
+        modal, and Diagnostics Drawer to match the narrow-chrome aesthetic with clean
+        padding, consistent keyboard shortcut badges, and crisp backdrop separation.
+      - Visually verify modals & drawer via MFR_SCREENSHOT in dark & light themes.
+
+[ ] TASKER 25 | Wave 5 | Crates: crates/mfr-store/, crates/mfr-app/ (modals/settings.rs, mfr_file.rs), scripts/
+    Title: Persistent Settings Menu & Native .mfr File Save/Open/OS Association
+    Deps:  None
+    Scope: Add AppSettings persistence to crates/mfr-store/, create
+           crates/mfr-app/src/modals/settings.rs and crates/mfr-app/src/mfr_file.rs,
+           wire Cmd+, / Cmd+S / Cmd+Shift+S / Cmd+O / CLI arg & macOS open-URL in
+           workspace.rs & main.rs, and register `.mfr` UTI in scripts/bundle_macos.sh.
+           Pure gpui 0.3 + existing workspace deps only (NO rfd/tokio).
+    Goal:
+      - Persistent `AppSettings` in LocalStore (SQLite `app_settings` table):
+        * Default Letterhead / Header (LetterheadMode, department_line, organization_line,
+          show_seal).
+        * Default formatting preferences (DateFormat, auto_margins, auto_fit_font,
+          show_page_numbers_on_two_page, theme dark/light).
+        * Applied automatically when creating new documents & restored on app launch.
+      - Sleek Persistent Settings Modal (`Cmd+,` or gear button) with clean tabs:
+        1. Defaults & Header (edit default letterhead, date format, margins, theme).
+        2. Cached Signature Blocks / People (view, add, edit, delete cached PersonRecords,
+           Set Default Author, Import from CAC, Export/Import Personnel JSON).
+        3. MCP & Files (view `mfr-mcp` path, Copy MCP Config, `.mfr` file defaults).
+      - Native `.mfr` file format support (using `mfr_core::MfrFileEnvelope`):
+        * `Cmd+S` saves directly to the document's bound `.mfr` file path (or prompts
+          with GPUI `prompt_for_new_path` defaulting to `<slug>.mfr` on first save).
+        * `Save As .mfr` (`Cmd+Shift+S` or File menu) & `Open .mfr` (`Cmd+O` / Landing
+          button via `prompt_for_paths` accepting `.mfr` & `.mfr.json`).
+        * Track `file_path` per document in LocalStore so recent documents show and
+          re-open their `.mfr` files cleanly.
+        * Support opening a `.mfr` file passed as a CLI argument (`mfr-app foo.mfr`)
+          or macOS Finder double-click (`on_open_urls` + `CFBundleDocumentTypes` &
+          `UTExportedTypeDeclarations` for `.mfr` in `scripts/bundle_macos.sh`).
+      - Unit tests for AppSettings persistence & `.mfr` file round-trip + screenshot check.
 ================================================================================
