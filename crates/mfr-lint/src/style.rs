@@ -553,7 +553,7 @@ const WHITELISTED_ACRONYMS: &[&str] = &[
     "SOME", "SOP", "SOS", "SOW", "SPC", "SPINS", "SPOC", "SQL", "SRA", "SSC", "SSGT", "SSH", "SSN",
     "ST", "SUCH", "SUN", "SW", "SYM", "TACP", "TAFMSD", "TBA", "TBD", "TBN", "TDY", "THAN", "THAT",
     "THE", "THEM", "THEN", "THEY", "THIS", "THRU", "THU", "TLS", "TN", "TO", "TOO", "TRW", "TS",
-    "TSGT", "TUE", "TURN", "TV", "TW", "TWO", "TX", "UAV", "UDM", "UFPM", "UHF", "UI", "UIF", "UK",
+    "TSGT", "TUE", "TURN", "TV", "TW", "TWO", "TX", "UAV", "UCMJ", "UDM", "UFPM", "UHF", "UI", "UIF", "UK",
     "UN", "UP", "UPON", "URI", "URL", "US", "USA", "USAF", "USAFA", "USAFE", "USAFR", "USB",
     "USCG", "USD", "USE", "USM", "USMC", "USN", "USSF", "UT", "UTC", "UTM", "UX", "UXO", "VA",
     "VADM", "VC", "VCO", "VHF", "VI", "VOLT", "VPN", "VT", "WA", "WAN", "WAY", "WE", "WED", "WERE",
@@ -652,6 +652,12 @@ fn check_unexpanded_acronyms(
         if is_pure_upper_word(tok.raw) && count_consecutive_upper_run(tokens, idx) >= 3 {
             let run = count_consecutive_upper_run(tokens, idx);
             idx += run;
+            continue;
+        }
+
+        // Skip template variable placeholders like `{{TODAY}}` or `{{AUTHOR_ORG}}`.
+        if tok.leading_punct.contains("{{") && tok.trailing_punct.contains("}}") {
+            idx += 1;
             continue;
         }
 
