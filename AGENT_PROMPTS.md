@@ -4,7 +4,7 @@
 > - **Wave 1 (`T1`–`T7`)**: Launch all 7 agents in parallel right now — they touch completely disjoint crates/modules.
 > - **Wave 2 (`T8`–`T10`)**: Launch after Wave 1 is merged.
 > - **Wave 3 (`T11`–`T15`)**: Launch after Wave 2 is merged.
-> - **Wave 4 (`T16`–`T17`)**: Launch after Wave 3 is merged.
+> - **Wave 4 (`T16`–`T19`)**: Launch after Wave 3 is merged (`T18` can even start right after Wave 2).
 
 ---
 
@@ -386,11 +386,11 @@ Verification: Run `cargo test --workspace` and `cargo check -p mfr-app` with zer
 
 ## Wave 4 — Run After Wave 3 Merges
 
-### Prompt `T16` — Persistence Wiring, App Icon Bundling & CI (`mfr-app` + Packaging)
+### Prompt `T16` — Persistence Wiring, Live MCP Sync, App Icon Bundling & CI (`mfr-app` + Packaging)
 ```text
-You are assigned Task T16 in `/Users/eli/projects/mfr_tool_2`: Auto-Save Persistence, Document Library, Native App Icon Bundling & CI.
+You are assigned Task T16 in `/Users/eli/projects/mfr_tool_2`: Auto-Save Persistence, Live MCP Sync, Document Library, Native App Icon Bundling & CI.
 
-Read `SPEC.md` (§6, §7) and `TASKS.md` (Task T16) before starting.
+Read `AGENTS.md`, `SPEC.md` (§5.4, §6, §7), and `TODO.txt` (TASKER 16) before starting.
 
 Ownership & Boundaries:
 - Wire `mfr-store::LocalStore` into `crates/mfr-app/src/workspace.rs`, add packaging scripts in `scripts/`, and add `.github/workflows/ci.yml`.
@@ -401,33 +401,86 @@ Deliverables:
    - Debounced 500ms auto-save on edits using GPUI's background timer.
    - Left rail Recent MFRs list with instant search (`Cmd/Ctrl+O`), click-to-open, duplicate, and delete.
    - Load default author profile on startup so new MFRs immediately pre-fill the user's signature block.
-2. Add macOS `.app` bundle script (`scripts/bundle_macos.sh`) packaging `mfr-app` with `assets/icon.icns` and a clean `Info.plist` (high-DPI `NSHighResolutionCapable`, `.mfr.json` document type association).
-3. Add `.github/workflows/ci.yml` running `cargo test --workspace` and `cargo clippy --workspace -- -D warnings`.
+2. Live MCP Sync:
+   - Poll SQLite `PRAGMA data_version` (~1.5s or on window focus) so documents/personnel created or modified by an external `mfr-mcp` agent appear live in the open GPUI window without clobbering active unsaved edits.
+   - Add a `"Copy MCP Config"` command in the Command Palette outputting ready-to-paste JSON server config for the local `mfr-mcp` binary.
+3. Add macOS `.app` bundle script (`scripts/bundle_macos.sh`) packaging both `mfr-app` and `mfr-mcp` with `assets/icon.icns` and a clean `Info.plist`.
+4. Add `.github/workflows/ci.yml` running `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 
-Verification: Run `cargo test --workspace` and `cargo clippy --workspace` with zero warnings.
+Verification: Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings, then merge into `main`.
 ```
 
 ---
 
-### Prompt `T17` — AFH 33-337 Golden Test Suite & Performance Benchmarks (`tests/`)
+### Prompt `T17` — AFH 33-337 Golden Test Suite, MCP E2E & Performance Benchmarks (`tests/`)
 ```text
-You are assigned Task T17 in `/Users/eli/projects/mfr_tool_2`: AFH 33-337 Golden Test Suite & Performance Benchmarks.
+You are assigned Task T17 in `/Users/eli/projects/mfr_tool_2`: AFH 33-337 Golden Test Suite, MCP Agent E2E & Performance Benchmarks.
 
-Read `SPEC.md` (§2, §3, §7), `TASKS.md` (Task T17), and reference `afh33-337.pdf` (Chapter 14, pages 178–189).
+Read `AGENTS.md`, `SPEC.md` (§2, §3, §5.4, §7), `TODO.txt` (TASKER 17), and reference `afh33-337.pdf` (Chapter 14, pages 178–189).
 
 Ownership & Boundaries:
-- Add workspace integration tests in `tests/` (or `crates/mfr-core/tests/` and `crates/mfr-export/tests/`). Do not modify UI code.
+- Add workspace integration tests in `tests/`. Do not modify UI code.
 - Minimal Dependency Policy: Pure `std` timing (`std::time::Instant`) — add ZERO benchmark crates.
 
 Deliverables:
-1. Create golden fixtures reproducing all AFH 33-337 Chapter 14 examples:
-   - Official Memorandum (p. 178), Subdividing Paragraphs (p. 180), Indorsement (p. 182), IN TURN (p. 184), After-Action Report (p. 185), Trip Report (p. 186), Separate-Page MFR (p. 188–189), Explanatory Note MFR (p. 188), and Compact Note MFR (p. 188).
-2. Assert across every golden fixture:
-   - Zero `Severity::Error` lint diagnostics from `mfr-lint`.
-   - Valid layout pagination from `mfr-layout` (no orphaned signatures).
-   - Successful export to PDF, DOCX, Markdown, and Plain Text via `mfr-export`.
-   - Successful single and dual CAC PDF signing via `mfr-sign` (`MockSmartCardProvider`).
-3. Add a performance assertion test verifying a 5-page MFR stays within `SPEC.md` budgets: lint `< 1ms`, layout `< 2ms`, PDF/DOCX export `< 50ms` (in release mode, with generous debug-mode bounds).
+1. Create golden fixtures reproducing all AFH 33-337 Chapter 14 examples (Official Memo, Subdividing Paragraphs, Indorsement, IN TURN, AAR, Trip Report, Separate-Page MFR, Explanatory Note MFR, Compact Note MFR).
+2. Assert across every golden fixture: 0 `Severity::Error` diagnostics, valid pagination (no orphaned signatures), valid PDF/DOCX/Markdown/PlainText export, and valid single & dual CAC PDF signing (`MockSmartCardProvider`).
+3. Add an end-to-end MCP stdio integration test driving `mfr-mcp` (`initialize` -> `create_document` -> `update_document` -> `set_paragraphs` -> `lint_document` -> `apply_fixes` -> `export_document`) verifying an agent can produce a 0-error, print-ready MFR.
+4. Assert performance budgets on a 5-page MFR: lint `< 1ms`, layout `< 2ms`, PDF/DOCX export `< 50ms`.
 
-Verification: Run `cargo test --workspace` and `cargo test --workspace --release` and ensure all tests pass with zero warnings.
+Verification: Run `cargo test --workspace` and `cargo test --workspace --release` with zero warnings, then merge into `main`.
+```
+
+---
+
+### Prompt `T18` — Pure-Rust MCP Server (`crates/mfr-mcp`) & Full Authoring Tool Suite
+```text
+You are assigned Task T18 in `/Users/eli/projects/mfr_tool_2`: Pure-Rust MCP Server (stdio JSON-RPC 2.0) & Full Tool Suite.
+
+Read `AGENTS.md`, `SPEC.md` (§5.4, §7), and `TODO.txt` (TASKER 18) before starting.
+
+Ownership & Boundaries:
+- Create `crates/mfr-mcp/` (lib + `mfr-mcp` binary) and register it in workspace `Cargo.toml`.
+- Minimal Dependency Policy: Pure `std::io` + `serde_json` + internal workspace crates ONLY — ZERO `tokio`, ZERO async runtimes, ZERO HTTP frameworks.
+
+Deliverables:
+1. Implement a synchronous newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout` (protocol `2024-11-05` / `2025-03-26`) supporting `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, plus `--db <path>` CLI override for isolated testing.
+2. Expose complete tool parity with human users (with strict JSON Schemas):
+   - Documents: `list_documents`, `search_documents` (FTS5), `get_document` (with layout metrics & diagnostics), `create_document`, `update_document`, `delete_document`.
+   - Outline: `set_paragraphs`, `insert_paragraph`, `update_paragraph`, `delete_paragraph`, `indent_paragraph`, `outdent_paragraph`, `move_paragraph`.
+   - Compliance & Layout: `lint_document`, `apply_fixes`, `get_layout_metrics`.
+   - Personnel & Signatures: `search_personnel`, `upsert_person`, `delete_person`, `set_default_author`, `apply_signature_from_person` (single & dual auto-ordered), `import_person_from_cac`.
+   - Templates: `list_templates`, `save_custom_template`.
+   - Export & CAC Prep: `export_document` (`pdf`, `docx`, `markdown`, `plaintext`, `mfr_json` with `fail_on_lint_errors: true` default guardrail), `list_cac_certificates`, `prepare_cac_sign_pdf` (reserves AcroForm `/Sig` widget; NEVER accepts raw smart card PINs over MCP!).
+3. Add comprehensive unit and in-memory stdio JSON-RPC round-trip tests covering every tool.
+
+Verification: Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings, then merge into `main`.
+```
+
+---
+
+### Prompt `T19` — MCP Resources (AFH 33-337 Guide), Guided Prompts & Client Setup Docs
+```text
+You are assigned Task T19 in `/Users/eli/projects/mfr_tool_2`: MCP Resources, Guided Prompts & Client Setup Docs.
+
+Read `AGENTS.md`, `SPEC.md` (§5.4), and `TODO.txt` (TASKER 19) before starting.
+
+Ownership & Boundaries:
+- Add `crates/mfr-mcp/src/resources.rs`, `crates/mfr-mcp/src/prompts.rs` (wired into `crates/mfr-mcp/`), and `docs/MCP.md`.
+- Minimal Dependency Policy: Pure `std` + `serde_json` + internal crates — ZERO new dependencies.
+
+Deliverables:
+1. Implement `resources/list`, `resources/templates/list`, and `resources/read`:
+   - `mfr://rules/afh33-337`: Concise machine-readable Tongue & Quill writing & formatting guide so agents draft compliant MFRs on the first try.
+   - `mfr://templates`: Built-in + custom templates catalog JSON.
+   - `mfr://personnel`: Cached personnel directory JSON.
+   - `mfr://documents/{id}` and `mfr://documents/{id}/text`.
+2. Implement `prompts/list` and `prompts/get`:
+   - `draft_mfr` (guided compliant MFR workflow with mandatory `lint_document` + `apply_fixes` loop).
+   - `review_mfr` (AFH 33-337 compliance audit & fix workflow).
+   - `convert_notes_to_mfr` (raw notes -> structured Separate-Page MFR).
+3. Write `docs/MCP.md` with copy-paste setup configs for T3 Code, Claude Desktop, Cursor, and CLI agents.
+4. Add unit tests covering all resources and prompts.
+
+Verification: Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings, then merge into `main`.
 ```

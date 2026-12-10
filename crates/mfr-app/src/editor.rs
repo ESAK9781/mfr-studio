@@ -15,8 +15,10 @@ use mfr_core::{
     OriginAddress, Paragraph, ReferenceItem, SignatureBlock, compute_paragraph_labels,
     to_title_case,
 };
+use mfr_lint::DiagnosticTarget;
 use uuid::Uuid;
 
+use crate::preview::EditorField;
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::Theme;
 use crate::workspace::WorkspaceView;
@@ -116,6 +118,60 @@ impl Field {
             Field::CourtesyCopies => "one per line, e.g. 20 FW/CC wo/Atch",
             Field::Distribution => "one per line",
         }
+    }
+
+    /// Lint header key (`DiagnosticTarget::Header`) this field belongs to.
+    pub fn header_key(self) -> Option<&'static str> {
+        Some(match self {
+            Field::Date => "DATE",
+            Field::MemoFor => "MEMORANDUM FOR",
+            Field::Attention => "ATTENTION",
+            Field::FromOrg | Field::FromStreet | Field::FromCity => "FROM",
+            Field::Subject => "SUBJECT",
+            Field::References => "REFERENCES",
+            Field::CourtesyCopies => "CC",
+            Field::Distribution => "DISTRIBUTION",
+            _ => return None,
+        })
+    }
+
+    /// Whether a lint diagnostic target (selected in the diagnostics drawer) points at this field.
+    pub fn is_highlighted_by(self, target: Option<&DiagnosticTarget>) -> bool {
+        match target {
+            Some(DiagnosticTarget::Header(h)) => {
+                self.header_key().is_some_and(|k| k.eq_ignore_ascii_case(h))
+            }
+            Some(DiagnosticTarget::Signature) => matches!(
+                self,
+                Field::SigName
+                    | Field::SigTitle
+                    | Field::SigOrg
+                    | Field::DualName
+                    | Field::DualTitle
+                    | Field::DualOrg
+            ),
+            Some(DiagnosticTarget::Attachment(_)) => self == Field::Attachments,
+            _ => false,
+        }
+    }
+
+    /// Maps a preview click-to-focus request onto a heading/closing field.
+    pub fn for_request(request: EditorField) -> Option<Field> {
+        Some(match request {
+            EditorField::Letterhead => Field::DepartmentLine,
+            EditorField::Date => Field::Date,
+            EditorField::MemorandumFor => Field::MemoFor,
+            EditorField::Attention => Field::Attention,
+            EditorField::From => Field::FromOrg,
+            EditorField::Subject => Field::Subject,
+            EditorField::References => Field::References,
+            EditorField::Signature => Field::SigName,
+            EditorField::JuniorSignature => Field::DualName,
+            EditorField::Attachments => Field::Attachments,
+            EditorField::CourtesyCopies => Field::CourtesyCopies,
+            EditorField::Distribution => Field::Distribution,
+            EditorField::Paragraph(_) | EditorField::FileDesignator => return None,
+        })
     }
 
     pub fn multiline(self) -> bool {
@@ -473,6 +529,10 @@ pub struct EditorPane {
     paragraphs: Vec<(Uuid, Entity<TextInput>, Subscription)>,
     undo_stack: Vec<Vec<Paragraph>>,
     redo_stack: Vec<Vec<Paragraph>>,
+    /// Diagnostics-drawer selection mirrored from the workspace on each render.
+    highlight: Option<DiagnosticTarget>,
+    /// Last preview click-to-focus request already applied.
+    applied_focus_request: Option<EditorField>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -501,6 +561,8 @@ impl EditorPane {
             paragraphs: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            highlight: None,
+            applied_focus_request: None,
             _subscriptions: subs,
         }
     }
@@ -743,17 +805,31 @@ impl EditorPane {
 
     // ----- rendering helpers -----
 
-    fn input_box(&self, input: &Entity<TextInput>, t: Theme, window: &Window, cx: &App) -> Div {
+    fn input_box(
+        &self,
+        input: &Entity<TextInput>,
+        highlighted: bool,
+        t: Theme,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let border = if focused {
+            t.accent
+        } else if highlighted {
+            t.warning
+        } else {
+            t.border
+        };
         div()
             .flex_1()
             .min_w(px(0.))
             .px_2()
             .py(px(3.))
             .rounded_sm()
-            .bg(t.bg_app)
+            .bg(if highlighted { t.bg_hover } else { t.bg_app })
             .border_1()
-            .border_color(if focused { t.accent } else { t.border })
+            .border_color(border)
             .text_sm()
             .text_color(t.text_primary)
             .child(input.clone())
@@ -765,7 +841,13 @@ impl EditorPane {
             .items_start()
             .gap_3()
             .child(label_cell(field.label(), t))
-            .child(self.input_box(self.field_input(field), t, window, cx))
+            .child(self.input_box(
+                self.field_input(field),
+                field.is_highlighted_by(self.highlight.as_ref()),
+                t,
+                window,
+                cx,
+            ))
     }
 
     fn render_kind_row(&self, doc: &MfrDocument, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -902,7 +984,16 @@ impl EditorPane {
                                         label.text
                                     }),
                             )
-                            .child(self.input_box(input, t, window, cx))
+                            .child(self.input_box(
+                                input,
+                                matches!(
+                                    &self.highlight,
+                                    Some(DiagnosticTarget::Paragraph(id)) if *id == p.id
+                                ),
+                                t,
+                                window,
+                                cx,
+                            ))
                     }),
             )
             .child(
@@ -1057,13 +1148,32 @@ impl Render for EditorPane {
         let Some(ws) = self.workspace.upgrade() else {
             return div().id("editor-scroll");
         };
-        let (doc, t) = {
+        let (doc, t, focus_request) = {
             let ws = ws.read(cx);
-            (ws.document.clone(), ws.theme)
+            self.highlight = ws.highlighted_target.clone();
+            (ws.document.clone(), ws.theme, ws.focused_field)
         };
 
         // Reflect external document changes (templates, people, modals) into unfocused inputs.
         self.sync_paragraphs(&doc, false, window, cx);
+
+        // Preview click-to-focus (Tasker 12 hook).
+        if focus_request != self.applied_focus_request {
+            self.applied_focus_request = focus_request;
+            match focus_request {
+                Some(EditorField::Paragraph(index)) => {
+                    let offset = doc.paragraphs.get(index).map_or(0, |p| p.text.len());
+                    self.focus_paragraph(FocusTarget { index, offset }, window, cx);
+                }
+                Some(req) => {
+                    if let Some(field) = Field::for_request(req) {
+                        let handle = self.field_input(field).read(cx).focus_handle(cx);
+                        window.focus(&handle, cx);
+                    }
+                }
+                None => {}
+            }
+        }
         let colors = InputColors {
             placeholder: t.text_muted.opacity(0.6),
             cursor: t.accent,
@@ -1249,6 +1359,19 @@ mod tests {
         );
         assert_eq!(title_case_suggestion("Request for Leave Approval "), None);
         assert_eq!(title_case_suggestion("   "), None);
+    }
+
+    #[test]
+    fn diagnostics_highlight_mapping() {
+        let subj = DiagnosticTarget::Header("SUBJECT");
+        assert!(Field::Subject.is_highlighted_by(Some(&subj)));
+        assert!(!Field::Date.is_highlighted_by(Some(&subj)));
+        let from = DiagnosticTarget::Header("FROM");
+        assert!(Field::FromCity.is_highlighted_by(Some(&from)));
+        assert!(Field::SigTitle.is_highlighted_by(Some(&DiagnosticTarget::Signature)));
+        assert!(!Field::Subject.is_highlighted_by(None));
+        assert_eq!(Field::for_request(EditorField::From), Some(Field::FromOrg));
+        assert_eq!(Field::for_request(EditorField::Paragraph(2)), None);
     }
 
     #[test]

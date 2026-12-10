@@ -2908,8 +2908,11 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "mfr-core",
+ "mfr-export",
  "mfr-layout",
  "mfr-lint",
+ "mfr-sign",
+ "mfr-store",
  "uuid",
 ]
 
