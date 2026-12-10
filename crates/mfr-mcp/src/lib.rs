@@ -22,6 +22,8 @@
 
 pub mod args;
 pub mod jsonrpc;
+pub mod prompts;
+pub mod resources;
 pub mod tools;
 
 use std::io::{self, BufRead, Write};
@@ -225,50 +227,37 @@ impl McpServer {
     }
 
     /// Capabilities advertised in `initialize`.
-    ///
-    /// Tasker 19 extension hook: add `"resources": {}` and `"prompts": {}` here once
-    /// the corresponding handlers below are implemented.
     pub fn capabilities(&self) -> Value {
-        json!({ "tools": { "listChanged": false } })
+        json!({
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false },
+        })
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Extension hooks for Tasker 19 (MCP resources & prompts).
-    //
-    // Each hook currently returns an empty, protocol-valid result so generic MCP clients
-    // that probe these methods do not error. Tasker 19 replaces the bodies with calls into
-    // `resources.rs` / `prompts.rs` (e.g. `resources::list(self)`), using `self.store()`
-    // for templates, personnel, and documents.
-    // -----------------------------------------------------------------------------------------
-
-    /// `resources/list` hook.
+    /// `resources/list` handler.
     pub fn resources_list(&mut self, _params: &Value) -> Result<Value, RpcError> {
-        Ok(json!({ "resources": [] }))
+        resources::list(self)
     }
 
-    /// `resources/templates/list` hook.
+    /// `resources/templates/list` handler.
     pub fn resource_templates_list(&mut self, _params: &Value) -> Result<Value, RpcError> {
-        Ok(json!({ "resourceTemplates": [] }))
+        Ok(resources::templates_list())
     }
 
-    /// `resources/read` hook.
+    /// `resources/read` handler.
     pub fn resources_read(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default();
-        Err(RpcError::new(
-            jsonrpc::RESOURCE_NOT_FOUND,
-            format!("resource not found: {uri}"),
-        ))
+        resources::read(self, params)
     }
 
-    /// `prompts/list` hook.
+    /// `prompts/list` handler.
     pub fn prompts_list(&mut self, _params: &Value) -> Result<Value, RpcError> {
-        Ok(json!({ "prompts": [] }))
+        Ok(prompts::list())
     }
 
-    /// `prompts/get` hook.
+    /// `prompts/get` handler.
     pub fn prompts_get(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-        Err(RpcError::invalid_params(format!("unknown prompt: {name}")))
+        prompts::get(self, params)
     }
 }
 
@@ -298,6 +287,8 @@ mod tests {
         assert_eq!(r["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(r["result"]["serverInfo"]["name"], SERVER_NAME);
         assert!(r["result"]["capabilities"]["tools"].is_object());
+        assert!(r["result"]["capabilities"]["resources"].is_object());
+        assert!(r["result"]["capabilities"]["prompts"].is_object());
 
         let r = call(
             &mut s,
@@ -371,19 +362,28 @@ mod tests {
     }
 
     #[test]
-    fn extension_hooks_return_valid_empty_results() {
+    fn resources_and_prompts_methods_are_wired() {
         let mut s = server();
         let r = call(&mut s, r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#);
-        assert_eq!(r["result"]["resources"], json!([]));
+        let res_list = r["result"]["resources"].as_array().unwrap();
+        assert!(res_list.iter().any(|x| x["uri"] == resources::URI_AFH33_337_RULES));
+        assert!(res_list.iter().any(|x| x["uri"] == resources::URI_TEMPLATES));
+        assert!(res_list.iter().any(|x| x["uri"] == resources::URI_PERSONNEL));
+
         let r = call(&mut s, r#"{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}"#);
-        assert_eq!(r["result"]["resourceTemplates"], json!([]));
+        let templates = r["result"]["resourceTemplates"].as_array().unwrap();
+        assert_eq!(templates.len(), 2);
+
         let r = call(&mut s, r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#);
-        assert_eq!(r["result"]["prompts"], json!([]));
+        let prompts_list = r["result"]["prompts"].as_array().unwrap();
+        assert_eq!(prompts_list.len(), 3);
+
         let r = call(
             &mut s,
             r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"mfr://x"}}"#,
         );
         assert_eq!(r["error"]["code"], jsonrpc::RESOURCE_NOT_FOUND);
+
         let r = call(
             &mut s,
             r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"x"}}"#,
