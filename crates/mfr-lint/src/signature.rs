@@ -1,0 +1,386 @@
+//! Closing / signature block rules: `TNQ-SIG-001` .. `TNQ-SIG-005`.
+
+use mfr_core::{DateFormat, MfrDocument, SignatureBlock};
+use mfr_layout::LayoutMetrics;
+
+use crate::util::contains_phrase;
+use crate::{Diagnostic, DiagnosticTarget, FixAction, Severity};
+
+/// Academic/legal degrees AFH 33-337 keeps out of signature blocks (compared without dots).
+const DEGREES: &[&str] = &["phd", "jd", "mba", "edd", "dba"];
+
+/// Maximum number of lines in a signature block.
+const MAX_SIGNATURE_LINES: usize = 3;
+
+pub(crate) fn check(doc: &MfrDocument, metrics: &LayoutMetrics, out: &mut Vec<Diagnostic>) {
+    for sig in [&doc.signature, &doc.dual_signature_left].into_iter().flatten() {
+        check_block(sig, out);
+    }
+
+    // TNQ-SIG-002: signature block alone on a continuation page
+    if metrics.signature_orphaned {
+        out.push(Diagnostic::new(
+            "TNQ-SIG-002",
+            Severity::Error,
+            "Signature block must never appear alone on a continuation page.",
+            "AFH 33-337, p. 164 & p. 170",
+            DiagnosticTarget::Signature,
+            Some(FixAction::EnableAutoFitFont),
+        ));
+    }
+
+    check_authority_line(doc, out);
+}
+
+fn check_block(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
+    let mut push = |rule_id: &'static str, severity, message: String, reference, fix| {
+        out.push(Diagnostic::new(
+            rule_id,
+            severity,
+            message,
+            reference,
+            DiagnosticTarget::Signature,
+            fix,
+        ));
+    };
+
+    // TNQ-SIG-001: Colonels and General Officers are never abbreviated
+    if spell_out_rank(&sig.name_line).is_some() {
+        push(
+            "TNQ-SIG-001",
+            Severity::Error,
+            "Spell out Colonel and General Officer ranks in signature blocks.".into(),
+            "AFH 33-337, p. 170",
+            Some(FixAction::SpellOutSignatureRank),
+        );
+    }
+
+    // TNQ-SIG-003: forbidden phrases
+    let lines = [
+        Some(sig.name_line.as_str()),
+        Some(sig.title_or_office_line.as_str()),
+        sig.organization_line.as_deref(),
+    ];
+    let lowered: Vec<String> = lines.iter().flatten().map(|l| l.trim().to_lowercase()).collect();
+    if lowered.iter().any(|l| l == "for" || l.starts_with("for ")) {
+        push(
+            "TNQ-SIG-003",
+            Severity::Error,
+            "Do not use \"for\" in the signature block; use the authority line (e.g., FOR THE COMMANDER) instead.".into(),
+            "AFH 33-337, p. 170",
+            None,
+        );
+    }
+    if lowered.iter().any(|l| contains_phrase(l, "in the absence of")) {
+        push(
+            "TNQ-SIG-003",
+            Severity::Error,
+            "Do not use \"in the absence of\" in the signature block.".into(),
+            "AFH 33-337, p. 170",
+            None,
+        );
+    }
+    if lowered
+        .iter()
+        .any(|l| contains_phrase(l, "acting") && contains_phrase(l, "commander"))
+    {
+        push(
+            "TNQ-SIG-003",
+            Severity::Error,
+            "Do not use \"Acting\" with Commander in the signature block; a commander is not \"acting\".".into(),
+            "AFH 33-337, p. 170",
+            None,
+        );
+    }
+
+    // TNQ-SIG-004: more than 3 lines / degrees
+    let line_count: usize = lines
+        .iter()
+        .flatten()
+        .map(|l| l.lines().filter(|s| !s.trim().is_empty()).count())
+        .sum();
+    if line_count > MAX_SIGNATURE_LINES {
+        push(
+            "TNQ-SIG-004",
+            Severity::Warning,
+            format!("Signature block has {line_count} lines; limit it to {MAX_SIGNATURE_LINES}."),
+            "AFH 33-337, p. 170",
+            None,
+        );
+    }
+    if strip_degrees(&sig.name_line).is_some() {
+        push(
+            "TNQ-SIG-004",
+            Severity::Warning,
+            "Remove academic and legal degrees (PhD, JD, MBA) from the signature block.".into(),
+            "AFH 33-337, p. 170",
+            Some(FixAction::StripSignatureDegrees),
+        );
+    }
+}
+
+fn check_authority_line(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
+    // TNQ-SIG-005: authority line misuse
+    if !doc.authority_line.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+        return;
+    }
+    let commander_signing = doc.signature.as_ref().is_some_and(|s| {
+        let title = s.title_or_office_line.to_lowercase();
+        contains_phrase(&title, "commander")
+            && !contains_phrase(&title, "vice")
+            && !contains_phrase(&title, "deputy")
+    });
+    let outside_dod = doc.date_format == DateFormat::Civilian;
+    let reason = if commander_signing {
+        "the Commander is signing"
+    } else if outside_dod {
+        "the memorandum is addressed outside the DoD"
+    } else {
+        return;
+    };
+    out.push(Diagnostic::new(
+        "TNQ-SIG-005",
+        Severity::Warning,
+        format!("Remove the authority line: it must not be used when {reason}."),
+        "AFH 33-337, p. 170",
+        DiagnosticTarget::Signature,
+        Some(FixAction::RemoveAuthorityLine),
+    ));
+}
+
+/// Rewrites abbreviated Colonel / General Officer ranks in a `NAME, Rank, Service` line.
+/// Returns `None` when nothing needs changing.
+pub(crate) fn spell_out_rank(name_line: &str) -> Option<String> {
+    const RANKS: &[(&str, &str)] = &[
+        ("col", "Colonel"),
+        ("brig gen", "Brigadier General"),
+        ("maj gen", "Major General"),
+        ("lt gen", "Lieutenant General"),
+        ("gen", "General"),
+    ];
+    let mut changed = false;
+    let parts: Vec<String> = name_line
+        .split(',')
+        .enumerate()
+        .map(|(i, seg)| {
+            let trimmed = seg.trim();
+            if i > 0 {
+                let key = trimmed.trim_end_matches('.');
+                if let Some((_, full)) = RANKS.iter().find(|(abbr, _)| key.eq_ignore_ascii_case(abbr)) {
+                    changed = true;
+                    return (*full).to_string();
+                }
+            }
+            trimmed.to_string()
+        })
+        .collect();
+    changed.then(|| parts.join(", "))
+}
+
+fn is_degree(token: &str) -> bool {
+    let normalized: String = token
+        .chars()
+        .filter(|c| *c != '.')
+        .flat_map(char::to_lowercase)
+        .collect();
+    DEGREES.contains(&normalized.as_str())
+}
+
+/// Removes degree tokens from a signature name line. Returns `None` when there are none.
+pub(crate) fn strip_degrees(name_line: &str) -> Option<String> {
+    let mut changed = false;
+    let mut parts: Vec<String> = Vec::new();
+    for (i, seg) in name_line.split(',').enumerate() {
+        let mut tokens: Vec<&str> = seg.split_whitespace().collect();
+        let before = tokens.len();
+        if i == 0 {
+            // `JOHN A. DOE PhD` — only a trailing degree after the name itself.
+            if tokens.len() >= 2 && tokens.last().is_some_and(|t| is_degree(t)) {
+                tokens.pop();
+            }
+        } else {
+            tokens.retain(|t| !is_degree(t));
+        }
+        changed |= tokens.len() != before;
+        if !tokens.is_empty() {
+            parts.push(tokens.join(" "));
+        }
+    }
+    changed.then(|| parts.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{apply_fix, lint_document};
+    use mfr_core::DocumentKind;
+    use mfr_layout::compute_layout_metrics;
+
+    fn sig(name: &str, title: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: title.into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    fn doc_with_sig(name: &str, title: &str) -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.signature = Some(sig(name, title));
+        doc
+    }
+
+    fn rules(doc: &MfrDocument) -> Vec<&'static str> {
+        lint_document(doc, &compute_layout_metrics(doc))
+            .iter()
+            .map(|d| d.rule_id)
+            .collect()
+    }
+
+    fn has(doc: &MfrDocument, rule: &str) -> bool {
+        rules(doc).contains(&rule)
+    }
+
+    #[test]
+    fn sig_001_spells_out_colonels_and_generals() {
+        let cases = [
+            ("JANE DOE, Col, USAF", "JANE DOE, Colonel, USAF"),
+            ("JANE DOE, Brig Gen, USAF", "JANE DOE, Brigadier General, USAF"),
+            ("JANE DOE, Maj Gen, USAF", "JANE DOE, Major General, USAF"),
+            ("JANE DOE, Lt Gen, USAF", "JANE DOE, Lieutenant General, USAF"),
+            ("JANE DOE, Gen, USAF", "JANE DOE, General, USAF"),
+            ("JANE DOE, Col., USAF", "JANE DOE, Colonel, USAF"),
+        ];
+        for (before, after) in cases {
+            let mut doc = doc_with_sig(before, "Commander");
+            assert!(has(&doc, "TNQ-SIG-001"), "{before}");
+            apply_fix(&mut doc, &FixAction::SpellOutSignatureRank);
+            assert_eq!(doc.signature.as_ref().unwrap().name_line, after);
+            assert!(!has(&doc, "TNQ-SIG-001"));
+        }
+    }
+
+    #[test]
+    fn sig_001_leaves_lieutenant_colonel_and_full_names_alone() {
+        for ok in ["JANE DOE, Lt Col, USAF", "JANE DOE, Colonel, USAF", "JANE DOE", "COL MARTIN, Maj, USAF"] {
+            assert!(!has(&doc_with_sig(ok, "Chief"), "TNQ-SIG-001"), "{ok}");
+        }
+    }
+
+    #[test]
+    fn sig_001_covers_dual_signature_left_block() {
+        let mut doc = doc_with_sig("A B, Maj, USAF", "Chief");
+        doc.dual_signature_left = Some(sig("C D, Col, USAF", "Director"));
+        assert!(has(&doc, "TNQ-SIG-001"));
+        apply_fix(&mut doc, &FixAction::SpellOutSignatureRank);
+        assert_eq!(doc.dual_signature_left.as_ref().unwrap().name_line, "C D, Colonel, USAF");
+    }
+
+    #[test]
+    fn sig_002_orphan_signature_from_layout_metrics() {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.auto_fit_font = false;
+        let mut metrics = compute_layout_metrics(&doc);
+        assert!(!lint_document(&doc, &metrics).iter().any(|d| d.rule_id == "TNQ-SIG-002"));
+        metrics.signature_orphaned = true;
+        let d = lint_document(&doc, &metrics);
+        let hit = d.iter().find(|d| d.rule_id == "TNQ-SIG-002").unwrap();
+        assert_eq!(hit.severity, Severity::Error);
+        assert_eq!(hit.fix, Some(FixAction::EnableAutoFitFont));
+        apply_fix(&mut doc, &FixAction::EnableAutoFitFont);
+        assert!(doc.auto_fit_font);
+    }
+
+    #[test]
+    fn sig_003_forbidden_phrases() {
+        for (name, title) in [
+            ("JANE DOE, Col, USAF", "for the Commander"),
+            ("for JANE DOE", "Director"),
+            ("JANE DOE", "Director, in the absence of the Commander"),
+            ("JANE DOE, Lt Col, USAF", "Acting Commander"),
+        ] {
+            assert!(has(&doc_with_sig(name, title), "TNQ-SIG-003"), "{name} / {title}");
+        }
+    }
+
+    #[test]
+    fn sig_003_allows_legitimate_titles() {
+        for title in [
+            "Acting Director of Operations",
+            "Deputy Chief of Staff for Operations",
+            "Commander",
+            "Information Technology",
+        ] {
+            assert!(!has(&doc_with_sig("JANE DOE, Lt Col, USAF", title), "TNQ-SIG-003"), "{title}");
+        }
+        let d = lint_document(
+            &doc_with_sig("JANE DOE", "Acting Commander"),
+            &compute_layout_metrics(&MfrDocument::new_mfr("x")),
+        );
+        let hit = d.iter().find(|d| d.rule_id == "TNQ-SIG-003").unwrap();
+        assert!(hit.fix.is_none());
+        assert_eq!(hit.target, DiagnosticTarget::Signature);
+    }
+
+    #[test]
+    fn sig_004_degrees_are_flagged_and_stripped() {
+        for (before, after) in [
+            ("JANE DOE, Lt Col, USAF, PhD", "JANE DOE, Lt Col, USAF"),
+            ("JANE DOE, JD", "JANE DOE"),
+            ("JANE DOE, Ph.D.", "JANE DOE"),
+            ("JANE DOE MBA, Maj, USAF", "JANE DOE, Maj, USAF"),
+            ("JANE DOE, Capt, USAF, J.D., MBA", "JANE DOE, Capt, USAF"),
+        ] {
+            let mut doc = doc_with_sig(before, "Chief");
+            assert!(has(&doc, "TNQ-SIG-004"), "{before}");
+            apply_fix(&mut doc, &FixAction::StripSignatureDegrees);
+            assert_eq!(doc.signature.as_ref().unwrap().name_line, after);
+            assert!(!has(&doc, "TNQ-SIG-004"));
+        }
+        // Initials like "J. D." are not degrees.
+        assert!(!has(&doc_with_sig("J. D. DOE, Maj, USAF", "Chief"), "TNQ-SIG-004"));
+    }
+
+    #[test]
+    fn sig_004_more_than_three_lines() {
+        let mut doc = doc_with_sig("JANE DOE, Maj, USAF", "Chief");
+        doc.signature.as_mut().unwrap().organization_line = Some("20th Fighter Wing".into());
+        assert!(!has(&doc, "TNQ-SIG-004"));
+        doc.signature.as_mut().unwrap().organization_line = Some("20th Fighter Wing\nShaw AFB SC".into());
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        let hit = d.iter().find(|d| d.rule_id == "TNQ-SIG-004").unwrap();
+        assert_eq!(hit.severity, Severity::Warning);
+        assert!(hit.fix.is_none());
+    }
+
+    #[test]
+    fn sig_005_authority_line_with_commander_signing() {
+        let mut doc = doc_with_sig("JANE DOE, Col, USAF", "Commander");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        assert!(has(&doc, "TNQ-SIG-005"));
+        apply_fix(&mut doc, &FixAction::RemoveAuthorityLine);
+        assert!(doc.authority_line.is_none());
+        assert!(!has(&doc, "TNQ-SIG-005"));
+    }
+
+    #[test]
+    fn sig_005_authority_line_outside_dod_and_valid_uses() {
+        let mut doc = doc_with_sig("JOHN ROE, Lt Col, USAF", "Director of Operations");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        assert!(!has(&doc, "TNQ-SIG-005"));
+        doc.date_format = DateFormat::Civilian;
+        assert!(has(&doc, "TNQ-SIG-005"));
+        doc.date_format = DateFormat::MilitaryLong;
+        doc.signature.as_mut().unwrap().title_or_office_line = "Vice Commander".into();
+        assert!(!has(&doc, "TNQ-SIG-005"));
+        doc.signature.as_mut().unwrap().title_or_office_line = "Deputy Commander".into();
+        assert!(!has(&doc, "TNQ-SIG-005"));
+        doc.signature.as_mut().unwrap().title_or_office_line = "Commander".into();
+        doc.authority_line = None;
+        assert!(!has(&doc, "TNQ-SIG-005"));
+    }
+}

@@ -553,7 +553,7 @@ const WHITELISTED_ACRONYMS: &[&str] = &[
     "SOME", "SOP", "SOS", "SOW", "SPC", "SPINS", "SPOC", "SQL", "SRA", "SSC", "SSGT", "SSH", "SSN",
     "ST", "SUCH", "SUN", "SW", "SYM", "TACP", "TAFMSD", "TBA", "TBD", "TBN", "TDY", "THAN", "THAT",
     "THE", "THEM", "THEN", "THEY", "THIS", "THRU", "THU", "TLS", "TN", "TO", "TOO", "TRW", "TS",
-    "TSGT", "TUE", "TURN", "TV", "TW", "TWO", "TX", "UAV", "UDM", "UFPM", "UHF", "UI", "UIF", "UK",
+    "TSGT", "TUE", "TURN", "TV", "TW", "TWO", "TX", "UAV", "UCMJ", "UDM", "UFPM", "UHF", "UI", "UIF", "UK",
     "UN", "UP", "UPON", "URI", "URL", "US", "USA", "USAF", "USAFA", "USAFE", "USAFR", "USB",
     "USCG", "USD", "USE", "USM", "USMC", "USN", "USSF", "UT", "UTC", "UTM", "UX", "UXO", "VA",
     "VADM", "VC", "VCO", "VHF", "VI", "VOLT", "VPN", "VT", "WA", "WAN", "WAY", "WE", "WED", "WERE",
@@ -656,6 +656,12 @@ fn check_unexpanded_acronyms(
         }
 
         if is_office_symbol(tok.raw) || is_usaf_rank(tok.raw) {
+            idx += 1;
+            continue;
+        }
+
+        // `{{TODAY}}`-style template placeholders are expanded later, not acronyms.
+        if tok.leading_punct.contains('{') && tok.trailing_punct.contains('}') {
             idx += 1;
             continue;
         }
