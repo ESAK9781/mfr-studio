@@ -13,6 +13,7 @@ mfr-export.workspace = true
 mfr-sign.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+chrono.workspace = true
 uuid.workspace = true
 
 # Linux / other: load PKCS#11 middleware (OpenSC, ActivClient) at runtime for CAC signing.

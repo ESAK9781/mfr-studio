@@ -9,8 +9,8 @@ use gpui::{App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, prel
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
-    DismissOverlay, OpenCommandPalette, OpenTemplateGallery, ToggleDiagnosticsDrawer,
-    TogglePreview, ToggleSidebar, WorkspaceView,
+    DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenTemplateGallery,
+    ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
 };
 
 /// Platform shortcut modifier: Cmd on macOS, Ctrl elsewhere.
@@ -32,6 +32,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("0"), ZoomFit, Some("Workspace")),
         KeyBinding::new(bind!("shift-g"), ToggleGuides, Some("Workspace")),
         KeyBinding::new(bind!("e"), OpenExport, Some("Workspace")),
+        KeyBinding::new(bind!("shift-s"), OpenPeopleModal, Some("Workspace")),
         KeyBinding::new(bind!("k"), OpenCommandPalette, Some("Workspace")),
         KeyBinding::new(bind!("n"), OpenTemplateGallery, Some("Workspace")),
         KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
