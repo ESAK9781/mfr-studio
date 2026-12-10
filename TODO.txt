@@ -322,7 +322,7 @@ WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
 WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
 --------------------------------------------------------------------------------
 
-[ ] TASKER 20 | Wave 5 | Crate: crates/mfr-app/ (landing.rs + workspace.rs routing)
+[x] TASKER 20 | Wave 5 | Crate: crates/mfr-app/ (landing.rs + workspace.rs routing)
     Title: Sleek Landing / Home Page (Recent Documents & Template Launcher)
     Deps:  None
     Scope: Create crates/mfr-app/src/landing.rs and wire WorkspaceScreen::Landing /
@@ -340,7 +340,7 @@ WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
         document straight into the central Document Canvas.
       - Visually verify via MFR_SCREENSHOT in dark & light themes.
 
-[ ] TASKER 21 | Wave 5 | Crate: crates/mfr-app/ (canvas.rs, text_input.rs, workspace.rs)
+[x] TASKER 21 | Wave 5 | Crate: crates/mfr-app/ (canvas.rs, text_input.rs, workspace.rs)
     Title: Direct-Manipulation WYSIWYG Document Canvas & Ultra-Thin Top Toolbar
     Deps:  None
     Scope: Create crates/mfr-app/src/canvas.rs, add paper-transparent styling to
@@ -366,7 +366,7 @@ WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
         gear, Theme toggle.
       - Visually verify via MFR_SCREENSHOT (dark, light, 1280x820, 900x700, inline edit).
 
-[ ] TASKER 22 | Wave 5 | Crates: crates/mfr-core/, crates/mfr-layout/, crates/mfr-lint/
+[x] TASKER 22 | Wave 5 | Crates: crates/mfr-core/, crates/mfr-layout/, crates/mfr-lint/
     Title: Full AFH 33-337 Compliance & Layout Geometry Audit
     Deps:  None
     Scope: Audit and fix any AFH 33-337 (afh33-337.pdf, Ch. 14, pp. 171-198) discrepancies
@@ -387,7 +387,7 @@ WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
         MFR variants (Separate-Page, Explanatory Note, Compact Note).
       - Fix every bug/edge case found and add regression tests for each fix.
 
-[ ] TASKER 23 | Wave 5 | Crate: crates/mfr-export/
+[x] TASKER 23 | Wave 5 | Crate: crates/mfr-export/
     Title: Full AFH 33-337 Export Rendering Audit (PDF Visual, DOCX OOXML, MD, TXT)
     Deps:  None
     Scope: Audit and fix any rendering/compliance bugs in crates/mfr-export/ (pdf.rs,
@@ -403,7 +403,7 @@ WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
         keepNext/keepLines, Times New Roman 12pt, Copperplate first-page letterhead).
       - Fix every rendering defect found and add regression tests.
 
-[ ] TASKER 24 | Wave 5 | Crate: crates/mfr-app/ (theme.rs, modals/*.rs, diagnostics.rs)
+[x] TASKER 24 | Wave 5 | Crate: crates/mfr-app/ (theme.rs, modals/*.rs, diagnostics.rs)
     Title: Sleek Modern Theme, Narrow Chrome & Modal Polish
     Deps:  None
     Scope: Polish crates/mfr-app/src/theme.rs, crates/mfr-app/src/modals/*.rs, and
@@ -418,7 +418,7 @@ WAVE 5 — SLEEK PAPER-FIRST UI, SETTINGS, .MFR FILES & FULL AFH 33-337 AUDIT
         padding, consistent keyboard shortcut badges, and crisp backdrop separation.
       - Visually verify modals & drawer via MFR_SCREENSHOT in dark & light themes.
 
-[ ] TASKER 25 | Wave 5 | Crates: crates/mfr-store/, crates/mfr-app/ (modals/settings.rs, mfr_file.rs), scripts/
+[x] TASKER 25 | Wave 5 | Crates: crates/mfr-store/, crates/mfr-app/ (modals/settings.rs, mfr_file.rs), scripts/
     Title: Persistent Settings Menu & Native .mfr File Save/Open/OS Association
     Deps:  None
     Scope: Add AppSettings persistence to crates/mfr-store/, create
