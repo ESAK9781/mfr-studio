@@ -185,7 +185,7 @@ WAVE 2 — PRECISION PDF/DOCX EXPORTERS & CMS/PKCS#7 PDF SIGNING (AFTER WAVE 1)
 WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
 --------------------------------------------------------------------------------
 
-[ ] TASKER 11 | Wave 3 | Crate: crates/mfr-app/ (text_input.rs, editor.rs)
+[x] TASKER 11 | Wave 3 | Crate: crates/mfr-app/ (text_input.rs, editor.rs)
     Title: GPUI Keyboard-First Structured Heading & Outline Editor
     Deps:  Tasker 04
     Scope: Create text_input.rs + editor.rs, wire center pane in workspace.rs.
@@ -198,7 +198,7 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
       - Compact controls for DocumentKind, Letterhead, Date, MEMORANDUM FOR, ATTENTION:,
         FROM:, SUBJECT:, References, Authority Line, Signature(s), Attachments, cc:, DISTRIBUTION:.
 
-[ ] TASKER 12 | Wave 3 | Crate: crates/mfr-app/src/preview.rs
+[x] TASKER 12 | Wave 3 | Crate: crates/mfr-app/src/preview.rs
     Title: Pixel-Accurate GPUI Live US Letter Preview
     Deps:  Tasker 01
     Scope: Create preview.rs and wire right pane in workspace.rs. Zero new deps.
@@ -209,7 +209,7 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
         date line, and 4.5" signature axis.
       - Click-to-focus corresponding editor field from preview.
 
-[ ] TASKER 13 | Wave 3 | Crate: crates/mfr-app/src/modals/people.rs
+[x] TASKER 13 | Wave 3 | Crate: crates/mfr-app/src/modals/people.rs
     Title: Personnel Cache Manager & Quick Signature Picker Modal
     Deps:  Taskers 03, 06
     Scope: Create modals/people.rs and wire Cmd/Ctrl+Shift+S in workspace.rs. Zero new deps.
@@ -219,7 +219,7 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
       - Inline Add/Edit/Delete Person, "Set as Default Author", "Import from CAC"
         (using mfr-sign default_provider + parse_dod_cn), and "Save to People" pill.
 
-[ ] TASKER 14 | Wave 3 | Crate: crates/mfr-app/ (modals/palette.rs, templates.rs, diagnostics.rs)
+[x] TASKER 14 | Wave 3 | Crate: crates/mfr-app/ (modals/palette.rs, templates.rs, diagnostics.rs)
     Title: Command Palette, Diagnostics Drawer & Template Gallery
     Deps:  Taskers 02, 03
     Scope: Create modals/palette.rs, modals/templates.rs, diagnostics.rs; wire in workspace.rs.
@@ -229,7 +229,7 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
         one-click "Fix" / "Fix All" buttons.
       - Cmd/Ctrl+N Template Gallery (built-in + custom templates + "Save as Template").
 
-[ ] TASKER 15 | Wave 3 | Crate: crates/mfr-app/src/modals/export_sign.rs
+[x] TASKER 15 | Wave 3 | Crate: crates/mfr-app/src/modals/export_sign.rs
     Title: Export & Smart Card / CAC Signing Flow UI
     Deps:  Taskers 08, 09, 10
     Scope: Create modals/export_sign.rs and wire Cmd/Ctrl+E in workspace.rs.
