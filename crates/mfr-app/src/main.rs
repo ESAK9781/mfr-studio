@@ -1,5 +1,6 @@
 mod diagnostics;
 mod editor;
+mod landing;
 mod mfr_file;
 mod modals;
 mod preview;
@@ -22,7 +23,7 @@ use gpui::{
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
-    DismissOverlay, OpenCommandPalette, OpenMfrFile, OpenPeopleModal, OpenRecentLibrary,
+    DismissOverlay, GoHome, OpenCommandPalette, OpenMfrFile, OpenPeopleModal, OpenRecentLibrary,
     OpenSettings, OpenTemplateGallery, SaveMfrFile, SaveMfrFileAs, ToggleDiagnosticsDrawer,
     TogglePreview, ToggleSidebar, WorkspaceView,
 };
@@ -73,6 +74,8 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Quit MFR Studio", Quit),
         ]),
         Menu::new("File").items([
+            MenuItem::action("Home / Landing", GoHome),
+            MenuItem::separator(),
             MenuItem::action("New from Template\u{2026}", OpenTemplateGallery),
             MenuItem::action("Open .mfr\u{2026}", OpenMfrFile),
             MenuItem::action("Open Recent\u{2026}", OpenRecentLibrary),
@@ -109,9 +112,13 @@ fn set_menus(cx: &mut App) {
 type ActiveWorkspaceSlot = Rc<RefCell<Option<(WeakEntity<WorkspaceView>, AsyncApp)>>>;
 
 fn main() {
-    let pending_open_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(
-        mfr_file::extract_cli_mfr_paths(std::env::args()),
-    ));
+    let mut initial_cli_paths = mfr_file::extract_cli_mfr_paths(std::env::args());
+    if initial_cli_paths.is_empty()
+        && let Some(path) = landing::parse_cli_mfr_arg(std::env::args())
+    {
+        initial_cli_paths.push(path);
+    }
+    let pending_open_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(initial_cli_paths));
     let active_workspace: ActiveWorkspaceSlot = Rc::new(RefCell::new(None));
 
     let app = gpui_platform::application();
@@ -178,9 +185,14 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| WorkspaceView::new(window, cx));
-                let initial_paths: Vec<PathBuf> =
+                let mut initial_paths: Vec<PathBuf> =
                     pending_for_window.borrow_mut().drain(..).collect();
+                let first_file = if initial_paths.is_empty() {
+                    None
+                } else {
+                    Some(initial_paths.remove(0))
+                };
+                let view = cx.new(|cx| WorkspaceView::new_with_file(first_file, window, cx));
                 if !initial_paths.is_empty() {
                     view.update(cx, |ws, cx| {
                         for path in initial_paths {

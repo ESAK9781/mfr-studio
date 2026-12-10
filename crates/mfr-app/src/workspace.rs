@@ -5,10 +5,11 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    PathPromptOptions, SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
+    PathPromptOptions, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    rgba,
 };
 use mfr_core::{
-    Branch, MfrDocument, PersonRecord, Rank, builtin_templates,
+    Branch, MfrDocument, MfrFileEnvelope, PersonRecord, Rank, builtin_templates,
 };
 use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
@@ -17,10 +18,11 @@ use mfr_lint::{
 use mfr_store::{AppSettings, CustomTemplate, LocalStore};
 use uuid::Uuid;
 
-use crate::editor::EditorPane;
 use crate::diagnostics::{
     DiagnosticsAction, DiagnosticsDrawerState, render_diagnostics_drawer,
 };
+use crate::editor::EditorPane;
+use crate::landing::{LandingState, render_landing};
 use crate::mfr_file::{
     default_mfr_directory, display_short_path, ensure_mfr_extension, is_supported_mfr_path,
     load_mfr_file, save_mfr_file, suggested_mfr_filename,
@@ -45,11 +47,12 @@ use crate::theme::Theme;
 actions!(
     mfr_workspace,
     [
+        GoHome,
+        OpenSettings,
         OpenCommandPalette,
         OpenRecentLibrary,
         OpenTemplateGallery,
         OpenPeopleModal,
-        OpenSettings,
         SaveMfrFile,
         SaveMfrFileAs,
         OpenMfrFile,
@@ -59,6 +62,16 @@ actions!(
         DismissOverlay,
     ]
 );
+
+/// Active top-level screen in the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceScreen {
+    /// Sleek Landing / Home Page shown on app startup.
+    #[default]
+    Landing,
+    /// Active document authoring view.
+    Document,
+}
 
 /// Debounce interval for background auto-save after local edits.
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -246,6 +259,10 @@ pub fn sync_from_store(
 
 /// Root minimalist GPUI workspace view.
 pub struct WorkspaceView {
+    pub screen: WorkspaceScreen,
+    pub landing: LandingState,
+    /// Optional on-disk `.mfr` file path associated with each document (hook for Tasker 25).
+    pub document_file_paths: HashMap<Uuid, PathBuf>,
     pub theme: Theme,
     pub show_sidebar: bool,
     /// User explicitly opened the rail, so it stays visible even on narrow windows.
@@ -256,7 +273,6 @@ pub struct WorkspaceView {
     pub show_diagnostics: bool,
     pub document: MfrDocument,
     pub recent_documents: Vec<MfrDocument>,
-    pub document_file_paths: HashMap<Uuid, PathBuf>,
     pub app_settings: AppSettings,
     pub cached_people: Vec<PersonRecord>,
     pub custom_templates: Vec<CustomTemplate>,
@@ -296,7 +312,18 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
+    #[allow(dead_code)]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_file(None, window, cx)
+    }
+
+    /// Launches the workspace on [`WorkspaceScreen::Landing`] by default, or opens directly
+    /// into [`WorkspaceScreen::Document`] when an initial `.mfr` file path is supplied.
+    pub fn new_with_file(
+        initial_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Visual-verification runs must never touch the user's real library.
         let store = if cfg!(feature = "screenshot") {
             LocalStore::open_in_memory()
@@ -356,15 +383,40 @@ impl WorkspaceView {
             .iter()
             .find(|p| p.is_default_author)
             .or_else(|| cached_people.first());
-        let document = startup_document(store.as_ref(), default_author);
+
+        let mut document_file_paths = store
+            .as_ref()
+            .and_then(|s| s.list_document_file_paths().ok())
+            .unwrap_or_default();
+        let mut screen = WorkspaceScreen::Landing;
+        let mut document = None;
+
+        if let Some(path) = initial_file
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(envelope) = MfrFileEnvelope::from_json(&raw)
+        {
+            let doc = envelope.document;
+            if let Some(s) = &store {
+                let _ = s.save_document(&doc);
+                let _ = s.set_document_file_path(doc.id, Some(&path));
+            }
+            document_file_paths.insert(doc.id, path);
+            document = Some(doc);
+            screen = WorkspaceScreen::Document;
+        }
+
+        let document = document.unwrap_or_else(|| startup_document(store.as_ref(), default_author));
+
+        // Seed realistic recent documents for screenshot visual verification (in-memory store only).
+        #[cfg(feature = "screenshot")]
+        if let Some(s) = &store {
+            seed_screenshot_library(s, default_author, &mut document_file_paths);
+        }
+
         let recent_documents = store
             .as_ref()
             .and_then(|s| s.list_documents().ok())
             .unwrap_or_else(|| vec![document.clone()]);
-        let document_file_paths = store
-            .as_ref()
-            .and_then(|s| s.list_document_file_paths().ok())
-            .unwrap_or_default();
         let last_data_version = store
             .as_ref()
             .and_then(|s| s.data_version().ok())
@@ -374,6 +426,7 @@ impl WorkspaceView {
         let diagnostics = lint_document(&document, &layout);
         let workspace = cx.weak_entity();
         let editor = cx.new(|cx| EditorPane::new(workspace, window, cx));
+        let landing = LandingState::new(cx);
 
         // Live MCP sync: poll SQLite `PRAGMA data_version` every 1.5s in the background
         // and immediately on window activation/focus.
@@ -397,6 +450,9 @@ impl WorkspaceView {
         }));
 
         Self {
+            screen,
+            landing,
+            document_file_paths,
             theme: initial_theme,
             show_sidebar: true,
             sidebar_pinned: false,
@@ -405,7 +461,6 @@ impl WorkspaceView {
             show_diagnostics: false,
             document,
             recent_documents,
-            document_file_paths,
             app_settings,
             cached_people,
             custom_templates,
@@ -845,7 +900,7 @@ impl WorkspaceView {
             }
             SettingsModalEvent::OpenMfrFile => {
                 self.close_settings_modal(window, cx);
-                self.open_mfr_file_dialog(cx);
+                self.open_mfr_file_dialog(window, cx);
             }
         }
     }
@@ -901,7 +956,7 @@ impl WorkspaceView {
     }
 
     /// Prompts the user to pick a `.mfr` or `.mfr.json` file (`Cmd/Ctrl+O`) and opens it.
-    pub fn open_mfr_file_dialog(&mut self, cx: &mut Context<Self>) {
+    pub fn open_mfr_file_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -923,7 +978,7 @@ impl WorkspaceView {
     }
 
     /// Loads a `.mfr` / `.mfr.json` file from disk, registers its path in `LocalStore`,
-    /// and makes it the active document.
+    /// and makes it the active document in [`WorkspaceScreen::Document`].
     pub fn open_mfr_file_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !is_supported_mfr_path(&path) {
             self.save_status = Some(format!(
@@ -945,6 +1000,7 @@ impl WorkspaceView {
                 }
                 self.document_file_paths.insert(doc.id, path.clone());
                 self.document = doc;
+                self.screen = WorkspaceScreen::Document;
                 self.highlighted_target = None;
                 self.active_modal = None;
                 self.doc_dirty = false;
@@ -999,10 +1055,57 @@ impl WorkspaceView {
         }
     }
 
+    /// Navigates back to the Landing Page, flushing any pending unsaved edits first.
+    pub fn go_to_landing(&mut self, cx: &mut Context<Self>) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        self.refresh_recent_documents();
+        self.refresh_custom_templates();
+        self.active_modal = None;
+        self.show_diagnostics = false;
+        self.screen = WorkspaceScreen::Landing;
+        cx.notify();
+    }
+
+    /// Opens an already-loaded [`MfrDocument`] straight into [`WorkspaceScreen::Document`].
+    /// Clean hook used by Landing Page actions, `.mfr` file open, and sibling Wave 5 views.
+    pub fn open_document_in_workspace(&mut self, doc: MfrDocument) {
+        self.document = doc;
+        self.highlighted_target = None;
+        self.doc_dirty = false;
+        self.autosave_task = None;
+        self.scheduled_edit_seq = self.local_edit_seq;
+        self.save_status = Some("Saved".into());
+        self.active_modal = None;
+        self.screen = WorkspaceScreen::Document;
+        self.recompute_clean();
+    }
+
+    /// Applies persistent [`AppSettings`] (default letterhead/formatting) to newly
+    /// created documents.
+    pub fn apply_default_settings(&self, doc: &mut MfrDocument) {
+        self.app_settings.apply_to_document(doc);
+    }
+
+    /// Returns the display filename for a document bound to an on-disk `.mfr` file, if any.
+    pub fn file_name_for_document(&self, id: Uuid) -> Option<String> {
+        self.document_file_paths
+            .get(&id)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+    }
+
+    /// Toggles between dark and light UI themes and persists the choice.
+    pub fn toggle_theme(&mut self) {
+        self.set_dark_mode(!self.theme.is_dark);
+    }
+
     /// Opens an existing document from the library, flushing any unsaved edits first.
     pub fn open_recent_document(&mut self, id: Uuid) {
         if self.document.id == id {
             self.active_modal = None;
+            self.screen = WorkspaceScreen::Document;
             return;
         }
         if self.doc_dirty {
@@ -1014,13 +1117,7 @@ impl WorkspaceView {
             .and_then(|s| s.get_document(id).ok().flatten())
             .or_else(|| self.recent_documents.iter().find(|d| d.id == id).cloned());
         if let Some(doc) = loaded {
-            self.document = doc;
-            self.highlighted_target = None;
-            self.doc_dirty = false;
-            self.autosave_task = None;
-            self.scheduled_edit_seq = self.local_edit_seq;
-            self.save_status = Some("Saved".into());
-            self.recompute_clean();
+            self.open_document_in_workspace(doc);
         }
         self.active_modal = None;
     }
@@ -1045,32 +1142,28 @@ impl WorkspaceView {
         if let Some(store) = &self.store {
             let _ = store.save_document(&copy);
         }
-        self.document = copy;
-        self.highlighted_target = None;
-        self.doc_dirty = false;
-        self.autosave_task = None;
-        self.scheduled_edit_seq = self.local_edit_seq;
+        self.open_document_in_workspace(copy);
         self.save_status = Some("Duplicated & saved".into());
-        self.recompute_clean();
         self.refresh_recent_documents();
     }
 
     /// Deletes a document from the library. If it was the active document, switches to the
-    /// next most recent document or creates a fresh default-author MFR.
+    /// next most recent document or creates a fresh default-author MFR (when on Document screen).
     pub fn delete_recent_document(&mut self, id: Uuid) {
         if let Some(store) = &self.store {
             let _ = store.delete_document(id);
         }
+        self.document_file_paths.remove(&id);
         self.recent_documents.retain(|d| d.id != id);
         if self.document.id == id {
             self.doc_dirty = false;
             self.autosave_task = None;
             if let Some(next) = self.recent_documents.first().cloned() {
                 self.document = next;
-            } else {
+            } else if self.screen == WorkspaceScreen::Document {
                 let author = self.default_author().cloned();
                 let mut fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
-                self.app_settings.apply_to_document(&mut fresh);
+                self.apply_default_settings(&mut fresh);
                 if let Some(store) = &self.store {
                     let _ = store.save_document(&fresh);
                 }
@@ -1091,17 +1184,11 @@ impl WorkspaceView {
         }
         let author = self.default_author().cloned();
         let mut fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
-        self.app_settings.apply_to_document(&mut fresh);
+        self.apply_default_settings(&mut fresh);
         if let Some(store) = &self.store {
             let _ = store.save_document(&fresh);
         }
-        self.document = fresh;
-        self.highlighted_target = None;
-        self.doc_dirty = false;
-        self.autosave_task = None;
-        self.scheduled_edit_seq = self.local_edit_seq;
-        self.save_status = Some("Saved".into());
-        self.recompute_clean();
+        self.open_document_in_workspace(fresh);
         self.refresh_recent_documents();
     }
 
@@ -1141,9 +1228,10 @@ impl WorkspaceView {
         }
         let author = self.default_author().cloned();
         let mut doc = instantiate_builtin_with_author(template_id, author.as_ref());
-        self.app_settings.apply_to_document(&mut doc);
+        self.apply_default_settings(&mut doc);
         self.document = doc;
         self.highlighted_target = None;
+        self.screen = WorkspaceScreen::Document;
         self.recompute();
         self.flush_save_now();
     }
@@ -1157,9 +1245,10 @@ impl WorkspaceView {
         }
         let author = self.default_author().cloned();
         let mut doc = instantiate_custom_with_author(&tpl, author.as_ref());
-        self.app_settings.apply_to_document(&mut doc);
+        self.apply_default_settings(&mut doc);
         self.document = doc;
         self.highlighted_target = None;
+        self.screen = WorkspaceScreen::Document;
         self.recompute();
         self.flush_save_now();
     }
@@ -1553,6 +1642,13 @@ impl WorkspaceView {
                     .items_center()
                     .gap_2()
                     .overflow_hidden()
+                    .child(
+                        ghost_button("go-home", "\u{2190} Home", false, t).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.go_to_landing(cx);
+                            },
+                        )),
+                    )
                     .child(
                         ghost_button("toggle-sidebar", "Sidebar", sidebar_shown, t).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -2413,11 +2509,14 @@ impl Render for WorkspaceView {
             .flex_col()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &OpenPeopleModal, window, cx| {
-                this.open_people_modal(InsertTarget::Signature, window, cx);
+            .on_action(cx.listener(|this, _: &GoHome, _, cx| {
+                this.go_to_landing(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenPeopleModal, window, cx| {
+                this.open_people_modal(InsertTarget::Signature, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveMfrFile, _, cx| {
                 this.save_mfr_file(cx);
@@ -2425,8 +2524,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &SaveMfrFileAs, _, cx| {
                 this.save_mfr_file_as(cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenMfrFile, _, cx| {
-                this.open_mfr_file_dialog(cx);
+            .on_action(cx.listener(|this, _: &OpenMfrFile, window, cx| {
+                this.open_mfr_file_dialog(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
                 this.preview.zoom_in(preview::pane_width_px(window, this.show_sidebar));
@@ -2477,34 +2576,47 @@ impl Render for WorkspaceView {
                 this.handle_modal_key_down(event, cx);
             }))
             .text_color(t.text_primary)
-            .child(self.render_topbar(sidebar_shown, cx))
-            .child(
-                div()
+            .child(match self.screen {
+                WorkspaceScreen::Landing => {
+                    render_landing(self, window, cx).into_any_element()
+                }
+                WorkspaceScreen::Document => div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
+                    .flex_col()
                     .overflow_hidden()
-                    .when(sidebar_shown, |el| el.child(self.render_sidebar(cx)))
-                    .child(self.editor.clone())
-                    .when(self.show_preview, |el| {
-                        el.child(preview::render_preview(self, window, cx))
-                    }),
-            )
-            .when(self.show_diagnostics, |el| {
-                el.child(render_diagnostics_drawer(
-                    &self.diagnostics_state,
-                    &self.diagnostics,
-                    &self.document,
-                    t,
-                    |this, action, cx| {
-                        this.handle_diagnostics_action(action);
-                        cx.notify();
-                    },
-                    cx,
-                ))
+                    .child(self.render_topbar(sidebar_shown, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .overflow_hidden()
+                            .when(sidebar_shown, |el| el.child(self.render_sidebar(cx)))
+                            .child(self.editor.clone())
+                            .when(self.show_preview, |el| {
+                                el.child(preview::render_preview(self, window, cx))
+                            }),
+                    )
+                    .when(self.show_diagnostics, |el| {
+                        el.child(render_diagnostics_drawer(
+                            &self.diagnostics_state,
+                            &self.diagnostics,
+                            &self.document,
+                            t,
+                            |this, action, cx| {
+                                this.handle_diagnostics_action(action);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                    })
+                    .child(self.render_statusbar(cx))
+                    .into_any_element(),
             })
-            .child(self.render_statusbar(cx))
             .when(active_modal == Some(ActiveModal::CommandPalette), |el| {
                 el.child(render_command_palette(
                     &self.palette_state,
@@ -2545,6 +2657,76 @@ impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+#[cfg(feature = "screenshot")]
+fn seed_screenshot_library(
+    store: &LocalStore,
+    default_author: Option<&PersonRecord>,
+    file_paths: &mut HashMap<Uuid, PathBuf>,
+) {
+    use chrono::Duration;
+    use mfr_core::Paragraph;
+
+    let now = Utc::now();
+
+    let mut d4 = instantiate_builtin_with_author("mfr-policy-waiver", default_author);
+    d4.subject = "waiver request for badge renewal window".into();
+    d4.paragraphs = vec![Paragraph::new(
+        0,
+        "Request a 30-day administrative waiver pending local security badge printer repair.",
+    )];
+    d4.updated_at = now - Duration::days(3);
+    let _ = store.save_document(&d4);
+
+    let mut d3 = instantiate_builtin_with_author("in-turn-memo", default_author);
+    d3.subject = "Wing Communications Maintenance Window Coordination".into();
+    d3.memorandum_for = vec!["20 OG/CC".into(), "20 MXG/CC".into(), "20 MSG/CC".into()];
+    d3.paragraphs = vec![
+        Paragraph::new(
+            0,
+            "Coordinate scheduled fiber maintenance on Saturday from 0600 to 1000 local.",
+        ),
+        Paragraph::new(
+            0,
+            "Point of contact is Capt Bestin D. Blue, DSN 493-5555 or bestin.blue@us.af.mil.",
+        ),
+    ];
+    d3.updated_at = now - Duration::days(1);
+    let _ = store.save_document(&d3);
+
+    let mut d2 = instantiate_builtin_with_author("official-memo", default_author);
+    d2.subject = "Request for Temporary Duty Funding Approval".into();
+    d2.memorandum_for = vec!["20 FW/FM".into()];
+    d2.paragraphs = vec![
+        Paragraph::new(
+            0,
+            "Request approval of TDY funding for two personnel to attend the Air Force Cyber Operations Symposium.",
+        ),
+        Paragraph::new(
+            0,
+            "If you have any questions, contact Capt Bestin D. Blue at DSN 493-5555 or bestin.blue@us.af.mil.",
+        ),
+    ];
+    d2.updated_at = now - Duration::hours(3);
+    let _ = store.save_document(&d2);
+    file_paths.insert(d2.id, PathBuf::from("tdy_funding_request.mfr"));
+
+    let mut d1 = instantiate_builtin_with_author("mfr-meeting", default_author);
+    d1.subject = "Quarterly Readiness Review and Flightline Tasking".into();
+    d1.paragraphs = vec![
+        Paragraph::new(
+            0,
+            "Purpose: Record key decisions and suspenses from the Q4 squadron readiness review.",
+        ),
+        Paragraph::new(
+            0,
+            "Action Items: All flight commanders will submit updated qualification rosters by 18 December 2026.",
+        ),
+    ];
+    d1.updated_at = now - Duration::minutes(14);
+    let _ = store.save_document(&d1);
+    file_paths.insert(d1.id, PathBuf::from("q4_readiness_review.mfr"));
 }
 
 #[cfg(test)]

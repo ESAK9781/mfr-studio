@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
 
-use crate::preview::EditorField;
 use crate::modals::people::InsertTarget;
 use crate::modals::settings::SettingsTab;
-use crate::workspace::WorkspaceView;
+use crate::preview::EditorField;
+use crate::workspace::{WorkspaceScreen, WorkspaceView};
 
 pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mut App) {
     let Ok(path) = std::env::var("MFR_SCREENSHOT") else {
@@ -39,25 +39,66 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
         cx.background_executor().timer(Duration::from_millis(600)).await;
         let _ = handle.update(cx, |ws, window, cx| {
             match state.as_str() {
-                "palette" => ws.open_command_palette(),
-                "templates" => ws.open_template_gallery(),
-                "library" => ws.open_recent_library(),
-                "diagnostics" => ws.show_diagnostics = true,
-                "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
-                "settings" => ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx),
-                "settings-people" => ws.open_settings_tab(SettingsTab::People, window, cx),
-                "settings-mcp" => ws.open_settings_tab(SettingsTab::McpFiles, window, cx),
+                "landing" => ws.screen = WorkspaceScreen::Landing,
+                "landing_light" | "light" => {
+                    ws.screen = WorkspaceScreen::Landing;
+                    ws.theme = crate::theme::Theme::light();
+                }
+                "document" | "doc" => ws.screen = WorkspaceScreen::Document,
+                "document_light" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.theme = crate::theme::Theme::light();
+                }
+                "palette" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_command_palette();
+                }
+                "templates" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_template_gallery();
+                }
+                "library" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_recent_library();
+                }
+                "diagnostics" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.show_diagnostics = true;
+                }
+                "people" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_people_modal(InsertTarget::Signature, window, cx);
+                }
+                "settings" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
+                }
+                "settings-people" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_settings_tab(SettingsTab::People, window, cx);
+                }
+                "settings-mcp" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_settings_tab(SettingsTab::McpFiles, window, cx);
+                }
                 "settings-light" => {
+                    ws.screen = WorkspaceScreen::Document;
                     ws.set_dark_mode(false);
                     ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
                 }
-                "export" => ws.open_export(window, cx),
+                "export" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.open_export(window, cx);
+                }
                 "focus" => {
+                    ws.screen = WorkspaceScreen::Document;
                     ws.show_sidebar = false;
                     ws.show_preview = false;
                 }
-                "light" => ws.theme = crate::theme::Theme::light(),
-                "subject" => ws.focus_editor_field(EditorField::Subject, cx),
+                "subject" => {
+                    ws.screen = WorkspaceScreen::Document;
+                    ws.focus_editor_field(EditorField::Subject, cx);
+                }
                 _ => {}
             }
             cx.notify();
