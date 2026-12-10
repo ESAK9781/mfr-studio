@@ -1714,27 +1714,29 @@ impl WorkspaceView {
                     })),
             )
             .child(div().mx(px(3.0)).child(divider(t)))
-            .child(
+            .child({
+                let canvas = self.canvas.clone();
                 ghost_button("add-paragraph", label("+ Paragraph", "+ Para"), false, t).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.canvas.update(cx, |c, cx| c.add_paragraph(false, window, cx));
-                    }),
-                ),
-            )
-            .child(
-                ghost_button("add-subparagraph", label("+ Subparagraph", "+ Sub"), false, t).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.canvas.update(cx, |c, cx| c.add_paragraph(true, window, cx));
-                    }),
-                ),
-            )
-            .child(
-                ghost_button("signature", label("Signature", "Sig"), false, t).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.canvas.update(cx, |c, cx| c.signature_action(window, cx));
+                    move |_, window, cx| {
+                        canvas.update(cx, |c, cx| c.add_paragraph(false, window, cx));
                     },
-                )),
-            )
+                )
+            })
+            .child({
+                let canvas = self.canvas.clone();
+                ghost_button("add-subparagraph", label("+ Subparagraph", "+ Sub"), false, t)
+                    .on_click(move |_, window, cx| {
+                        canvas.update(cx, |c, cx| c.add_paragraph(true, window, cx));
+                    })
+            })
+            .child({
+                let canvas = self.canvas.clone();
+                ghost_button("signature", label("Signature", "Sig"), false, t).on_click(
+                    move |_, window, cx| {
+                        canvas.update(cx, |c, cx| c.signature_action(window, cx));
+                    },
+                )
+            })
             .child(
                 ghost_button(
                     "letterhead",
