@@ -2955,6 +2955,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfr-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mfr-core",
+ "mfr-export",
+ "mfr-layout",
+ "mfr-lint",
+ "mfr-sign",
+ "mfr-store",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "mfr-sign"
 version = "0.1.0"
 dependencies = [

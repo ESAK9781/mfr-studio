@@ -7,6 +7,7 @@ members = [
     "crates/mfr-store",
     "crates/mfr-export",
     "crates/mfr-sign",
+    "crates/mfr-mcp",
     "crates/mfr-app",
 ]
 

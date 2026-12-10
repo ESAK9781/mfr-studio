@@ -1,0 +1,29 @@
+[package]
+name = "mfr-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust synchronous MCP (JSON-RPC 2.0 over stdio) server for MFR Studio"
+
+[[bin]]
+name = "mfr-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mfr-core.workspace = true
+mfr-layout.workspace = true
+mfr-lint.workspace = true
+mfr-store = { path = "../mfr-store" }
+mfr-export.workspace = true
+mfr-sign.workspace = true
+serde_json.workspace = true
+# Already in the dependency graph via mfr-core; needed to mint/parse ids and dates.
+uuid.workspace = true
+chrono.workspace = true
+
+# Linux / other: load PKCS#11 middleware (OpenSC, ActivClient) at runtime for CAC discovery.
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+mfr-sign = { workspace = true, features = ["pkcs11"] }
+
+[dev-dependencies]
+mfr-sign = { workspace = true, features = ["mock"] }
