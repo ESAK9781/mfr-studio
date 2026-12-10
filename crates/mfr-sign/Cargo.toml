@@ -4,7 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Deterministic in-memory P-256 token for UI / PDF-signing tests without a CAC reader.
+mock = ["dep:p256"]
+# Cross-platform PKCS#11 middleware (OpenSC, ActivClient, custom modules), loaded at runtime.
+pkcs11 = ["dep:cryptoki"]
+
 [dependencies]
 serde.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"], optional = true }
+cryptoki = { version = "0.10", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
