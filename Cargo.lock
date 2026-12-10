@@ -2904,11 +2904,14 @@ dependencies = [
 name = "mfr-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui",
  "gpui_platform",
  "mfr-core",
  "mfr-layout",
  "mfr-lint",
+ "mfr-sign",
+ "mfr-store",
  "uuid",
 ]
 
