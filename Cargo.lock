@@ -2909,6 +2909,7 @@ dependencies = [
  "mfr-core",
  "mfr-layout",
  "mfr-lint",
+ "mfr-store",
  "uuid",
 ]
 

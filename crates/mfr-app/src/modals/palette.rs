@@ -1,0 +1,693 @@
+use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use mfr_core::{DateFormat, DocumentKind, LetterheadMode, builtin_templates};
+use mfr_lint::FixAction;
+
+use crate::theme::Theme;
+
+/// Executable action dispatched by the Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    OpenTemplateGallery,
+    SaveAsTemplate,
+    LoadBuiltinTemplate(String),
+    SetDocumentKind(DocumentKind),
+    SetLetterheadMode(LetterheadMode),
+    ToggleSeal,
+    ToggleAutoMargins,
+    ToggleAutoFitFont,
+    ToggleTwoPageNumbers,
+    ToggleAuthorityLine,
+    ToggleElectronicSignedStamp,
+    SetDateFormat(DateFormat),
+    ApplyFix(FixAction),
+    FixAllSafe,
+    ToggleDiagnosticsDrawer,
+    ToggleSidebar,
+    TogglePreview,
+    ToggleFocusMode,
+    ToggleTheme,
+}
+
+/// A single entry in the Command Palette catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub id: String,
+    pub title: String,
+    pub category: &'static str,
+    pub shortcut: Option<&'static str>,
+    pub keywords: String,
+    pub action: PaletteAction,
+}
+
+/// Interactive state for the `Cmd/Ctrl+K` Command Palette.
+#[derive(Debug, Default, Clone)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected_index: usize,
+}
+
+impl PaletteState {
+    pub fn reset(&mut self) {
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.query.push_str(&filtered);
+            self.selected_index = 0;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.query.pop();
+        self.selected_index = 0;
+    }
+
+    pub fn move_selection(&mut self, delta: isize, total: usize) {
+        if total == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let current = self.selected_index.min(total - 1) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.selected_index = next;
+    }
+
+    pub fn filtered_commands(&self) -> Vec<PaletteCommand> {
+        filter_commands(&self.query, command_catalog())
+    }
+
+    pub fn selected_action(&self) -> Option<PaletteAction> {
+        let matches = self.filtered_commands();
+        matches
+            .get(self.selected_index.min(matches.len().saturating_sub(1)))
+            .map(|cmd| cmd.action.clone())
+    }
+}
+
+/// Builds the full catalog of Command Palette actions.
+pub fn command_catalog() -> Vec<PaletteCommand> {
+    let mut cmds = vec![
+        PaletteCommand {
+            id: "template-gallery".into(),
+            title: "New Document from Template...".into(),
+            category: "Templates",
+            shortcut: Some("Cmd/Ctrl+N"),
+            keywords: "new template gallery blank mfr memo".into(),
+            action: PaletteAction::OpenTemplateGallery,
+        },
+        PaletteCommand {
+            id: "save-as-template".into(),
+            title: "Save Current Document as Template...".into(),
+            category: "Templates",
+            shortcut: None,
+            keywords: "custom template save reusable".into(),
+            action: PaletteAction::SaveAsTemplate,
+        },
+        PaletteCommand {
+            id: "toggle-diagnostics".into(),
+            title: "Toggle Tongue & Quill Diagnostics Drawer".into(),
+            category: "Linter",
+            shortcut: Some("Cmd/Ctrl+Shift+D"),
+            keywords: "lint errors warnings afh 33-337 problems drawer".into(),
+            action: PaletteAction::ToggleDiagnosticsDrawer,
+        },
+        PaletteCommand {
+            id: "fix-all-safe".into(),
+            title: "Auto-Fix All Safe Tongue & Quill Issues".into(),
+            category: "Linter",
+            shortcut: None,
+            keywords: "fix all auto lint compliant".into(),
+            action: PaletteAction::FixAllSafe,
+        },
+        PaletteCommand {
+            id: "fix-title-case".into(),
+            title: "Convert SUBJECT: to AFH 33-337 Title Case".into(),
+            category: "Linter",
+            shortcut: None,
+            keywords: "subject title case capitalize header".into(),
+            action: PaletteAction::ApplyFix(FixAction::TitleCaseSubject),
+        },
+        PaletteCommand {
+            id: "insert-contact-para".into(),
+            title: "Insert Standard Contact Paragraph".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "contact dsn email questions final paragraph".into(),
+            action: PaletteAction::ApplyFix(FixAction::InsertContactTemplate),
+        },
+        PaletteCommand {
+            id: "toggle-authority-line".into(),
+            title: "Toggle Authority Line (FOR THE COMMANDER)".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "authority for the commander closing signature".into(),
+            action: PaletteAction::ToggleAuthorityLine,
+        },
+        PaletteCommand {
+            id: "toggle-signed-stamp".into(),
+            title: "Toggle Electronic //SIGNED// Stamp".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "signed electronic stamp signature".into(),
+            action: PaletteAction::ToggleElectronicSignedStamp,
+        },
+        PaletteCommand {
+            id: "letterhead-computer".into(),
+            title: "Letterhead: Computer-Generated Air Force".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "letterhead copperplate department air force".into(),
+            action: PaletteAction::SetLetterheadMode(LetterheadMode::ComputerGenerated),
+        },
+        PaletteCommand {
+            id: "letterhead-preprinted".into(),
+            title: "Letterhead: Pre-Printed Stationery Reserve".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "letterhead preprinted reserve stationery".into(),
+            action: PaletteAction::SetLetterheadMode(LetterheadMode::PrePrintedReserve),
+        },
+        PaletteCommand {
+            id: "letterhead-plain".into(),
+            title: "Letterhead: Plain Bond Paper (No Letterhead)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "letterhead plain bond none".into(),
+            action: PaletteAction::SetLetterheadMode(LetterheadMode::PlainBond),
+        },
+        PaletteCommand {
+            id: "toggle-seal".into(),
+            title: "Toggle DoD / USAF Seal on Letterhead".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "seal emblem logo letterhead".into(),
+            action: PaletteAction::ToggleSeal,
+        },
+        PaletteCommand {
+            id: "toggle-auto-margins".into(),
+            title: "Toggle Dynamic Margins vs Strict 1.0\" Margins".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "margins dynamic strict 1 inch layout".into(),
+            action: PaletteAction::ToggleAutoMargins,
+        },
+        PaletteCommand {
+            id: "toggle-autofit-font".into(),
+            title: "Toggle Auto-Fit Font Scaling (12pt -> 11pt -> 10pt)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "font size orphan signature autofit scale".into(),
+            action: PaletteAction::ToggleAutoFitFont,
+        },
+        PaletteCommand {
+            id: "toggle-two-page-numbers".into(),
+            title: "Toggle Page Numbers on 2-Page Memorandums".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "page number continuation header".into(),
+            action: PaletteAction::ToggleTwoPageNumbers,
+        },
+        PaletteCommand {
+            id: "date-mil-long".into(),
+            title: "Date Format: Military Long (15 October 2026)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "date format military long".into(),
+            action: PaletteAction::SetDateFormat(DateFormat::MilitaryLong),
+        },
+        PaletteCommand {
+            id: "date-mil-short".into(),
+            title: "Date Format: Military Short (15 Oct 26)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "date format military short".into(),
+            action: PaletteAction::SetDateFormat(DateFormat::MilitaryShort),
+        },
+        PaletteCommand {
+            id: "date-civilian".into(),
+            title: "Date Format: Civilian (October 15, 2026)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "date format civilian".into(),
+            action: PaletteAction::SetDateFormat(DateFormat::Civilian),
+        },
+        PaletteCommand {
+            id: "kind-mfr-sep".into(),
+            title: "Switch Type: Separate-Page MFR".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type separate page mfr record".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::MfrSeparatePage),
+        },
+        PaletteCommand {
+            id: "kind-official".into(),
+            title: "Switch Type: Official Memorandum".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type official memorandum from".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::OfficialMemo),
+        },
+        PaletteCommand {
+            id: "kind-inturn".into(),
+            title: "Switch Type: IN TURN Memorandum".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type in turn coordination routing".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::InTurnMemo),
+        },
+        PaletteCommand {
+            id: "kind-indorsement".into(),
+            title: "Switch Type: Indorsement Memorandum".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type indorsement 1st ind".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::IndorsementMemo),
+        },
+        PaletteCommand {
+            id: "kind-explanatory".into(),
+            title: "Switch Type: Explanatory Note MFR".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type explanatory note mfr".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::MfrExplanatoryNote),
+        },
+        PaletteCommand {
+            id: "kind-compact".into(),
+            title: "Switch Type: Compact Note MFR".into(),
+            category: "Document",
+            shortcut: None,
+            keywords: "kind type compact note mr".into(),
+            action: PaletteAction::SetDocumentKind(DocumentKind::MfrCompactNote),
+        },
+        PaletteCommand {
+            id: "toggle-sidebar".into(),
+            title: "Toggle Left Rail / Sidebar".into(),
+            category: "View",
+            shortcut: Some("Cmd/Ctrl+B"),
+            keywords: "sidebar rail panel hide show".into(),
+            action: PaletteAction::ToggleSidebar,
+        },
+        PaletteCommand {
+            id: "toggle-preview".into(),
+            title: "Toggle Live US Letter Preview".into(),
+            category: "View",
+            shortcut: Some("Cmd/Ctrl+\\"),
+            keywords: "preview split pane wysiwyg page".into(),
+            action: PaletteAction::TogglePreview,
+        },
+        PaletteCommand {
+            id: "toggle-focus".into(),
+            title: "Toggle Focus Mode (Distraction-Free Editor)".into(),
+            category: "View",
+            shortcut: None,
+            keywords: "focus distraction free zen".into(),
+            action: PaletteAction::ToggleFocusMode,
+        },
+        PaletteCommand {
+            id: "toggle-theme".into(),
+            title: "Switch Dark / Light Theme".into(),
+            category: "View",
+            shortcut: None,
+            keywords: "theme dark light appearance color".into(),
+            action: PaletteAction::ToggleTheme,
+        },
+    ];
+
+    for tpl in builtin_templates() {
+        cmds.push(PaletteCommand {
+            id: format!("tpl-{}", tpl.id),
+            title: format!("Template: {}", tpl.name),
+            category: "Templates",
+            shortcut: None,
+            keywords: format!("template {} {}", tpl.description, tpl.kind.display_name()),
+            action: PaletteAction::LoadBuiltinTemplate(tpl.id),
+        });
+    }
+
+    cmds
+}
+
+/// Hand-written case-insensitive fuzzy subsequence scorer (zero external dependencies).
+///
+/// Returns `Some(score)` where higher scores indicate better matches:
+/// - Exact/substring matches receive a strong bonus.
+/// - Word-boundary matches and contiguous character runs score higher than scattered hits.
+/// - Returns `None` if `query` is not a subsequence of `haystack`.
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    let q_trimmed = query.trim();
+    if q_trimmed.is_empty() {
+        return Some(0);
+    }
+
+    let q_chars: Vec<char> = q_trimmed.to_lowercase().chars().collect();
+    let h_chars: Vec<char> = haystack.to_lowercase().chars().collect();
+    if q_chars.len() > h_chars.len() {
+        return None;
+    }
+
+    let mut score: i32 = 0;
+    let mut qi = 0;
+    let mut consecutive = 0i32;
+    let mut first_match_idx: Option<usize> = None;
+
+    for (hi, &hc) in h_chars.iter().enumerate() {
+        if qi < q_chars.len() && hc == q_chars[qi] {
+            if first_match_idx.is_none() {
+                first_match_idx = Some(hi);
+            }
+            score += 10;
+
+            // Bonus for start-of-string or word-boundary match
+            if hi == 0 {
+                score += 25;
+            } else {
+                let prev = h_chars[hi - 1];
+                if matches!(prev, ' ' | '-' | '_' | '/' | ':' | '(' | '.') {
+                    score += 18;
+                }
+            }
+
+            // Bonus for contiguous characters
+            consecutive += 1;
+            if consecutive > 1 {
+                score += 12 * consecutive.min(4);
+            }
+
+            qi += 1;
+        } else {
+            consecutive = 0;
+        }
+    }
+
+    if qi != q_chars.len() {
+        return None;
+    }
+
+    // Bonus for exact contiguous substring match
+    let q_lower: String = q_chars.iter().collect();
+    let h_lower: String = h_chars.iter().collect();
+    if h_lower.starts_with(&q_lower) {
+        score += 60;
+    } else if h_lower.contains(&q_lower) {
+        score += 35;
+    }
+
+    // Mild preference for earlier matches and tighter haystacks
+    if let Some(idx) = first_match_idx {
+        score -= (idx as i32).min(30);
+    }
+    score -= ((h_chars.len() - q_chars.len()) as i32) / 4;
+
+    Some(score)
+}
+
+/// Filters and ranks `commands` against `query` using [`fuzzy_score`].
+pub fn filter_commands(query: &str, commands: Vec<PaletteCommand>) -> Vec<PaletteCommand> {
+    let q = query.trim();
+    if q.is_empty() {
+        return commands;
+    }
+
+    let mut scored: Vec<(i32, usize, PaletteCommand)> = commands
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cmd)| {
+            let title_score = fuzzy_score(q, &cmd.title).map(|s| s + 40);
+            let combined = format!("{} {} {}", cmd.category, cmd.title, cmd.keywords);
+            let combined_score = fuzzy_score(q, &combined);
+            let best = match (title_score, combined_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }?;
+            Some((best, idx, cmd))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
+}
+
+/// Renders the centered Command Palette modal overlay.
+pub fn render_command_palette<V: 'static>(
+    state: &PaletteState,
+    theme: Theme,
+    on_dismiss: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_execute: impl Fn(&mut V, PaletteAction, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let matches = state.filtered_commands();
+    let selected = state.selected_index.min(matches.len().saturating_sub(1));
+
+    let query_display = if state.query.is_empty() {
+        "Type a command, template, or formatting action...".to_string()
+    } else {
+        state.query.clone()
+    };
+    let query_is_empty = state.query.is_empty();
+
+    div()
+        .id("palette-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000088))
+        .flex()
+        .justify_center()
+        .items_start()
+        .pt(px(72.0))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            on_dismiss(this, cx);
+        }))
+        .child(
+            div()
+                .id("palette-dialog")
+                .w(px(580.0))
+                .max_h(px(460.0))
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.border)
+                .rounded_md()
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // Search header
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.accent)
+                                        .child(">"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(if query_is_empty {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(query_display),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .bg(theme.bg_panel)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("ESC"),
+                        ),
+                )
+                // Filtered command list
+                .child(
+                    div()
+                        .id("palette-list")
+                        .flex_1()
+                        .max_h(px(340.0))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(matches.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py_6()
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("No matching commands."),
+                            )
+                        })
+                        .children(matches.into_iter().enumerate().map(|(idx, cmd)| {
+                            let is_selected = idx == selected;
+                            let action = cmd.action.clone();
+                            let exec = on_execute.clone();
+                            div()
+                                .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
+                                .px_3()
+                                .py_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    theme.bg_hover
+                                } else {
+                                    theme.bg_elevated
+                                })
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    exec(this, action.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(theme.bg_panel)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(if is_selected {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(cmd.category),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(theme.text_primary)
+                                                .child(cmd.title),
+                                        ),
+                                )
+                                .when_some(cmd.shortcut, |el, shortcut| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child(shortcut),
+                                    )
+                                })
+                        })),
+                )
+                // Footer hints
+                .child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.bg_panel)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("Up/Down Navigate  ·  Enter Run  ·  Esc Close")
+                        .child("Cmd/Ctrl+K"),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_score_ranks_prefix_above_scattered_subsequence() {
+        let prefix = fuzzy_score("theme", "Theme Switcher").unwrap();
+        let scattered = fuzzy_score("theme", "Toggle Header Margins Everywhere").unwrap();
+        assert!(prefix > scattered);
+    }
+
+    #[test]
+    fn fuzzy_score_is_case_insensitive_and_rejects_non_matches() {
+        assert!(fuzzy_score("AFH", "Toggle afh 33-337 diagnostics").is_some());
+        assert!(fuzzy_score("zzz", "Toggle Dark / Light Theme").is_none());
+        assert_eq!(fuzzy_score("   ", "Anything"), Some(0));
+    }
+
+    #[test]
+    fn filter_commands_finds_expected_actions() {
+        let results = filter_commands("title case", command_catalog());
+        assert!(!results.is_empty());
+        assert_eq!(
+            results[0].action,
+            PaletteAction::ApplyFix(FixAction::TitleCaseSubject)
+        );
+
+        let dark_results = filter_commands("dark theme", command_catalog());
+        assert!(!dark_results.is_empty());
+        assert_eq!(dark_results[0].action, PaletteAction::ToggleTheme);
+    }
+
+    #[test]
+    fn palette_state_selection_wraps_and_resets_on_edit() {
+        let mut state = PaletteState::default();
+        let total = state.filtered_commands().len();
+        assert!(total > 20);
+
+        state.move_selection(-1, total);
+        assert_eq!(state.selected_index, total - 1);
+
+        state.move_selection(1, total);
+        assert_eq!(state.selected_index, 0);
+
+        state.push_str("diag");
+        assert_eq!(state.query, "diag");
+        assert_eq!(state.selected_index, 0);
+        assert_eq!(
+            state.selected_action(),
+            Some(PaletteAction::ToggleDiagnosticsDrawer)
+        );
+
+        state.backspace();
+        assert_eq!(state.query, "dia");
+        state.reset();
+        assert!(state.query.is_empty());
+    }
+}

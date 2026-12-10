@@ -1,27 +1,67 @@
-use gpui::{Context, Window, div, prelude::*, px};
+use gpui::{
+    Context, FocusHandle, KeyDownEvent, Window, actions, div, prelude::*, px,
+};
 use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates, compute_paragraph_labels,
-    instantiate_template,
 };
 use mfr_layout::{LayoutMetrics, compute_layout_metrics};
-use mfr_lint::{Diagnostic, Severity, lint_document};
+use mfr_lint::{
+    Diagnostic, DiagnosticTarget, apply_all_safe_fixes, apply_fix, lint_document, lint_summary,
+};
+use mfr_store::{CustomTemplate, LocalStore};
 use uuid::Uuid;
 
+use crate::diagnostics::{
+    DiagnosticsAction, DiagnosticsDrawerState, render_diagnostics_drawer,
+};
+use crate::modals::palette::{PaletteAction, PaletteState, render_command_palette};
+use crate::modals::templates::{
+    TemplateGalleryAction, TemplateGalleryMode, TemplateGalleryState,
+    instantiate_builtin_with_author, instantiate_custom_with_author, render_template_gallery,
+};
 use crate::theme::Theme;
+
+actions!(
+    mfr_workspace,
+    [
+        OpenCommandPalette,
+        OpenTemplateGallery,
+        ToggleDiagnosticsDrawer,
+        ToggleSidebar,
+        TogglePreview,
+        DismissOverlay,
+    ]
+);
+
+/// Currently active modal overlay in the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    CommandPalette,
+    TemplateGallery,
+}
 
 /// Root minimalist GPUI workspace view.
 pub struct WorkspaceView {
+    pub focus_handle: FocusHandle,
     pub theme: Theme,
     pub show_sidebar: bool,
     pub show_preview: bool,
+    pub show_diagnostics: bool,
     pub document: MfrDocument,
     pub cached_people: Vec<PersonRecord>,
+    pub custom_templates: Vec<CustomTemplate>,
+    pub store: Option<LocalStore>,
     pub layout: LayoutMetrics,
     pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics_state: DiagnosticsDrawerState,
+    pub highlighted_target: Option<DiagnosticTarget>,
+    pub active_modal: Option<ActiveModal>,
+    pub palette_state: PaletteState,
+    pub template_gallery_state: TemplateGalleryState,
 }
 
 impl WorkspaceView {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let default_author = PersonRecord {
             id: Uuid::new_v4(),
             first_name: "Bestin".into(),
@@ -44,21 +84,40 @@ impl WorkspaceView {
             last_used_at: None,
         };
 
-        let mut document = instantiate_template("mfr-meeting");
-        document.signature = Some(default_author.to_signature_block(document.kind));
+        let store = LocalStore::open_default()
+            .or_else(|_| LocalStore::open_in_memory())
+            .ok();
+        let custom_templates = store
+            .as_ref()
+            .and_then(|s| s.list_custom_templates().ok())
+            .unwrap_or_default();
 
+        let document = instantiate_builtin_with_author("mfr-meeting", Some(&default_author));
         let layout = compute_layout_metrics(&document);
         let diagnostics = lint_document(&document, &layout);
 
         Self {
+            focus_handle: cx.focus_handle(),
             theme: Theme::dark(),
             show_sidebar: true,
             show_preview: true,
+            show_diagnostics: false,
             document,
             cached_people: vec![default_author],
+            custom_templates,
+            store,
             layout,
             diagnostics,
+            diagnostics_state: DiagnosticsDrawerState::default(),
+            highlighted_target: None,
+            active_modal: None,
+            palette_state: PaletteState::default(),
+            template_gallery_state: TemplateGalleryState::default(),
         }
+    }
+
+    pub fn default_author(&self) -> Option<&PersonRecord> {
+        self.cached_people.iter().find(|p| p.is_default_author)
     }
 
     pub fn recompute(&mut self) {
@@ -67,12 +126,337 @@ impl WorkspaceView {
     }
 
     pub fn load_template(&mut self, template_id: &str) {
-        let mut doc = instantiate_template(template_id);
-        if let Some(author) = self.cached_people.iter().find(|p| p.is_default_author) {
-            doc.signature = Some(author.to_signature_block(doc.kind));
-        }
-        self.document = doc;
+        let author = self.default_author().cloned();
+        self.document = instantiate_builtin_with_author(template_id, author.as_ref());
+        self.highlighted_target = None;
         self.recompute();
+    }
+
+    pub fn load_custom_template(&mut self, id: Uuid) {
+        let Some(tpl) = self.custom_templates.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        let author = self.default_author().cloned();
+        self.document = instantiate_custom_with_author(&tpl, author.as_ref());
+        self.highlighted_target = None;
+        self.recompute();
+    }
+
+    pub fn refresh_custom_templates(&mut self) {
+        if let Some(store) = &self.store
+            && let Ok(list) = store.list_custom_templates()
+        {
+            self.custom_templates = list;
+        }
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.palette_state.reset();
+        self.active_modal = Some(ActiveModal::CommandPalette);
+    }
+
+    pub fn open_template_gallery(&mut self) {
+        self.refresh_custom_templates();
+        self.template_gallery_state.open_browse();
+        self.active_modal = Some(ActiveModal::TemplateGallery);
+    }
+
+    pub fn open_save_as_template(&mut self) {
+        self.refresh_custom_templates();
+        let suggested = self.document.subject.clone();
+        self.template_gallery_state.open_save(&suggested);
+        self.active_modal = Some(ActiveModal::TemplateGallery);
+    }
+
+    pub fn dismiss_overlay(&mut self) {
+        if self.active_modal.is_some() {
+            self.active_modal = None;
+        } else if self.show_diagnostics {
+            self.show_diagnostics = false;
+        }
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.active_modal = None;
+        match action {
+            PaletteAction::OpenTemplateGallery => {
+                self.open_template_gallery();
+                return;
+            }
+            PaletteAction::SaveAsTemplate => {
+                self.open_save_as_template();
+                return;
+            }
+            PaletteAction::LoadBuiltinTemplate(id) => {
+                self.load_template(&id);
+                return;
+            }
+            PaletteAction::SetDocumentKind(kind) => {
+                let author = self.default_author().cloned();
+                self.document.set_document_kind(kind, author.as_ref());
+            }
+            PaletteAction::SetLetterheadMode(mode) => {
+                self.document.letterhead.mode = mode;
+            }
+            PaletteAction::ToggleSeal => {
+                self.document.letterhead.show_seal = !self.document.letterhead.show_seal;
+            }
+            PaletteAction::ToggleAutoMargins => {
+                self.document.auto_margins = !self.document.auto_margins;
+            }
+            PaletteAction::ToggleAutoFitFont => {
+                self.document.auto_fit_font = !self.document.auto_fit_font;
+            }
+            PaletteAction::ToggleTwoPageNumbers => {
+                self.document.show_page_numbers_on_two_page =
+                    !self.document.show_page_numbers_on_two_page;
+            }
+            PaletteAction::ToggleAuthorityLine => {
+                if self.document.authority_line.is_some() {
+                    self.document.authority_line = None;
+                } else {
+                    self.document.authority_line = Some("FOR THE COMMANDER".to_string());
+                }
+            }
+            PaletteAction::ToggleElectronicSignedStamp => {
+                if let Some(sig) = &mut self.document.signature {
+                    sig.electronic_signed_stamp = !sig.electronic_signed_stamp;
+                }
+            }
+            PaletteAction::SetDateFormat(fmt) => {
+                self.document.date_format = fmt;
+            }
+            PaletteAction::ApplyFix(fix) => {
+                apply_fix(&mut self.document, &fix);
+            }
+            PaletteAction::FixAllSafe => {
+                apply_all_safe_fixes(&mut self.document, &self.layout);
+            }
+            PaletteAction::ToggleDiagnosticsDrawer => {
+                self.show_diagnostics = !self.show_diagnostics;
+                return;
+            }
+            PaletteAction::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                return;
+            }
+            PaletteAction::TogglePreview => {
+                self.show_preview = !self.show_preview;
+                return;
+            }
+            PaletteAction::ToggleFocusMode => {
+                if self.show_sidebar || self.show_preview {
+                    self.show_sidebar = false;
+                    self.show_preview = false;
+                } else {
+                    self.show_sidebar = true;
+                    self.show_preview = true;
+                }
+                return;
+            }
+            PaletteAction::ToggleTheme => {
+                self.theme = if self.theme.is_dark {
+                    Theme::light()
+                } else {
+                    Theme::dark()
+                };
+                return;
+            }
+        }
+        self.recompute();
+    }
+
+    fn handle_template_gallery_action(&mut self, action: TemplateGalleryAction) {
+        match action {
+            TemplateGalleryAction::InstantiateBuiltin(id) => {
+                self.load_template(&id);
+                self.active_modal = None;
+            }
+            TemplateGalleryAction::InstantiateCustom(id) => {
+                self.load_custom_template(id);
+                self.active_modal = None;
+            }
+            TemplateGalleryAction::DeleteCustom(id) => {
+                if let Some(store) = &self.store {
+                    let _ = store.delete_custom_template(id);
+                }
+                self.refresh_custom_templates();
+            }
+            TemplateGalleryAction::SaveCurrent { name, description } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    self.template_gallery_state.status_message =
+                        Some("Please enter a template name before saving.".to_string());
+                    return;
+                }
+                if let Some(store) = &self.store {
+                    match store.save_custom_template(trimmed, description.trim(), &self.document) {
+                        Ok(_) => {
+                            self.refresh_custom_templates();
+                            self.template_gallery_state.open_browse();
+                        }
+                        Err(err) => {
+                            self.template_gallery_state.status_message =
+                                Some(format!("Could not save template: {err}"));
+                        }
+                    }
+                }
+            }
+            TemplateGalleryAction::SwitchMode(mode) => match mode {
+                TemplateGalleryMode::Browse => self.template_gallery_state.open_browse(),
+                TemplateGalleryMode::SaveCurrent => {
+                    let suggested = self.document.subject.clone();
+                    self.template_gallery_state.open_save(&suggested);
+                }
+            },
+            TemplateGalleryAction::FocusSaveField(field) => {
+                self.template_gallery_state.save_field = field;
+            }
+            TemplateGalleryAction::Dismiss => {
+                self.active_modal = None;
+            }
+        }
+    }
+
+    fn handle_diagnostics_action(&mut self, action: DiagnosticsAction) {
+        match action {
+            DiagnosticsAction::JumpToTarget(target) => {
+                self.highlighted_target = Some(target);
+            }
+            DiagnosticsAction::ApplyFix(fix) => {
+                apply_fix(&mut self.document, &fix);
+                self.recompute();
+            }
+            DiagnosticsAction::FixAllSafe => {
+                if apply_all_safe_fixes(&mut self.document, &self.layout) > 0 {
+                    self.recompute();
+                }
+            }
+            DiagnosticsAction::SetFilter(filter) => {
+                self.diagnostics_state.filter = filter;
+            }
+            DiagnosticsAction::Close => {
+                self.show_diagnostics = false;
+            }
+        }
+    }
+
+    fn handle_modal_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(modal) = self.active_modal else {
+            return;
+        };
+
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control {
+            return;
+        }
+
+        match ks.key.as_str() {
+            "escape" => {
+                self.active_modal = None;
+                cx.notify();
+            }
+            "up" => {
+                match modal {
+                    ActiveModal::CommandPalette => {
+                        let total = self.palette_state.filtered_commands().len();
+                        self.palette_state.move_selection(-1, total);
+                    }
+                    ActiveModal::TemplateGallery => {
+                        if self.template_gallery_state.mode == TemplateGalleryMode::Browse {
+                            let total = self
+                                .template_gallery_state
+                                .filtered_entries(&self.custom_templates)
+                                .len();
+                            self.template_gallery_state.move_selection(-1, total);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            "down" => {
+                match modal {
+                    ActiveModal::CommandPalette => {
+                        let total = self.palette_state.filtered_commands().len();
+                        self.palette_state.move_selection(1, total);
+                    }
+                    ActiveModal::TemplateGallery => {
+                        if self.template_gallery_state.mode == TemplateGalleryMode::Browse {
+                            let total = self
+                                .template_gallery_state
+                                .filtered_entries(&self.custom_templates)
+                                .len();
+                            self.template_gallery_state.move_selection(1, total);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            "enter" => {
+                match modal {
+                    ActiveModal::CommandPalette => {
+                        if let Some(action) = self.palette_state.selected_action() {
+                            self.execute_palette_action(action);
+                        }
+                    }
+                    ActiveModal::TemplateGallery => match self.template_gallery_state.mode {
+                        TemplateGalleryMode::Browse => {
+                            if let Some(action) = self
+                                .template_gallery_state
+                                .selected_instantiate_action(&self.custom_templates)
+                            {
+                                self.handle_template_gallery_action(action);
+                            }
+                        }
+                        TemplateGalleryMode::SaveCurrent => {
+                            let name = self.template_gallery_state.save_name.clone();
+                            let description = self.template_gallery_state.save_description.clone();
+                            self.handle_template_gallery_action(
+                                TemplateGalleryAction::SaveCurrent { name, description },
+                            );
+                        }
+                    },
+                }
+                cx.notify();
+            }
+            "tab" => {
+                if modal == ActiveModal::TemplateGallery
+                    && self.template_gallery_state.mode == TemplateGalleryMode::SaveCurrent
+                {
+                    self.template_gallery_state.toggle_save_field();
+                    cx.notify();
+                }
+            }
+            "backspace" => {
+                match modal {
+                    ActiveModal::CommandPalette => self.palette_state.backspace(),
+                    ActiveModal::TemplateGallery => self.template_gallery_state.backspace(),
+                }
+                cx.notify();
+            }
+            _ => {
+                if !ks.modifiers.alt
+                    && let Some(text) = ks.key_char.as_deref()
+                {
+                    match modal {
+                        ActiveModal::CommandPalette => self.palette_state.push_str(text),
+                        ActiveModal::TemplateGallery => self.template_gallery_state.push_str(text),
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn is_header_highlighted(&self, field: &str) -> bool {
+        matches!(
+            &self.highlighted_target,
+            Some(DiagnosticTarget::Header(h)) if h.eq_ignore_ascii_case(field)
+        )
+    }
+
+    fn is_paragraph_highlighted(&self, id: Uuid) -> bool {
+        matches!(&self.highlighted_target, Some(DiagnosticTarget::Paragraph(pid)) if *pid == id)
     }
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -133,6 +517,41 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("open-templates-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                            .cursor_pointer()
+                            .child("Templates")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_template_gallery();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("open-palette-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                            .cursor_pointer()
+                            .child("Commands (Cmd+K)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_command_palette();
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .id("toggle-preview")
@@ -197,11 +616,29 @@ impl WorkspaceView {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_muted)
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .pb_1()
-                            .child("TEMPLATES"),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("TEMPLATES"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-template-gallery")
+                                    .text_xs()
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .child("Gallery...")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_template_gallery();
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .children(templates.into_iter().map(|tpl| {
                         let id = tpl.id.clone();
@@ -290,9 +727,28 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(self.meta_row("DATE", &self.document.formatted_date()))
-                    .child(self.meta_row("MEMORANDUM FOR", &self.document.memorandum_for.join(", ")))
-                    .child(self.meta_row("SUBJECT", &self.document.subject)),
+                    .child(self.meta_row(
+                        "DATE",
+                        &self.document.formatted_date(),
+                        self.is_header_highlighted("DATE"),
+                    ))
+                    .child(self.meta_row(
+                        "MEMORANDUM FOR",
+                        &self.document.memorandum_for.join(", "),
+                        self.is_header_highlighted("MEMORANDUM FOR"),
+                    ))
+                    .when_some(self.document.from.as_ref(), |el, from| {
+                        el.child(self.meta_row(
+                            "FROM",
+                            &from.org_symbol,
+                            self.is_header_highlighted("FROM"),
+                        ))
+                    })
+                    .child(self.meta_row(
+                        "SUBJECT",
+                        &self.document.subject,
+                        self.is_header_highlighted("SUBJECT"),
+                    )),
             )
             .child(
                 div()
@@ -311,8 +767,17 @@ impl WorkspaceView {
                             .iter()
                             .zip(labels.iter())
                             .map(|(p, lbl)| {
+                                let highlighted = self.is_paragraph_highlighted(p.id);
                                 div()
                                     .pl(px((p.depth as f32) * 18.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .when(highlighted, |row| {
+                                        row.bg(t.bg_hover)
+                                            .border_l_2()
+                                            .border_color(t.accent)
+                                    })
                                     .flex()
                                     .gap_2()
                                     .text_sm()
@@ -329,9 +794,15 @@ impl WorkspaceView {
             )
     }
 
-    fn meta_row(&self, label: &str, value: &str) -> impl IntoElement {
+    fn meta_row(&self, label: &str, value: &str, highlighted: bool) -> impl IntoElement {
         let t = self.theme;
         div()
+            .px_2()
+            .py(px(2.0))
+            .rounded_sm()
+            .when(highlighted, |row| {
+                row.bg(t.bg_hover).border_l_2().border_color(t.accent)
+            })
             .flex()
             .items_center()
             .gap_3()
@@ -443,24 +914,20 @@ impl WorkspaceView {
             )
     }
 
-    fn render_statusbar(&self) -> impl IntoElement {
+    fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let errors = self
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .count();
-        let warnings = self
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Warning)
-            .count();
-        let lint_color = if errors > 0 {
+        let summary = lint_summary(&self.diagnostics);
+        let lint_color = if summary.errors > 0 {
             t.error
-        } else if warnings > 0 {
+        } else if summary.warnings > 0 {
             t.warning
         } else {
             t.success
+        };
+        let pill_text = if summary.is_clean() {
+            "AFH 33-337: Compliant".to_string()
+        } else {
+            format!("AFH 33-337: {summary}")
         };
 
         div()
@@ -483,12 +950,19 @@ impl WorkspaceView {
             ))
             .child(
                 div()
+                    .id("statusbar-diagnostics-pill")
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .cursor_pointer()
                     .text_color(lint_color)
-                    .child(if errors == 0 && warnings == 0 {
-                        "AFH 33-337: Compliant".to_string()
-                    } else {
-                        format!("AFH 33-337: {errors} error(s) · {warnings} warning(s)")
-                    }),
+                    .when(self.show_diagnostics, |el| el.bg(t.bg_hover))
+                    .hover(move |s| s.bg(t.bg_hover))
+                    .child(pill_text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_diagnostics = !this.show_diagnostics;
+                        cx.notify();
+                    })),
             )
     }
 }
@@ -496,11 +970,43 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let active_modal = self.active_modal;
+
         div()
+            .id("workspace-root")
+            .relative()
             .size_full()
             .bg(t.bg_app)
             .flex()
             .flex_col()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
+                this.open_command_palette();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenTemplateGallery, _, cx| {
+                this.open_template_gallery();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiagnosticsDrawer, _, cx| {
+                this.show_diagnostics = !this.show_diagnostics;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.show_sidebar = !this.show_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                this.show_preview = !this.show_preview;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
+                this.dismiss_overlay();
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.handle_modal_key_down(event, cx);
+            }))
             .child(self.render_topbar(cx))
             .child(
                 div()
@@ -512,6 +1018,46 @@ impl Render for WorkspaceView {
                     .child(self.render_editor())
                     .when(self.show_preview, |el| el.child(self.render_preview())),
             )
-            .child(self.render_statusbar())
+            .when(self.show_diagnostics, |el| {
+                el.child(render_diagnostics_drawer(
+                    &self.diagnostics_state,
+                    &self.diagnostics,
+                    &self.document,
+                    t,
+                    |this, action, cx| {
+                        this.handle_diagnostics_action(action);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            .child(self.render_statusbar(cx))
+            .when(active_modal == Some(ActiveModal::CommandPalette), |el| {
+                el.child(render_command_palette(
+                    &self.palette_state,
+                    t,
+                    |this, cx| {
+                        this.active_modal = None;
+                        cx.notify();
+                    },
+                    |this, action, cx| {
+                        this.execute_palette_action(action);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            .when(active_modal == Some(ActiveModal::TemplateGallery), |el| {
+                el.child(render_template_gallery(
+                    &self.template_gallery_state,
+                    &self.custom_templates,
+                    t,
+                    |this, action, cx| {
+                        this.handle_template_gallery_action(action);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
     }
 }

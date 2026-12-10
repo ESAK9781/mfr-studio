@@ -8,6 +8,7 @@ license.workspace = true
 mfr-core.workspace = true
 mfr-lint.workspace = true
 mfr-layout.workspace = true
+mfr-store = { path = "../mfr-store" }
 gpui.workspace = true
 gpui_platform.workspace = true
 uuid.workspace = true
