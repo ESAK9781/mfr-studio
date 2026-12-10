@@ -2,14 +2,14 @@
 MFR STUDIO — INDEXED AGENT TASKER LIST (TODO.txt)
 ================================================================================
 Read AGENTS.md and SPEC.md before starting any tasker.
-Each tasker is indexed [01]..[17] so you can assign a worktree agent by number
+Each tasker is indexed [01]..[19] so you can assign a worktree agent by number
 (e.g., "Complete Tasker 01 from TODO.txt").
 
 EXECUTION WAVES:
   Wave 1 (Run in parallel now):    01, 02, 03, 04, 05, 06, 07
   Wave 2 (After Wave 1 merges):    08, 09, 10
   Wave 3 (After Wave 2 merges):    11, 12, 13, 14, 15
-  Wave 4 (After Wave 3 merges):    16, 17
+  Wave 4 (After Wave 3 merges):    16, 17, 18, 19
 
 MINIMAL DEPENDENCY POLICY:
   Prefer std, use default-features = false, never add tokio / gpui-component /
@@ -241,22 +241,28 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
         masked PIN input (Zeroizing<String>), background signing, clear status feedback.
 
 --------------------------------------------------------------------------------
-WAVE 4 — PACKAGING, PERSISTENCE WIRING & GOLDEN QA (AFTER WAVE 3)
+WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
 --------------------------------------------------------------------------------
 
 [ ] TASKER 16 | Wave 4 | Crate: crates/mfr-app/ + scripts/ + .github/
-    Title: Auto-Save Persistence, Document Library, Native App Icon Bundling & CI
+    Title: Auto-Save Persistence, Live MCP Sync, Native App Icon Bundling & CI
     Deps:  Wave 3
     Scope: Wire LocalStore in workspace.rs, add scripts/bundle_macos.sh and .github/workflows/ci.yml.
     Goal:
       - Debounced 500ms auto-save, Recent MFRs library with instant search (Cmd/Ctrl+O),
         default author pre-fill on startup.
-      - macOS .app bundle script embedding assets/icon.icns and Info.plist.
+      - Live MCP sync: poll SQLite PRAGMA data_version (~1.5s or on window focus) so
+        documents/personnel created or edited by an external MCP agent appear live
+        in the open GPUI window without clobbering active unsaved keystrokes.
+      - Add "Copy MCP Config" command in the Command Palette outputting ready-to-paste
+        JSON config pointing to the local `mfr-mcp` binary.
+      - macOS .app bundle script embedding assets/icon.icns, Info.plist, and both
+        `mfr-app` and `mfr-mcp` binaries.
       - GitHub Actions CI running cargo test --workspace and cargo clippy --workspace.
 
 [ ] TASKER 17 | Wave 4 | Crate: Workspace integration tests (tests/)
-    Title: AFH 33-337 Golden Test Suite & Performance Benchmarks
-    Deps:  Wave 3
+    Title: AFH 33-337 Golden Test Suite, MCP Agent E2E & Performance Benchmarks
+    Deps:  Wave 3, Tasker 18
     Scope: Add integration tests in tests/. Zero new dependencies (std::time::Instant).
     Goal:
       - Golden fixtures reproducing AFH 33-337 pp. 178-189 examples (Official Memo,
@@ -264,4 +270,50 @@ WAVE 4 — PACKAGING, PERSISTENCE WIRING & GOLDEN QA (AFTER WAVE 3)
         Explanatory Note MFR, Compact Note MFR).
       - Assert 0 lint errors, valid pagination, all 4 export formats, single & dual CAC
         PDF signing, and performance budgets (lint <1ms, layout <2ms, export <50ms).
+      - End-to-end MCP stdio test: spawn `mfr-mcp` (or drive its stdio handler), run
+        `initialize` -> `create_document` -> `update_document` -> `set_paragraphs` ->
+        `lint_document` -> `apply_fixes` -> `export_document` (PDF/DOCX/MD/TXT) and
+        assert 0 AFH 33-337 errors and valid exported bytes.
+
+[ ] TASKER 18 | Wave 4 | Crate: crates/mfr-mcp/ (NEW crate)
+    Title: Pure-Rust MCP Server (stdio JSON-RPC 2.0) & Full Tool Suite
+    Deps:  Wave 2 (can run in parallel with Wave 4)
+    Scope: Create crates/mfr-mcp/ and register in workspace Cargo.toml.
+           Pure std::io + serde_json + internal crates ONLY — ZERO tokio/async/HTTP bloat!
+    Goal:
+      - Implement synchronous newline-delimited JSON-RPC 2.0 MCP server (`mfr-mcp` bin + lib)
+        supporting `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+        (protocol 2024-11-05 / 2025-03-26) with `--db <path>` override flag for tests.
+      - Expose complete tool parity with human users (with strict JSON Schemas):
+        * Documents: list_documents, search_documents, get_document, create_document,
+          update_document, delete_document.
+        * Outline: set_paragraphs, insert_paragraph, update_paragraph, delete_paragraph,
+          indent_paragraph, outdent_paragraph, move_paragraph.
+        * Compliance & Layout: lint_document, apply_fixes, get_layout_metrics.
+        * Personnel & Signatures: search_personnel, upsert_person, delete_person,
+          set_default_author, apply_signature_from_person (single & dual auto-ordered),
+          import_person_from_cac.
+        * Templates: list_templates, save_custom_template.
+        * Export & CAC Prep: export_document (pdf, docx, markdown, plaintext, mfr_json
+          with `fail_on_lint_errors: true` default guardrail), list_cac_certificates,
+          prepare_cac_sign_pdf (reserves AcroForm /Sig widget; NEVER accepts raw PINs!).
+      - Clean unit & stdio round-trip tests covering every tool.
+
+[ ] TASKER 19 | Wave 4 | Crate: crates/mfr-mcp/ (resources.rs, prompts.rs) + docs/MCP.md
+    Title: MCP Resources (AFH 33-337 Guide), Guided Prompts & Client Setup Docs
+    Deps:  Tasker 18
+    Scope: Add resources.rs, prompts.rs in crates/mfr-mcp/ and docs/MCP.md. Zero new deps.
+    Goal:
+      - Implement `resources/list`, `resources/templates/list`, and `resources/read`:
+        * `mfr://rules/afh33-337` (concise machine-readable Tongue & Quill writing guide).
+        * `mfr://templates` (built-in + custom template catalog JSON).
+        * `mfr://personnel` (cached personnel directory JSON).
+        * `mfr://documents/{id}` and `mfr://documents/{id}/text`.
+      - Implement `prompts/list` and `prompts/get`:
+        * `draft_mfr` (guided compliant MFR authoring workflow with mandatory lint/fix loop).
+        * `review_mfr` (AFH 33-337 compliance audit & fix workflow).
+        * `convert_notes_to_mfr` (raw notes -> structured Separate-Page MFR).
+      - Write `docs/MCP.md` documenting setup for T3 Code, Claude Desktop, Cursor, and CLI
+        agents plus example agent workflows.
+      - Unit tests for all resources and prompts.
 ================================================================================

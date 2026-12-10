@@ -11,7 +11,7 @@
 | **Wave 1 (Core & Backends)** | `T1`, `T2`, `T3`, `T4`, `T5`, `T6`, `T7` | None — all operate on separate crates! |
 | **Wave 2 (PDF/DOCX & Signing Integration)** | `T8`, `T9`, `T10` | `T1` (`mfr-layout`), `T6` (`mfr-sign` backends) |
 | **Wave 3 (GPUI Interactive UI)** | `T11`, `T12`, `T13`, `T14`, `T15` | `T1`–`T10` |
-| **Wave 4 (Polish, Packaging & QA)** | `T16`, `T17` | Wave 3 |
+| **Wave 4 (MCP, Polish, Packaging & QA)** | `T16`, `T17`, `T18`, `T19` | Wave 3 (`T18` can run anytime after Wave 2) |
 
 ---
 
@@ -173,19 +173,38 @@
 
 ---
 
-## Wave 4 — Packaging, Icon Integration & End-to-End QA
+## Wave 4 — MCP Server, Live Sync, Packaging & End-to-End QA
 
-### `T16`: Native App Bundling, Window Icon & Auto-Save Persistence
+### `T16`: Native App Bundling, Window Icon, Live MCP Sync & Auto-Save Persistence
 - **Owner Crate**: `crates/mfr-app` + packaging scripts
 - **Depends On**: Wave 3
 - **Scope**:
   - Wire `LocalStore` into `WorkspaceView` for real auto-save (debounced 500ms) and document library switching (`Cmd/Ctrl+O`).
-  - Bundle `assets/icon.icns` (macOS `.app` bundle `Info.plist`) and `assets/icon.png` / `.ico` (Linux `.desktop` / Windows resource) so the app launches with the MFR Studio icon.
+  - Poll SQLite `PRAGMA data_version` (~1.5s or on window focus) so edits made by external MCP agents appear live in the GPUI window without clobbering unsaved keystrokes.
+  - Add `"Copy MCP Config"` command to the Command Palette.
+  - Bundle `assets/icon.icns` (macOS `.app` bundle `Info.plist`) along with both `mfr-app` and `mfr-mcp` binaries.
   - Add GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `cargo test --workspace` and `cargo clippy --workspace`.
 
-### `T17`: End-to-End AFH 33-337 Golden Test Suite & Performance Benchmarks
+### `T17`: End-to-End AFH 33-337 Golden Test Suite, MCP E2E & Performance Benchmarks
 - **Owner Crate**: Workspace integration tests (`tests/`)
-- **Depends On**: Wave 3
+- **Depends On**: Wave 3, `T18`
 - **Scope**:
   - Build golden test fixtures reproducing the exact example memorandums from AFH 33-337 pp. 178–189 (Official Memo, Subdividing Paragraphs, Indorsement, IN TURN, AAR, Trip Report, Separate-Page MFR, Explanatory Note MFR, Compact Note MFR).
   - Assert zero false-positive lint errors on all golden examples and benchmark lint (`< 1ms`), layout (`< 2ms`), and PDF/DOCX export (`< 50ms`).
+  - Add end-to-end MCP `stdio` test driving `mfr-mcp` from `initialize` through `create_document` → `set_paragraphs` → `lint_document` → `apply_fixes` → `export_document` and verifying 0 AFH 33-337 errors.
+
+### `T18`: Pure-Rust MCP Server (`mfr-mcp`) & Full Authoring Tool Suite
+- **Owner Crate**: `crates/mfr-mcp` (new crate)
+- **Depends On**: Wave 2
+- **Scope**:
+  - Implement a zero-bloat synchronous JSON-RPC 2.0 `stdio` MCP server (`mfr-mcp`, pure `std::io` + `serde_json`, no `tokio`).
+  - Expose full tool parity: documents CRUD + FTS5 search, outline manipulation, `lint_document`, `apply_fixes`, `get_layout_metrics`, personnel cache + single/dual signature application, templates, multi-format `export_document` (with `fail_on_lint_errors: true` default guardrail), and CAC certificate discovery + safe `/Sig` PDF prep (never accepting raw PINs over MCP).
+- **Acceptance Criteria**: Comprehensive unit and stdio JSON-RPC round-trip tests for all tools; zero warnings.
+
+### `T19`: MCP Resources (AFH 33-337 Guide), Guided Prompts & Client Setup Docs
+- **Owner Crate**: `crates/mfr-mcp` (`resources.rs`, `prompts.rs`) + `docs/MCP.md`
+- **Depends On**: `T18`
+- **Scope**:
+  - Implement MCP Resources (`mfr://rules/afh33-337`, `mfr://templates`, `mfr://personnel`, `mfr://documents/{id}`) and Guided Prompts (`draft_mfr`, `review_mfr`, `convert_notes_to_mfr`).
+  - Write `docs/MCP.md` with copy-paste configs for T3 Code, Claude Desktop, Cursor, and CLI agents.
+- **Acceptance Criteria**: Unit tests covering `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`; zero warnings.
