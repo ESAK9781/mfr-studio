@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 mfr-core.workspace = true
 mfr-layout.workspace = true
+pdf-writer = "0.15"
 thiserror.workspace = true
