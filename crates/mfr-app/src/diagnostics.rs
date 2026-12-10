@@ -1,8 +1,8 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, FontWeight, Hsla, SharedString, div, prelude::*, px};
 use mfr_core::MfrDocument;
 use mfr_lint::{Diagnostic, DiagnosticTarget, FixAction, Severity, lint_summary};
 
-use crate::theme::Theme;
+use crate::theme::{Theme, render_keycap};
 
 /// Severity filter for the bottom Diagnostics Drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,27 +123,43 @@ where
                        label: String,
                        filter_val: DiagnosticFilter,
                        active: bool,
+                       dot_color: Option<Hsla>,
+                       active_bg: Hsla,
+                       active_text: Hsla,
                        cb: &F,
                        cx: &mut Context<V>| {
         let cb = cb.clone();
         div()
             .id(id)
-            .px_2()
-            .py(px(2.0))
+            .px(px(8.0))
+            .py(px(3.0))
             .rounded_sm()
             .text_xs()
-            .cursor_pointer()
-            .bg(if active {
-                theme.bg_hover
+            .font_weight(if active {
+                FontWeight::MEDIUM
             } else {
-                theme.bg_panel
+                FontWeight::NORMAL
             })
+            .cursor_pointer()
+            .bg(if active { active_bg } else { theme.bg_panel })
             .text_color(if active {
-                theme.text_primary
+                active_text
             } else {
                 theme.text_muted
             })
-            .hover(move |s| s.bg(theme.bg_hover))
+            .hover(move |s| {
+                if active {
+                    s
+                } else {
+                    s.bg(theme.bg_hover).text_color(theme.text_primary)
+                }
+            })
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .when_some(dot_color, |pill, color| {
+                pill.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+            })
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cb(this, DiagnosticsAction::SetFilter(filter_val), cx);
@@ -153,22 +169,22 @@ where
     div()
         .id("diagnostics-drawer")
         .flex_none()
-        .max_h(px(260.0))
+        .max_h(px(264.0))
         .w_full()
         .bg(theme.bg_panel)
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(theme.border_strong())
         .flex()
         .flex_col()
         .overflow_hidden()
         // Drawer header bar
         .child(
             div()
-                .h(px(34.0))
+                .h(px(36.0))
                 .px_3()
-                .bg(theme.bg_elevated)
+                .bg(theme.bg_panel)
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(theme.border_subtle())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -179,9 +195,10 @@ where
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
+                                .pr_1()
                                 .child("AFH 33-337 DIAGNOSTICS"),
                         )
                         .child(filter_pill(
@@ -189,6 +206,9 @@ where
                             format!("All ({})", summary.total()),
                             DiagnosticFilter::All,
                             state.filter == DiagnosticFilter::All,
+                            None,
+                            theme.bg_hover,
+                            theme.text_primary,
                             &on_action,
                             cx,
                         ))
@@ -197,6 +217,9 @@ where
                             format!("Errors ({})", summary.errors),
                             DiagnosticFilter::Errors,
                             state.filter == DiagnosticFilter::Errors,
+                            Some(theme.error),
+                            theme.error_soft(),
+                            theme.error,
                             &on_action,
                             cx,
                         ))
@@ -205,6 +228,9 @@ where
                             format!("Warnings ({})", summary.warnings),
                             DiagnosticFilter::Warnings,
                             state.filter == DiagnosticFilter::Warnings,
+                            Some(theme.warning),
+                            theme.warning_soft(),
+                            theme.warning,
                             &on_action,
                             cx,
                         ))
@@ -213,6 +239,9 @@ where
                             format!("Info ({})", summary.infos),
                             DiagnosticFilter::Info,
                             state.filter == DiagnosticFilter::Info,
+                            Some(theme.accent),
+                            theme.accent_soft(),
+                            theme.accent,
                             &on_action,
                             cx,
                         )),
@@ -226,13 +255,14 @@ where
                             bar.child(
                                 div()
                                     .id("diag-fix-all")
-                                    .px_2()
-                                    .py(px(3.0))
+                                    .px(px(9.0))
+                                    .py(px(3.5))
                                     .rounded_sm()
                                     .bg(theme.accent)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.paper_bg)
+                                    .text_color(theme.on_accent)
+                                    .hover(|s| s.opacity(0.9))
                                     .cursor_pointer()
                                     .child(format!("Fix All ({safe_fix_count})"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -243,17 +273,12 @@ where
                         .child(
                             div()
                                 .id("diag-close")
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
                                 .cursor_pointer()
-                                .child("Close")
+                                .hover(|s| s.opacity(0.8))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     on_close(this, DiagnosticsAction::Close, cx);
-                                })),
+                                }))
+                                .child(render_keycap("Close", theme)),
                         ),
                 ),
         )
@@ -264,10 +289,10 @@ where
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p_2()
+                .p(px(6.0))
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(4.0))
                 .when(visible.is_empty(), |list| {
                     let empty_msg = if diagnostics.is_empty() {
                         "No Tongue & Quill violations — document is AFH 33-337 compliant."
@@ -290,10 +315,10 @@ where
                     )
                 })
                 .children(visible.into_iter().enumerate().map(|(idx, diag)| {
-                    let (sev_label, sev_color) = match diag.severity {
-                        Severity::Error => ("ERR", theme.error),
-                        Severity::Warning => ("WARN", theme.warning),
-                        Severity::Info => ("INFO", theme.accent),
+                    let (sev_label, sev_color, sev_bg) = match diag.severity {
+                        Severity::Error => ("ERR", theme.error, theme.error_soft()),
+                        Severity::Warning => ("WARN", theme.warning, theme.warning_soft()),
+                        Severity::Info => ("INFO", theme.accent, theme.accent_soft()),
                     };
                     let target = diag.target.clone();
                     let target_text = target_label(&target, doc);
@@ -304,11 +329,11 @@ where
                     div()
                         .id(SharedString::from(format!("diag-row-{idx}-{}", diag.rule_id)))
                         .px_3()
-                        .py_2()
-                        .rounded_sm()
+                        .py(px(8.0))
+                        .rounded_md()
                         .bg(theme.bg_elevated)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_subtle())
                         .hover(move |s| s.bg(theme.bg_hover))
                         .cursor_pointer()
                         .flex()
@@ -323,7 +348,7 @@ where
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(3.0))
                                 .child(
                                     div()
                                         .flex()
@@ -331,11 +356,11 @@ where
                                         .gap_2()
                                         .child(
                                             div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
+                                                .px(px(5.5))
+                                                .py(px(1.5))
                                                 .rounded_sm()
-                                                .bg(theme.bg_panel)
-                                                .text_xs()
+                                                .bg(sev_bg)
+                                                .text_size(px(10.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(sev_color)
                                                 .child(sev_label),
@@ -355,13 +380,13 @@ where
                                         )
                                         .child(
                                             div()
-                                                .px(px(5.0))
+                                                .px(px(5.5))
                                                 .py(px(1.0))
                                                 .rounded_sm()
-                                                .bg(theme.bg_panel)
+                                                .bg(theme.bg_input)
                                                 .border_1()
-                                                .border_color(theme.border)
-                                                .text_xs()
+                                                .border_color(theme.border_subtle())
+                                                .text_size(px(10.5))
                                                 .text_color(theme.text_muted)
                                                 .child(diag.reference),
                                         ),
@@ -381,17 +406,17 @@ where
                                         "diag-fix-{idx}-{}",
                                         diag.rule_id
                                     )))
-                                    .px_2()
-                                    .py(px(3.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
                                     .rounded_sm()
-                                    .bg(theme.bg_panel)
+                                    .bg(theme.accent_soft())
                                     .border_1()
-                                    .border_color(theme.accent)
+                                    .border_color(theme.accent_border())
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.accent)
                                     .hover(move |s| {
-                                        s.bg(theme.accent).text_color(theme.paper_bg)
+                                        s.bg(theme.accent).text_color(theme.on_accent)
                                     })
                                     .cursor_pointer()
                                     .child(label)

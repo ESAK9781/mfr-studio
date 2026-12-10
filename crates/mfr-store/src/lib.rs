@@ -3,11 +3,12 @@
 //!
 //! The schema is versioned through `PRAGMA user_version`; see [`LocalStore::migrate`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use directories::ProjectDirs;
-use mfr_core::{MfrDocument, PersonRecord};
+use mfr_core::{DateFormat, LetterheadConfig, LetterheadMode, MfrDocument, PersonRecord};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -32,7 +33,62 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Latest schema version understood by this build.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Persistent application-level defaults & appearance preferences stored in SQLite.
+///
+/// Applied automatically when creating new documents and restored on app launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub letterhead_mode: LetterheadMode,
+    pub department_line: String,
+    pub organization_line: String,
+    pub show_seal: bool,
+    pub date_format: DateFormat,
+    pub auto_margins: bool,
+    pub auto_fit_font: bool,
+    pub show_page_numbers_on_two_page: bool,
+    pub dark_mode: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let lh = LetterheadConfig::default();
+        Self {
+            letterhead_mode: lh.mode,
+            department_line: lh.department_line,
+            organization_line: lh.organization_line,
+            show_seal: lh.show_seal,
+            date_format: DateFormat::MilitaryLong,
+            auto_margins: true,
+            auto_fit_font: true,
+            show_page_numbers_on_two_page: false,
+            dark_mode: true,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Builds a [`LetterheadConfig`] from the stored default letterhead settings.
+    pub fn letterhead_config(&self) -> LetterheadConfig {
+        LetterheadConfig {
+            mode: self.letterhead_mode.clone(),
+            department_line: self.department_line.clone(),
+            organization_line: self.organization_line.clone(),
+            show_seal: self.show_seal,
+        }
+    }
+
+    /// Applies the user's persistent default letterhead and formatting preferences to `doc`.
+    pub fn apply_to_document(&self, doc: &mut MfrDocument) {
+        doc.letterhead = self.letterhead_config();
+        doc.date_format = self.date_format;
+        doc.auto_margins = self.auto_margins;
+        doc.auto_fit_font = self.auto_fit_font;
+        doc.show_page_numbers_on_two_page = self.show_page_numbers_on_two_page;
+    }
+}
 
 /// A user-saved reusable template: a full document plus a display name and description.
 ///
@@ -312,6 +368,9 @@ impl LocalStore {
         if version < 2 {
             Self::migrate_v2(&tx)?;
         }
+        if version < 3 {
+            Self::migrate_v3(&tx)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -385,6 +444,23 @@ impl LocalStore {
         Ok(())
     }
 
+    fn migrate_v3(tx: &Connection) -> Result<()> {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS app_settings (
+                id         INTEGER PRIMARY KEY CHECK (id = 1),
+                payload    TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            ALTER TABLE documents ADD COLUMN file_path TEXT;
+            CREATE INDEX IF NOT EXISTS documents_file_path_idx
+                ON documents (file_path) WHERE file_path IS NOT NULL;
+            "#,
+        )?;
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------------------
     // Documents
     // -----------------------------------------------------------------------------------------
@@ -444,6 +520,97 @@ impl LocalStore {
         tx.execute("DELETE FROM documents_fts WHERE id = ?1", params![id])?;
         tx.execute("DELETE FROM autosave_snapshots WHERE document_id = ?1", params![id])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Associates (or clears) a native `.mfr` file path for an existing document row.
+    pub fn set_document_file_path(&self, id: Uuid, path: Option<&Path>) -> Result<()> {
+        let path_str = path.map(|p| p.to_string_lossy().into_owned());
+        self.conn.execute(
+            "UPDATE documents SET file_path = ?1 WHERE id = ?2",
+            params![path_str, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the bound `.mfr` file path for `id`, if one has been recorded.
+    pub fn get_document_file_path(&self, id: Uuid) -> Result<Option<PathBuf>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT file_path FROM documents WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.flatten().filter(|s| !s.is_empty()).map(PathBuf::from))
+    }
+
+    /// Returns all recorded `document_id -> .mfr file_path` associations.
+    pub fn list_document_file_paths(&self) -> Result<HashMap<Uuid, PathBuf>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path FROM documents WHERE file_path IS NOT NULL AND file_path != ''")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id_raw, path_raw) = row?;
+            if let Ok(id) = Uuid::parse_str(&id_raw) {
+                map.insert(id, PathBuf::from(path_raw));
+            }
+        }
+        Ok(map)
+    }
+
+    /// Looks up a stored document by its bound `.mfr` file path.
+    pub fn find_document_by_file_path(&self, path: &Path) -> Result<Option<MfrDocument>> {
+        let path_str = path.to_string_lossy();
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM documents WHERE file_path = ?1 LIMIT 1",
+                params![path_str.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Application settings
+    // -----------------------------------------------------------------------------------------
+
+    /// Loads persisted [`AppSettings`], returning defaults if none have been saved yet.
+    pub fn get_app_settings(&self) -> Result<AppSettings> {
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM app_settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    /// Persists [`AppSettings`] atomically (single singleton row `id = 1`).
+    pub fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        let payload = serde_json::to_string(settings)?;
+        self.conn.execute(
+            r#"
+            INSERT INTO app_settings (id, payload, updated_at)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            "#,
+            params![payload, ts(Utc::now())],
+        )?;
         Ok(())
     }
 
@@ -1340,5 +1507,75 @@ mod tests {
         assert_ne!(v1, v2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------- AppSettings & file_path -------------------------
+
+    #[test]
+    fn app_settings_defaults_and_persistence_roundtrip() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let initial = store.get_app_settings().unwrap();
+        assert_eq!(initial, AppSettings::default());
+        assert!(initial.dark_mode);
+        assert_eq!(initial.letterhead_mode, LetterheadMode::ComputerGenerated);
+        assert_eq!(initial.date_format, DateFormat::MilitaryLong);
+
+        let custom = AppSettings {
+            letterhead_mode: LetterheadMode::PrePrintedReserve,
+            department_line: "DEPARTMENT OF THE SPACE FORCE".into(),
+            organization_line: "SPACE DELTA 4".into(),
+            show_seal: false,
+            date_format: DateFormat::MilitaryShort,
+            auto_margins: false,
+            auto_fit_font: false,
+            show_page_numbers_on_two_page: true,
+            dark_mode: false,
+        };
+        store.save_app_settings(&custom).unwrap();
+        let loaded = store.get_app_settings().unwrap();
+        assert_eq!(loaded, custom);
+
+        // Apply settings to a fresh document.
+        let mut d = MfrDocument::new_mfr("Settings Applied");
+        loaded.apply_to_document(&mut d);
+        assert_eq!(d.letterhead.mode, LetterheadMode::PrePrintedReserve);
+        assert_eq!(d.letterhead.department_line, "DEPARTMENT OF THE SPACE FORCE");
+        assert_eq!(d.letterhead.organization_line, "SPACE DELTA 4");
+        assert!(!d.letterhead.show_seal);
+        assert_eq!(d.date_format, DateFormat::MilitaryShort);
+        assert!(!d.auto_margins);
+        assert!(!d.auto_fit_font);
+        assert!(d.show_page_numbers_on_two_page);
+    }
+
+    #[test]
+    fn document_file_path_tracking_and_preservation_on_resave() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let mut d = doc("File Path Test", "Body text");
+        store.save_document(&d).unwrap();
+        assert_eq!(store.get_document_file_path(d.id).unwrap(), None);
+        assert!(store.list_document_file_paths().unwrap().is_empty());
+
+        let path = PathBuf::from("/tmp/example-policy.mfr");
+        store.set_document_file_path(d.id, Some(&path)).unwrap();
+        assert_eq!(store.get_document_file_path(d.id).unwrap(), Some(path.clone()));
+        assert_eq!(
+            store.list_document_file_paths().unwrap().get(&d.id),
+            Some(&path)
+        );
+        assert_eq!(
+            store.find_document_by_file_path(&path).unwrap().map(|x| x.id),
+            Some(d.id)
+        );
+
+        // Re-saving the document via save_document must preserve its bound file_path.
+        d.subject = "Updated Subject".into();
+        store.save_document(&d).unwrap();
+        assert_eq!(store.get_document_file_path(d.id).unwrap(), Some(path.clone()));
+
+        // Clearing file_path works cleanly.
+        store.set_document_file_path(d.id, None).unwrap();
+        assert_eq!(store.get_document_file_path(d.id).unwrap(), None);
+        assert!(store.list_document_file_paths().unwrap().is_empty());
     }
 }
