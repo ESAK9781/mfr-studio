@@ -1,5 +1,6 @@
 mod diagnostics;
 mod editor;
+mod landing;
 mod modals;
 mod preview;
 mod text_input;
@@ -14,11 +15,12 @@ use gpui::{
     WindowOptions, actions, prelude::*, px, size,
 };
 
+use crate::landing::parse_cli_mfr_arg;
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
-    DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenRecentLibrary, OpenTemplateGallery,
-    ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
+    DismissOverlay, GoHome, OpenCommandPalette, OpenPeopleModal, OpenRecentLibrary, OpenSettings,
+    OpenTemplateGallery, ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
 };
 
 actions!(mfr_app, [Quit]);
@@ -49,6 +51,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
         KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
         KeyBinding::new(bind!("\\"), TogglePreview, Some("Workspace")),
+        KeyBinding::new(bind!(","), OpenSettings, Some("Workspace")),
         KeyBinding::new("escape", DismissOverlay, Some("Workspace")),
         KeyBinding::new(bind!("q"), Quit, None),
     ]);
@@ -57,8 +60,14 @@ fn bind_keys(cx: &mut App) {
 /// Native menu bar: Quit, File, standard Edit items (routed to the focused text field), View.
 fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("MFR Studio").items([MenuItem::action("Quit MFR Studio", Quit)]),
+        Menu::new("MFR Studio").items([
+            MenuItem::action("Settings\u{2026}", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit MFR Studio", Quit),
+        ]),
         Menu::new("File").items([
+            MenuItem::action("Home / Landing", GoHome),
+            MenuItem::separator(),
             MenuItem::action("New from Template\u{2026}", OpenTemplateGallery),
             MenuItem::action("Open Recent\u{2026}", OpenRecentLibrary),
             MenuItem::separator(),
@@ -117,7 +126,8 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| WorkspaceView::new(window, cx));
+                let initial_file = parse_cli_mfr_arg(std::env::args());
+                let view = cx.new(|cx| WorkspaceView::new_with_file(initial_file, window, cx));
                 let handle = view.focus_handle(cx);
                 window.focus(&handle, cx);
                 view
