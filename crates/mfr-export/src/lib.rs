@@ -1,9 +1,11 @@
 //! Multi-format exporters (PDF, DOCX, Markdown, Plain Text) for AFH 33-337 memorandums.
 
 pub mod markdown;
+pub mod pdf;
 pub mod plaintext;
 
 pub use markdown::MarkdownExporter;
+pub use pdf::{PdfExportOptions, PdfExporter, signature_rect_to_pdf_coords};
 pub use plaintext::{PlainTextExporter, export_clipboard_text};
 
 use mfr_core::{AttachmentItem, MfrDocument, ReferenceItem, format_date};
@@ -39,9 +41,7 @@ pub fn export_document(doc: &MfrDocument, format: ExportFormat) -> Result<Vec<u8
     match format {
         ExportFormat::PlainText => PlainTextExporter.export_bytes(doc, &metrics),
         ExportFormat::Markdown => MarkdownExporter.export_bytes(doc, &metrics),
-        ExportFormat::Pdf => Err(ExportError::Failed(
-            "PDF exporter implementation assigned to Task E1".into(),
-        )),
+        ExportFormat::Pdf => PdfExporter::new().export_bytes(doc, &metrics),
         ExportFormat::Docx => Err(ExportError::Failed(
             "DOCX exporter implementation assigned to Task E2".into(),
         )),
@@ -812,8 +812,10 @@ mod tests {
         assert!(!md.contains("**FROM:**"));
         assert!(!clip.contains("FROM:"));
 
-        // Pdf and Docx stubs must remain intact for Taskers 08 & 09
-        assert!(export_document(&doc, ExportFormat::Pdf).is_err());
+        // Pdf exporter succeeds without emitting FROM:; Docx stub remains intact for Tasker 09
+        let pdf_bytes = export_document(&doc, ExportFormat::Pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.7\n"));
+        assert!(!String::from_utf8_lossy(&pdf_bytes).contains("(FROM:"));
         assert!(export_document(&doc, ExportFormat::Docx).is_err());
     }
 
