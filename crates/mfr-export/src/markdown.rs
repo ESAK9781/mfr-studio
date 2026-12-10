@@ -41,6 +41,36 @@ impl Exporter for MarkdownExporter {
     }
 }
 
+/// Escapes CommonMark / GFM inline specials in user-authored text so `*`, `_`, backticks,
+/// `<`, `|` and backslashes render literally instead of being interpreted as markup.
+fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '`' | '<' | '|') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// [`esc`] plus protection for text that starts a line (`#`, `>`, `-`, `+`, `1.` / `1)`),
+/// which CommonMark would otherwise promote to a heading, quote, or list.
+fn esc_block(text: &str) -> String {
+    let escaped = esc(text);
+    let digits = escaped.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && matches!(escaped[digits..].chars().next(), Some('.' | ')')) {
+        let mut out = escaped[..digits].to_string();
+        out.push('\\');
+        out.push_str(&escaped[digits..]);
+        return out;
+    }
+    match escaped.chars().next() {
+        Some('#' | '>' | '-' | '+') => format!("\\{escaped}"),
+        _ => escaped,
+    }
+}
+
 fn render_standard_memo(doc: &MfrDocument) -> String {
     let mut out = String::new();
 
@@ -51,19 +81,19 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         let org = doc.letterhead.organization_line.trim();
         if !dept.is_empty() {
             out.push_str("# ");
-            out.push_str(dept);
+            out.push_str(&esc(dept));
             out.push('\n');
             has_heading = true;
         }
         if !org.is_empty() {
             out.push_str("## ");
-            out.push_str(org);
+            out.push_str(&esc(org));
             out.push('\n');
             has_heading = true;
         }
     }
 
-    let subject = format_subject_with_suspense(doc);
+    let subject = esc(&format_subject_with_suspense(doc));
     if !has_heading && !subject.is_empty() {
         out.push_str("# ");
         out.push_str(&subject);
@@ -92,11 +122,11 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
                 .last()
                 .is_some_and(|r| r.eq_ignore_ascii_case("IN TURN"));
         if recipients.len() == 1 && !needs_in_turn {
-            out.push_str(&format!("- **MEMORANDUM FOR:** {}\n", recipients[0]));
+            out.push_str(&format!("- **MEMORANDUM FOR:** {}\n", esc(recipients[0])));
         } else {
             out.push_str("- **MEMORANDUM FOR:**\n");
             for r in &recipients {
-                out.push_str(&format!("  - {r}\n"));
+                out.push_str(&format!("  - {}\n", esc(r)));
             }
             if needs_in_turn {
                 out.push_str("  - *IN TURN*\n");
@@ -110,9 +140,9 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         if !trimmed.is_empty() {
             let formatted = format_attention_line(trimmed);
             if let Some((label, value)) = formatted.split_once(':') {
-                out.push_str(&format!("- **{label}:** {}\n", value.trim()));
+                out.push_str(&format!("- **{label}:** {}\n", esc(value.trim())));
             } else {
-                out.push_str(&format!("- **ATTENTION:** {trimmed}\n"));
+                out.push_str(&format!("- **ATTENTION:** {}\n", esc(trimmed)));
             }
         }
     }
@@ -134,15 +164,15 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if street.is_none() && csz.is_none() {
-                out.push_str(&format!("- **FROM:** {org}\n"));
+                out.push_str(&format!("- **FROM:** {}\n", esc(org)));
             } else {
                 out.push_str("- **FROM:**\n");
-                out.push_str(&format!("  - {org}\n"));
+                out.push_str(&format!("  - {}\n", esc(org)));
                 if let Some(s) = street {
-                    out.push_str(&format!("  - {s}\n"));
+                    out.push_str(&format!("  - {}\n", esc(s)));
                 }
                 if let Some(c) = csz {
-                    out.push_str(&format!("  - {c}\n"));
+                    out.push_str(&format!("  - {}\n", esc(c)));
                 }
             }
         }
@@ -175,7 +205,7 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     if let Some(auth) = &doc.authority_line {
         let trimmed = auth.trim();
         if !trimmed.is_empty() {
-            out.push_str(&format!("\n*{}*\n", trimmed.to_uppercase()));
+            out.push_str(&format!("\n*{}*\n", esc(&trimmed.to_uppercase())));
         }
     }
 
@@ -205,7 +235,7 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     let header = explanatory_header(doc);
     let short_date = format_date(doc.date, DateFormat::MilitaryShort);
 
-    out.push_str(&format!("## {header}\n\n"));
+    out.push_str(&format!("## {}\n\n", esc(header)));
     out.push_str(&format!("- **Date:** {short_date}\n"));
     push_references(&mut out, doc);
     out.push_str("\n---\n");
@@ -213,9 +243,10 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     push_paragraphs(&mut out, &doc.paragraphs);
 
     if let Some(sig) = &doc.signature {
+        // Last-name sign-off only (AFH 33-337 p. 188).
         let compact_sig = SignatureBlock {
-            name_line: sig.name_line.clone(),
-            title_or_office_line: sig.title_or_office_line.clone(),
+            name_line: extract_last_name(&sig.name_line),
+            title_or_office_line: String::new(),
             organization_line: None,
             electronic_signed_stamp: sig.electronic_signed_stamp,
             person_id: sig.person_id,
@@ -243,17 +274,18 @@ fn render_compact_note(doc: &MfrDocument) -> String {
             if last_name.is_empty() {
                 format!("{stamp}{short_day_mon}")
             } else {
-                format!("{stamp}{last_name}, {short_day_mon}")
+                format!("{stamp}{}, {short_day_mon}", esc(&last_name))
             }
         }
         None => short_day_mon,
     };
 
-    let non_empty: Vec<&str> = doc
+    let non_empty: Vec<String> = doc
         .paragraphs
         .iter()
         .map(|p| p.text.trim())
         .filter(|t| !t.is_empty())
+        .map(esc)
         .collect();
 
     if non_empty.is_empty() {
@@ -265,9 +297,9 @@ fn render_compact_note(doc: &MfrDocument) -> String {
             if idx == 0 {
                 out.push_str(&format!("**MR:** {text}\n"));
             } else if idx + 1 == non_empty.len() {
-                out.push_str(&format!("\n{text} — *{signoff}*\n"));
+                out.push_str(&format!("\n{} — *{signoff}*\n", esc_block(text)));
             } else {
-                out.push_str(&format!("\n{text}\n"));
+                out.push_str(&format!("\n{}\n", esc_block(text)));
             }
         }
     }
@@ -284,7 +316,7 @@ fn push_references(out: &mut String, doc: &MfrDocument) {
     if doc.references.len() == 1 {
         out.push_str(&format!(
             "- **Reference:** {}\n",
-            format_reference_citation(&doc.references[0])
+            esc(&format_reference_citation(&doc.references[0]))
         ));
     } else {
         out.push_str("- **References:**\n");
@@ -292,7 +324,7 @@ fn push_references(out: &mut String, doc: &MfrDocument) {
             let letter = index_to_alpha(idx + 1);
             out.push_str(&format!(
                 "  - ({letter}) {}\n",
-                format_reference_citation(item)
+                esc(&format_reference_citation(item))
             ));
         }
     }
@@ -305,14 +337,16 @@ fn push_paragraphs(out: &mut String, paragraphs: &[Paragraph]) {
     let mut prev_depth: Option<u8> = None;
 
     for (p, lbl) in paragraphs.iter().zip(labels.iter()) {
-        let text = p.text.trim();
+        let text_raw = p.text.trim();
+        let text = esc(text_raw);
+        let text = text.as_str();
         let depth = p.depth.min(6);
 
         if lbl.text.is_empty() {
             // Single unnumbered paragraph
             out.push('\n');
             if !text.is_empty() {
-                out.push_str(text);
+                out.push_str(&esc_block(text));
                 out.push('\n');
             }
             prev_depth = Some(0);
@@ -394,16 +428,16 @@ fn signature_markdown_lines(sig: &SignatureBlock) -> Vec<String> {
     }
     let name = sig.name_line.trim();
     if !name.is_empty() {
-        lines.push(format!("**{name}**"));
+        lines.push(format!("**{}**", esc(name)));
     }
     let title = sig.title_or_office_line.trim();
     if !title.is_empty() {
-        lines.push(title.to_string());
+        lines.push(esc(title));
     }
     if let Some(org) = &sig.organization_line {
         let trimmed = org.trim();
         if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+            lines.push(esc(trimmed));
         }
     }
     lines
@@ -412,7 +446,6 @@ fn signature_markdown_lines(sig: &SignatureBlock) -> Vec<String> {
 fn format_signature_cell(sig: &SignatureBlock) -> String {
     signature_markdown_lines(sig)
         .into_iter()
-        .map(|line| line.replace('|', "\\|"))
         .collect::<Vec<_>>()
         .join("<br>")
 }
@@ -423,7 +456,7 @@ fn push_closing_lists(out: &mut String, doc: &MfrDocument) {
             out.push_str("\n### Attachment\n\n");
             out.push_str(&format!(
                 "- {}\n",
-                format_attachment_description(&doc.attachments[0])
+                esc(&format_attachment_description(&doc.attachments[0]))
             ));
         } else {
             out.push_str(&format!("\n### {} Attachments\n\n", doc.attachments.len()));
@@ -431,7 +464,7 @@ fn push_closing_lists(out: &mut String, doc: &MfrDocument) {
                 out.push_str(&format!(
                     "{}. {}\n",
                     idx + 1,
-                    format_attachment_description(item)
+                    esc(&format_attachment_description(item))
                 ));
             }
         }
@@ -446,10 +479,10 @@ fn push_closing_lists(out: &mut String, doc: &MfrDocument) {
             }
             match &cc.note {
                 Some(note) if !note.trim().is_empty() => {
-                    out.push_str(&format!("- {recip} {}\n", note.trim()));
+                    out.push_str(&format!("- {} {}\n", esc(recip), esc(note.trim())));
                 }
                 _ => {
-                    out.push_str(&format!("- {recip}\n"));
+                    out.push_str(&format!("- {}\n", esc(recip)));
                 }
             }
         }
@@ -465,7 +498,7 @@ fn push_closing_lists(out: &mut String, doc: &MfrDocument) {
     if !dist_entries.is_empty() {
         out.push_str("\n**DISTRIBUTION:**\n\n");
         for entry in dist_entries {
-            out.push_str(&format!("- {entry}\n"));
+            out.push_str(&format!("- {}\n", esc(entry)));
         }
     }
 }
@@ -477,7 +510,7 @@ fn push_indorsement(out: &mut String, ind: &IndorsementBlock, date_format: DateF
     if ind.office_symbol.trim().is_empty() {
         out.push_str(&format!("## {ord} Ind\n\n"));
     } else {
-        out.push_str(&format!("## {ord} Ind, {}\n\n", ind.office_symbol.trim()));
+        out.push_str(&format!("## {ord} Ind, {}\n\n", esc(ind.office_symbol.trim())));
     }
 
     out.push_str(&format!(
@@ -486,7 +519,7 @@ fn push_indorsement(out: &mut String, ind: &IndorsementBlock, date_format: DateF
     ));
     let memo_for = ind.memorandum_for.trim();
     if !memo_for.is_empty() {
-        out.push_str(&format!("- **MEMORANDUM FOR:** {memo_for}\n"));
+        out.push_str(&format!("- **MEMORANDUM FOR:** {}\n", esc(memo_for)));
     }
 
     push_paragraphs(out, &ind.paragraphs);
@@ -497,7 +530,12 @@ fn push_afd(out: &mut String, doc: &MfrDocument) {
     if let Some(afd) = &doc.automated_file_designator {
         let trimmed = afd.trim();
         if !trimmed.is_empty() {
-            out.push_str(&format!("\n`{trimmed}`\n"));
+            // A code span containing backticks needs a longer fence.
+            if trimmed.contains('`') {
+                out.push_str(&format!("\n`` {trimmed} ``\n"));
+            } else {
+                out.push_str(&format!("\n`{trimmed}`\n"));
+            }
         }
     }
 }

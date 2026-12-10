@@ -254,7 +254,7 @@ fn indorsement_p182_renders_ordinal_blocks_in_every_format() {
     let ex = export_and_validate("indorsement", &doc, layout_document(&doc).pages.len());
     for text in [&ex.plaintext, &ex.markdown, &ex.docx_xml] {
         assert!(text.contains("1st Ind"), "{text}");
-        assert!(text.contains("2nd Ind"));
+        assert!(text.contains("2d Ind"), "{text}");
         assert!(text.contains("Recommend approval."));
         assert!(text.contains("Approved. Funding"));
     }
