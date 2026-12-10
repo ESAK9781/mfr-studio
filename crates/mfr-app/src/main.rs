@@ -1,31 +1,49 @@
 mod diagnostics;
 mod modals;
+mod preview;
 mod theme;
 mod workspace;
 
-use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
 
+use crate::modals::export_sign::OpenExport;
+use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
     DismissOverlay, OpenCommandPalette, OpenTemplateGallery, ToggleDiagnosticsDrawer,
     TogglePreview, ToggleSidebar, WorkspaceView,
 };
 
+/// Platform shortcut modifier: Cmd on macOS, Ctrl elsewhere.
+macro_rules! bind {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(bind!("="), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("+"), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("-"), ZoomOut, Some("Workspace")),
+        KeyBinding::new(bind!("0"), ZoomFit, Some("Workspace")),
+        KeyBinding::new(bind!("shift-g"), ToggleGuides, Some("Workspace")),
+        KeyBinding::new(bind!("e"), OpenExport, Some("Workspace")),
+        KeyBinding::new(bind!("k"), OpenCommandPalette, Some("Workspace")),
+        KeyBinding::new(bind!("n"), OpenTemplateGallery, Some("Workspace")),
+        KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
+        KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
+        KeyBinding::new(bind!("\\"), TogglePreview, Some("Workspace")),
+        KeyBinding::new("escape", DismissOverlay, Some("Workspace")),
+    ]);
+}
+
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-k", OpenCommandPalette, None),
-            KeyBinding::new("ctrl-k", OpenCommandPalette, None),
-            KeyBinding::new("cmd-n", OpenTemplateGallery, None),
-            KeyBinding::new("ctrl-n", OpenTemplateGallery, None),
-            KeyBinding::new("cmd-shift-d", ToggleDiagnosticsDrawer, None),
-            KeyBinding::new("ctrl-shift-d", ToggleDiagnosticsDrawer, None),
-            KeyBinding::new("cmd-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("cmd-\\", TogglePreview, None),
-            KeyBinding::new("ctrl-\\", TogglePreview, None),
-            KeyBinding::new("escape", DismissOverlay, None),
-        ]);
-
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -34,8 +52,8 @@ fn main() {
             },
             |window, cx| {
                 let view = cx.new(WorkspaceView::new);
-                let focus_handle = view.read(cx).focus_handle.clone();
-                window.focus(&focus_handle, cx);
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
                 view
             },
         )
