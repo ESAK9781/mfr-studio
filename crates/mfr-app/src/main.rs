@@ -1,19 +1,48 @@
+mod preview;
 mod theme;
 mod workspace;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Focusable, Bounds, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
 
+use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::WorkspaceView;
+
+/// Platform shortcut modifier: Cmd on macOS, Ctrl elsewhere.
+macro_rules! bind {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(bind!("="), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("+"), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("-"), ZoomOut, Some("Workspace")),
+        KeyBinding::new(bind!("0"), ZoomFit, Some("Workspace")),
+        KeyBinding::new(bind!("shift-g"), ToggleGuides, Some("Workspace")),
+    ]);
+}
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_| WorkspaceView::new()),
+            |window, cx| {
+                let view = cx.new(WorkspaceView::new);
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
+                view
+            },
         )
         .detach();
     });
