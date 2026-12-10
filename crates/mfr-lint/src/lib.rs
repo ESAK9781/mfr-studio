@@ -1,5 +1,7 @@
 //! Real-time AFH 33-337 (The Tongue and Quill) formatting & style linter.
 
+pub mod style;
+
 use mfr_core::{DocumentKind, MfrDocument, to_title_case};
 use mfr_layout::LayoutMetrics;
 use serde::{Deserialize, Serialize};
@@ -129,6 +131,8 @@ pub fn lint_document(doc: &MfrDocument, metrics: &LayoutMetrics) -> Vec<Diagnost
             });
         }
     }
+
+    style::lint_style(doc, &mut diags);
 
     diags
 }
