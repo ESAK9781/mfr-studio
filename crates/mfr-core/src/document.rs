@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::format::{DateFormat, format_date};
+use crate::person::PersonRecord;
+
+/// Maximum 0-indexed paragraph depth allowed by AFH 33-337 p. 180 (7 levels: `0..=6`).
+pub const MAX_PARAGRAPH_DEPTH: u8 = 6;
 
 /// AFH 33-337 Chapter 14 memorandum variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +153,23 @@ pub struct IndorsementBlock {
     pub signature: Option<SignatureBlock>,
 }
 
+impl IndorsementBlock {
+    /// Formats the AFH 33-337 ordinal label, e.g. `1st Ind`, `2nd Ind`, `3rd Ind`, `4th Ind`.
+    pub fn ordinal_label(&self) -> String {
+        let n = self.number;
+        let suffix = match n % 100 {
+            11..=13 => "th",
+            _ => match n % 10 {
+                1 => "st",
+                2 => "nd",
+                3 => "rd",
+                _ => "th",
+            },
+        };
+        format!("{n}{suffix} Ind")
+    }
+}
+
 /// Canonical representation of an Air Force Memorandum / MFR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfrDocument {
@@ -243,5 +264,473 @@ impl MfrDocument {
             .iter()
             .map(|p| p.text.split_whitespace().count())
             .sum()
+    }
+
+    /// Inserts a new paragraph after `idx`, clamping its depth to `<= MAX_PARAGRAPH_DEPTH` (6)
+    /// and `<= prev.depth + 1`. Never panics, even when `paragraphs` is empty or `idx` is out of bounds.
+    ///
+    /// Returns the index of the newly inserted paragraph.
+    pub fn insert_paragraph_after(
+        &mut self,
+        idx: usize,
+        depth: u8,
+        text: impl Into<String>,
+    ) -> usize {
+        if self.paragraphs.is_empty() {
+            self.paragraphs.push(Paragraph::new(0, text));
+            self.updated_at = Utc::now();
+            return 0;
+        }
+
+        let insert_idx = idx.saturating_add(1).min(self.paragraphs.len());
+        let prev_depth = self.paragraphs[insert_idx - 1].depth;
+        let clamped_depth = depth
+            .min(prev_depth.saturating_add(1))
+            .min(MAX_PARAGRAPH_DEPTH);
+        self.paragraphs
+            .insert(insert_idx, Paragraph::new(clamped_depth, text));
+        self.normalize_paragraph_depths();
+        self.updated_at = Utc::now();
+        insert_idx
+    }
+
+    /// Indents the paragraph at `idx` by 1 level, clamped to `<= MAX_PARAGRAPH_DEPTH` (6)
+    /// and `<= prev.depth + 1`. The first paragraph (`idx == 0`) always remains at depth `0`.
+    ///
+    /// Returns `true` if the paragraph's depth changed.
+    pub fn indent_paragraph(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.paragraphs.len() {
+            return false;
+        }
+        let max_depth = self.paragraphs[idx - 1]
+            .depth
+            .saturating_add(1)
+            .min(MAX_PARAGRAPH_DEPTH);
+        let current = self.paragraphs[idx].depth;
+        let next = current.saturating_add(1).min(max_depth);
+        if next == current {
+            return false;
+        }
+        self.paragraphs[idx].depth = next;
+        self.updated_at = Utc::now();
+        true
+    }
+
+    /// Outdents the paragraph at `idx` by 1 level, clamped at `0`.
+    /// Subsequent subparagraphs are normalized so no depth exceeds `prev.depth + 1`.
+    ///
+    /// Returns `true` if the paragraph's depth changed.
+    pub fn outdent_paragraph(&mut self, idx: usize) -> bool {
+        let Some(p) = self.paragraphs.get_mut(idx) else {
+            return false;
+        };
+        if p.depth == 0 {
+            return false;
+        }
+        p.depth -= 1;
+        self.normalize_paragraph_depths();
+        self.updated_at = Utc::now();
+        true
+    }
+
+    /// Deletes the paragraph at `idx`, guaranteeing at least one paragraph always remains.
+    ///
+    /// Returns `true` if a paragraph was removed.
+    pub fn delete_paragraph(&mut self, idx: usize) -> bool {
+        if self.paragraphs.is_empty() {
+            self.paragraphs.push(Paragraph::new(0, ""));
+            return false;
+        }
+        if self.paragraphs.len() <= 1 || idx >= self.paragraphs.len() {
+            return false;
+        }
+        self.paragraphs.remove(idx);
+        self.normalize_paragraph_depths();
+        self.updated_at = Utc::now();
+        true
+    }
+
+    /// Moves the paragraph at `idx` up by one position, normalizing depths to preserve
+    /// AFH 33-337 outline invariants.
+    ///
+    /// Returns `true` if the paragraph moved.
+    pub fn move_paragraph_up(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.paragraphs.len() {
+            return false;
+        }
+        self.paragraphs.swap(idx - 1, idx);
+        self.normalize_paragraph_depths();
+        self.updated_at = Utc::now();
+        true
+    }
+
+    /// Moves the paragraph at `idx` down by one position, normalizing depths to preserve
+    /// AFH 33-337 outline invariants.
+    ///
+    /// Returns `true` if the paragraph moved.
+    pub fn move_paragraph_down(&mut self, idx: usize) -> bool {
+        if self.paragraphs.len() < 2 || idx >= self.paragraphs.len() - 1 {
+            return false;
+        }
+        self.paragraphs.swap(idx, idx + 1);
+        self.normalize_paragraph_depths();
+        self.updated_at = Utc::now();
+        true
+    }
+
+    /// Enforces outline depth invariants: paragraph 0 is at depth 0, and every subsequent
+    /// paragraph has `depth <= prev.depth + 1` and `depth <= MAX_PARAGRAPH_DEPTH`.
+    fn normalize_paragraph_depths(&mut self) {
+        if let Some(first) = self.paragraphs.first_mut() {
+            first.depth = 0;
+        }
+        for i in 1..self.paragraphs.len() {
+            let max_depth = self.paragraphs[i - 1]
+                .depth
+                .saturating_add(1)
+                .min(MAX_PARAGRAPH_DEPTH);
+            if self.paragraphs[i].depth > max_depth {
+                self.paragraphs[i].depth = max_depth;
+            }
+        }
+    }
+
+    /// Switches the document to `new_kind` and updates AFH 33-337 structural fields:
+    /// - Removes `FROM:` and `authority_line` on MFR kinds; ensures `FROM:` is present on Official Memo kinds.
+    /// - Adjusts `memorandum_for` between `["RECORD"]` and recipient placeholders (preserving existing custom recipients).
+    /// - Reformats the signature block between 2-line MFR and 2/3-line Official Memo formats.
+    pub fn set_document_kind(&mut self, new_kind: DocumentKind, author: Option<&PersonRecord>) {
+        let old_kind = self.kind;
+        let old_from_org = self.from.as_ref().map(|f| f.org_symbol.clone());
+        let old_sig_office = self
+            .signature
+            .as_ref()
+            .map(|s| s.title_or_office_line.clone());
+        let had_signed_stamp = self
+            .signature
+            .as_ref()
+            .is_some_and(|s| s.electronic_signed_stamp);
+
+        self.kind = new_kind;
+
+        if new_kind.omits_from_line() {
+            self.from = None;
+            self.authority_line = None;
+            self.memorandum_for = vec!["RECORD".to_string()];
+        } else {
+            if self.from.is_none() {
+                if let Some(person) = author {
+                    self.from = Some(person.to_origin_address());
+                } else {
+                    let fallback_org = if old_kind.omits_from_line() {
+                        old_sig_office
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_uppercase)
+                            .unwrap_or_else(|| "ORG/SYMBOL".to_string())
+                    } else {
+                        "ORG/SYMBOL".to_string()
+                    };
+                    self.from = Some(OriginAddress {
+                        org_symbol: fallback_org,
+                        street_address: None,
+                        city_state_zip: None,
+                    });
+                }
+            }
+
+            let is_record_only = self.memorandum_for.is_empty()
+                || (self.memorandum_for.len() == 1
+                    && self.memorandum_for[0].trim().eq_ignore_ascii_case("RECORD"));
+            if is_record_only {
+                self.memorandum_for = vec!["ORG/SYMBOL".to_string()];
+            }
+        }
+
+        if let Some(person) = author {
+            let mut sig = person.to_signature_block(new_kind);
+            sig.electronic_signed_stamp = had_signed_stamp;
+            self.signature = Some(sig);
+        } else if let Some(sig) = &mut self.signature
+            && !old_kind.omits_from_line()
+            && new_kind.omits_from_line()
+        {
+            sig.name_line = sig
+                .name_line
+                .split(',')
+                .next()
+                .unwrap_or(&sig.name_line)
+                .trim()
+                .to_uppercase();
+            sig.organization_line = None;
+            if let Some(org) = old_from_org {
+                let trimmed = org.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ORG/SYMBOL") {
+                    sig.title_or_office_line = trimmed.to_uppercase();
+                }
+            }
+        }
+
+        self.updated_at = Utc::now();
+    }
+
+    /// Appends a sequentially numbered [`IndorsementBlock`] (`1st Ind`, `2nd Ind`, ...)
+    /// and ensures `self.kind` is [`DocumentKind::IndorsementMemo`].
+    pub fn add_indorsement(
+        &mut self,
+        office_symbol: impl Into<String>,
+        memorandum_for: impl Into<String>,
+    ) -> &mut IndorsementBlock {
+        self.kind = DocumentKind::IndorsementMemo;
+        let next_number = self
+            .indorsements
+            .iter()
+            .map(|ind| ind.number)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let block = IndorsementBlock {
+            id: Uuid::new_v4(),
+            number: next_number,
+            office_symbol: office_symbol.into().trim().to_string(),
+            date: Utc::now().date_naive(),
+            memorandum_for: memorandum_for.into().trim().to_string(),
+            paragraphs: vec![Paragraph::new(0, "")],
+            signature: None,
+        };
+        self.indorsements.push(block);
+        self.updated_at = Utc::now();
+        self.indorsements
+            .last_mut()
+            .expect("indorsement was just pushed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::person::{Branch, Rank};
+
+    fn sample_author() -> PersonRecord {
+        PersonRecord {
+            id: Uuid::new_v4(),
+            first_name: "Margarette".into(),
+            middle_initial: Some("S".into()),
+            last_name: "Lewis".into(),
+            suffix: None,
+            rank: Rank::Col,
+            branch: Branch::USAF,
+            credentials: None,
+            duty_title: "Commander".into(),
+            org_symbol: "20 FW/CC".into(),
+            org_name: Some("20th Fighter Wing".into()),
+            street_address: Some("516 Shaw Dr".into()),
+            city_state_zip: Some("Shaw AFB SC  29152-5000".into()),
+            dsn_phone: Some("965-1110".into()),
+            comm_phone: None,
+            email: Some("margarette.lewis@us.af.mil".into()),
+            is_default_author: true,
+            use_count: 1,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn outline_insert_indent_outdent_enforces_clamping() {
+        let mut doc = MfrDocument::new_mfr("Outline Test");
+        doc.paragraphs[0].text = "Root".into();
+
+        // First paragraph cannot be indented.
+        assert!(!doc.indent_paragraph(0));
+        assert_eq!(doc.paragraphs[0].depth, 0);
+
+        // Insert with excessive depth gets clamped to prev.depth + 1 (= 1).
+        let idx = doc.insert_paragraph_after(0, 5, "Sub a");
+        assert_eq!(idx, 1);
+        assert_eq!(doc.paragraphs[1].depth, 1);
+
+        // Cannot indent beyond prev.depth + 1.
+        assert!(!doc.indent_paragraph(1));
+        assert_eq!(doc.paragraphs[1].depth, 1);
+
+        // Build down to depth 6 (7th level).
+        for level in 2..=6u8 {
+            let new_idx = doc.insert_paragraph_after(level as usize - 1, level, format!("Level {level}"));
+            assert_eq!(doc.paragraphs[new_idx].depth, level);
+        }
+        // Adding after depth 6 clamps at MAX_PARAGRAPH_DEPTH (6).
+        let deep_idx = doc.insert_paragraph_after(6, 7, "Still level 6");
+        assert_eq!(doc.paragraphs[deep_idx].depth, 6);
+        assert!(!doc.indent_paragraph(deep_idx));
+        assert_eq!(doc.paragraphs[deep_idx].depth, 6);
+
+        // Outdenting cascades normalization to descendants so no depth jumps > 1.
+        assert!(doc.outdent_paragraph(1));
+        assert_eq!(doc.paragraphs[1].depth, 0);
+        assert_eq!(doc.paragraphs[2].depth, 1);
+        assert_eq!(doc.paragraphs[3].depth, 2);
+
+        // Outdenting at 0 is a no-op.
+        assert!(!doc.outdent_paragraph(0));
+        assert_eq!(doc.paragraphs[0].depth, 0);
+    }
+
+    #[test]
+    fn outline_delete_always_keeps_at_least_one_paragraph() {
+        let mut doc = MfrDocument::new_mfr("Delete Test");
+        doc.paragraphs[0].text = "Only".into();
+
+        // Cannot delete last remaining paragraph.
+        assert!(!doc.delete_paragraph(0));
+        assert_eq!(doc.paragraphs.len(), 1);
+        assert_eq!(doc.paragraphs[0].text, "Only");
+
+        // Deleting paragraph 0 promotes paragraph 1 to depth 0.
+        doc.insert_paragraph_after(0, 1, "Child");
+        assert_eq!(doc.paragraphs[1].depth, 1);
+        assert!(doc.delete_paragraph(0));
+        assert_eq!(doc.paragraphs.len(), 1);
+        assert_eq!(doc.paragraphs[0].text, "Child");
+        assert_eq!(doc.paragraphs[0].depth, 0);
+    }
+
+    #[test]
+    fn outline_move_up_down_and_out_of_bounds_never_panic() {
+        let mut doc = MfrDocument::new_mfr("Move Test");
+        doc.paragraphs[0].text = "First".into();
+        doc.insert_paragraph_after(0, 1, "Second");
+        doc.insert_paragraph_after(1, 2, "Third");
+
+        assert!(!doc.move_paragraph_up(0));
+        assert!(!doc.move_paragraph_down(2));
+        assert!(!doc.move_paragraph_up(usize::MAX));
+        assert!(!doc.move_paragraph_down(usize::MAX));
+        assert!(!doc.indent_paragraph(usize::MAX));
+        assert!(!doc.outdent_paragraph(usize::MAX));
+        assert!(!doc.delete_paragraph(usize::MAX));
+
+        // Moving child to index 0 normalizes its depth to 0.
+        assert!(doc.move_paragraph_up(1));
+        assert_eq!(doc.paragraphs[0].text, "Second");
+        assert_eq!(doc.paragraphs[0].depth, 0);
+        assert_eq!(doc.paragraphs[1].text, "First");
+        assert_eq!(doc.paragraphs[1].depth, 0);
+        // Third was depth 2, now normalized to <= First(0) + 1 = 1.
+        assert_eq!(doc.paragraphs[2].depth, 1);
+
+        assert!(doc.move_paragraph_down(0));
+        assert_eq!(doc.paragraphs[0].text, "First");
+        assert_eq!(doc.paragraphs[1].text, "Second");
+
+        // Empty paragraphs vector handled safely.
+        doc.paragraphs.clear();
+        assert!(!doc.delete_paragraph(0));
+        assert_eq!(doc.paragraphs.len(), 1);
+        doc.paragraphs.clear();
+        assert_eq!(doc.insert_paragraph_after(usize::MAX, 3, "Recovered"), 0);
+        assert_eq!(doc.paragraphs[0].depth, 0);
+    }
+
+    #[test]
+    fn set_document_kind_transitions_between_mfr_and_official_memo() {
+        let author = sample_author();
+        let mut doc = MfrDocument::new_mfr("Kind Transition");
+        doc.signature = Some(author.to_signature_block(DocumentKind::MfrSeparatePage));
+        doc.signature.as_mut().unwrap().electronic_signed_stamp = true;
+
+        // MFR -> Official Memo
+        doc.set_document_kind(DocumentKind::OfficialMemo, Some(&author));
+        assert_eq!(doc.kind, DocumentKind::OfficialMemo);
+        assert_eq!(doc.memorandum_for, vec!["ORG/SYMBOL"]);
+        let from = doc.from.as_ref().expect("FROM should be populated");
+        assert_eq!(from.org_symbol, "20 FW/CC");
+        assert_eq!(from.street_address.as_deref(), Some("516 Shaw Dr"));
+        assert_eq!(
+            from.city_state_zip.as_deref(),
+            Some("Shaw AFB SC  29152-5000")
+        );
+        let sig = doc.signature.as_ref().unwrap();
+        assert_eq!(sig.name_line, "MARGARETTE S. LEWIS, Colonel, USAF");
+        assert_eq!(sig.title_or_office_line, "Commander");
+        assert_eq!(sig.organization_line.as_deref(), Some("20th Fighter Wing"));
+        assert!(sig.electronic_signed_stamp);
+
+        // Preserve custom recipients when switching between Official Memo variants
+        doc.memorandum_for = vec!["HQ ACC/A3".into(), "20 OG/CC".into()];
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        doc.set_document_kind(DocumentKind::InTurnMemo, Some(&author));
+        assert_eq!(doc.memorandum_for, vec!["HQ ACC/A3", "20 OG/CC"]);
+
+        // Official Memo -> MFR strips FROM:, authority_line, resets MEMORANDUM FOR, uses 2-line sig
+        doc.set_document_kind(DocumentKind::MfrSeparatePage, Some(&author));
+        assert_eq!(doc.kind, DocumentKind::MfrSeparatePage);
+        assert!(doc.from.is_none());
+        assert!(doc.authority_line.is_none());
+        assert_eq!(doc.memorandum_for, vec!["RECORD"]);
+        let sig = doc.signature.as_ref().unwrap();
+        assert_eq!(sig.name_line, "MARGARETTE S. LEWIS");
+        assert_eq!(sig.title_or_office_line, "20 FW/CC");
+        assert!(sig.organization_line.is_none());
+        assert!(sig.electronic_signed_stamp);
+    }
+
+    #[test]
+    fn set_document_kind_without_author_reformats_existing_signature() {
+        let author = sample_author();
+        let mut doc = MfrDocument::new_mfr("No Author Switch");
+        doc.set_document_kind(DocumentKind::OfficialMemo, Some(&author));
+
+        // Now switch back to MFR without passing author
+        doc.set_document_kind(DocumentKind::MfrSeparatePage, None);
+        assert!(doc.from.is_none());
+        assert_eq!(doc.memorandum_for, vec!["RECORD"]);
+        let sig = doc.signature.as_ref().unwrap();
+        assert_eq!(sig.name_line, "MARGARETTE S. LEWIS");
+        assert_eq!(sig.title_or_office_line, "20 FW/CC");
+        assert!(sig.organization_line.is_none());
+
+        // Switching back to Official Memo without author carries over office symbol to FROM:
+        doc.set_document_kind(DocumentKind::OfficialMemo, None);
+        assert_eq!(doc.from.as_ref().unwrap().org_symbol, "20 FW/CC");
+        assert_eq!(doc.memorandum_for, vec!["ORG/SYMBOL"]);
+    }
+
+    #[test]
+    fn add_indorsement_numbers_sequentially_and_formats_ordinals() {
+        let mut doc = MfrDocument::new_mfr("Indorsement Chain");
+        {
+            let first = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+            assert_eq!(first.number, 1);
+            assert_eq!(first.ordinal_label(), "1st Ind");
+            assert_eq!(first.office_symbol, "20 OG/CC");
+            assert_eq!(first.memorandum_for, "20 FW/CC");
+            assert_eq!(first.paragraphs.len(), 1);
+            first.paragraphs[0].text = "Concur.".into();
+        }
+        assert_eq!(doc.kind, DocumentKind::IndorsementMemo);
+
+        let second = doc.add_indorsement("20 FW/CC", "9 AF/CC");
+        assert_eq!(second.number, 2);
+        assert_eq!(second.ordinal_label(), "2nd Ind");
+
+        let third = doc.add_indorsement("9 AF/CC", "ACC/CC");
+        assert_eq!(third.number, 3);
+        assert_eq!(third.ordinal_label(), "3rd Ind");
+
+        let fourth = doc.add_indorsement("ACC/CC", "HQ USAF/A3");
+        assert_eq!(fourth.number, 4);
+        assert_eq!(fourth.ordinal_label(), "4th Ind");
+
+        // Verify teen ordinals (11th, 12th, 13th) and 21st.
+        let mut block = fourth.clone();
+        block.number = 11;
+        assert_eq!(block.ordinal_label(), "11th Ind");
+        block.number = 12;
+        assert_eq!(block.ordinal_label(), "12th Ind");
+        block.number = 13;
+        assert_eq!(block.ordinal_label(), "13th Ind");
+        block.number = 21;
+        assert_eq!(block.ordinal_label(), "21st Ind");
     }
 }

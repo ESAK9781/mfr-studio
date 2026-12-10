@@ -1,6 +1,8 @@
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::document::{DocumentKind, MfrDocument, OriginAddress, Paragraph};
+use crate::document::{DocumentKind, MfrDocument, OriginAddress, Paragraph, SignatureBlock};
+use crate::person::PersonRecord;
 
 /// Reusable template descriptor for fast MFR creation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,10 +35,22 @@ pub fn builtin_templates() -> Vec<TemplateSpec> {
             kind: DocumentKind::MfrSeparatePage,
         },
         TemplateSpec {
+            id: "mfr-counseling".into(),
+            name: "Disciplinary / Counseling Record MFR".into(),
+            description: "Incident facts, standards violated, member response, and corrective action.".into(),
+            kind: DocumentKind::MfrSeparatePage,
+        },
+        TemplateSpec {
             id: "official-memo".into(),
             name: "Official Memorandum".into(),
             description: "Full formal Air Force memorandum with FROM:, SUBJECT:, and full signature block.".into(),
             kind: DocumentKind::OfficialMemo,
+        },
+        TemplateSpec {
+            id: "in-turn-memo".into(),
+            name: "IN TURN Coordination Memo".into(),
+            description: "Sequential routing memorandum addressed to multiple offices IN TURN.".into(),
+            kind: DocumentKind::InTurnMemo,
         },
         TemplateSpec {
             id: "trip-report".into(),
@@ -94,6 +108,24 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
             ];
             doc
         }
+        "mfr-counseling" => {
+            let mut doc = MfrDocument::new_mfr("Record of Counseling ([Rank Name])");
+            doc.paragraphs = vec![
+                Paragraph::new(
+                    0,
+                    "Incident Facts: On {{TODAY}}, [describe specific date, time, location, and factual events].",
+                ),
+                Paragraph::new(
+                    0,
+                    "Standards Violated: [Cite applicable AFI, AFMAN, UCMJ article, or unit standard].",
+                ),
+                Paragraph::new(
+                    0,
+                    "Member Response and Corrective Action: [Summarize member acknowledgment and expected improvement].",
+                ),
+            ];
+            doc
+        }
         "official-memo" => {
             let mut doc = MfrDocument::new_mfr("Official Memorandum Subject");
             doc.kind = DocumentKind::OfficialMemo;
@@ -108,6 +140,27 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(
                     0,
                     "If you have any questions, please contact [Rank Name] at DSN XXX-XXXX or [email].",
+                ),
+            ];
+            doc
+        }
+        "in-turn-memo" => {
+            let mut doc = MfrDocument::new_mfr("Coordination on [Subject Title]");
+            doc.kind = DocumentKind::InTurnMemo;
+            doc.memorandum_for = vec!["ORG/SYMBOL 1".into(), "ORG/SYMBOL 2".into()];
+            doc.from = Some(OriginAddress {
+                org_symbol: "ORG/SYMBOL".into(),
+                street_address: None,
+                city_state_zip: None,
+            });
+            doc.paragraphs = vec![
+                Paragraph::new(
+                    0,
+                    "Purpose: Request sequential coordination and review of [subject/package].",
+                ),
+                Paragraph::new(
+                    0,
+                    "If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.",
                 ),
             ];
             doc
@@ -164,5 +217,242 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
             doc
         }
         _ => MfrDocument::new_mfr("Untitled Memorandum for Record"),
+    }
+}
+
+/// Expands `{{variable}}` template placeholders across all text fields of `doc`.
+///
+/// Supported variables:
+/// - `{{TODAY}}` — `doc.formatted_date()` (respects `doc.date` and `doc.date_format`)
+/// - `{{AUTHOR_NAME}}` — author's abbreviated rank and full name (e.g., `Capt Bestin D. Blue`)
+/// - `{{AUTHOR_ORG}}` — author's uppercase office symbol (e.g., `79 FS/DO`)
+/// - `{{AUTHOR_DSN}}` — author's DSN phone number
+/// - `{{AUTHOR_EMAIL}}` — author's email address
+///
+/// Placeholders whose backing author or optional field is `None`/empty are left intact.
+pub fn expand_template_variables(doc: &mut MfrDocument, author: Option<&PersonRecord>) {
+    let today = doc.formatted_date();
+    let author_name = author
+        .map(PersonRecord::display_rank_and_name)
+        .filter(|s| !s.is_empty());
+    let author_org = author
+        .map(|p| p.org_symbol.trim().to_uppercase())
+        .filter(|s| !s.is_empty());
+    let author_dsn = author
+        .and_then(|p| p.dsn_phone.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let author_email = author
+        .and_then(|p| p.email.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let replace_in = |text: &mut String| {
+        if !text.contains("{{") {
+            return;
+        }
+        let mut out = text.replace("{{TODAY}}", &today);
+        if let Some(ref val) = author_name {
+            out = out.replace("{{AUTHOR_NAME}}", val);
+        }
+        if let Some(ref val) = author_org {
+            out = out.replace("{{AUTHOR_ORG}}", val);
+        }
+        if let Some(ref val) = author_dsn {
+            out = out.replace("{{AUTHOR_DSN}}", val);
+        }
+        if let Some(ref val) = author_email {
+            out = out.replace("{{AUTHOR_EMAIL}}", val);
+        }
+        *text = out;
+    };
+
+    let replace_sig = |sig: &mut SignatureBlock| {
+        replace_in(&mut sig.name_line);
+        replace_in(&mut sig.title_or_office_line);
+        if let Some(org) = &mut sig.organization_line {
+            replace_in(org);
+        }
+    };
+
+    replace_in(&mut doc.letterhead.department_line);
+    replace_in(&mut doc.letterhead.organization_line);
+    for recipient in &mut doc.memorandum_for {
+        replace_in(recipient);
+    }
+    if let Some(attn) = &mut doc.attention {
+        replace_in(attn);
+    }
+    if let Some(from) = &mut doc.from {
+        replace_in(&mut from.org_symbol);
+        if let Some(street) = &mut from.street_address {
+            replace_in(street);
+        }
+        if let Some(csz) = &mut from.city_state_zip {
+            replace_in(csz);
+        }
+    }
+    replace_in(&mut doc.subject);
+    for reference in &mut doc.references {
+        replace_in(&mut reference.citation);
+    }
+    for paragraph in &mut doc.paragraphs {
+        replace_in(&mut paragraph.text);
+    }
+    if let Some(auth) = &mut doc.authority_line {
+        replace_in(auth);
+    }
+    if let Some(sig) = &mut doc.signature {
+        replace_sig(sig);
+    }
+    if let Some(sig) = &mut doc.dual_signature_left {
+        replace_sig(sig);
+    }
+    for attachment in &mut doc.attachments {
+        replace_in(&mut attachment.description);
+    }
+    for cc in &mut doc.courtesy_copies {
+        replace_in(&mut cc.recipient);
+        if let Some(note) = &mut cc.note {
+            replace_in(note);
+        }
+    }
+    for dist in &mut doc.distribution {
+        replace_in(dist);
+    }
+    if let Some(afd) = &mut doc.automated_file_designator {
+        replace_in(afd);
+    }
+    for ind in &mut doc.indorsements {
+        replace_in(&mut ind.office_symbol);
+        replace_in(&mut ind.memorandum_for);
+        for p in &mut ind.paragraphs {
+            replace_in(&mut p.text);
+        }
+        if let Some(sig) = &mut ind.signature {
+            replace_sig(sig);
+        }
+    }
+
+    doc.updated_at = Utc::now();
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::document::ReferenceItem;
+    use crate::format::DateFormat;
+    use crate::person::{Branch, Rank};
+
+    fn sample_author() -> PersonRecord {
+        PersonRecord {
+            id: Uuid::new_v4(),
+            first_name: "Bestin".into(),
+            middle_initial: Some("D".into()),
+            last_name: "Blue".into(),
+            suffix: None,
+            rank: Rank::Capt,
+            branch: Branch::USAF,
+            credentials: None,
+            duty_title: "Director of Operations".into(),
+            org_symbol: "79 fs/do".into(),
+            org_name: Some("79th Fighter Squadron".into()),
+            street_address: None,
+            city_state_zip: None,
+            dsn_phone: Some("965-4321".into()),
+            comm_phone: None,
+            email: Some("bestin.blue@us.af.mil".into()),
+            is_default_author: true,
+            use_count: 3,
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn expands_all_supported_template_variables_across_document() {
+        let author = sample_author();
+        let mut doc = MfrDocument::new_mfr("Briefing Summary ({{TODAY}}) - {{AUTHOR_ORG}}");
+        doc.date = NaiveDate::from_ymd_opt(2026, 10, 15).unwrap();
+        doc.date_format = DateFormat::MilitaryLong;
+        doc.from = Some(OriginAddress {
+            org_symbol: "{{AUTHOR_ORG}}".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        doc.references.push(ReferenceItem {
+            id: Uuid::new_v4(),
+            citation: "{{AUTHOR_ORG}} Memo, {{TODAY}}".into(),
+            notal: false,
+        });
+        doc.paragraphs = vec![Paragraph::new(
+            0,
+            "Contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}} regarding {{TODAY}}.",
+        )];
+        doc.add_indorsement("{{AUTHOR_ORG}}", "20 FW/CC").paragraphs[0].text =
+            "Indorsed by {{AUTHOR_NAME}} on {{TODAY}}.".into();
+
+        expand_template_variables(&mut doc, Some(&author));
+
+        assert_eq!(doc.subject, "Briefing Summary (15 October 2026) - 79 FS/DO");
+        assert_eq!(doc.from.as_ref().unwrap().org_symbol, "79 FS/DO");
+        assert_eq!(doc.references[0].citation, "79 FS/DO Memo, 15 October 2026");
+        assert_eq!(
+            doc.paragraphs[0].text,
+            "Contact Capt Bestin D. Blue at DSN 965-4321 or bestin.blue@us.af.mil regarding 15 October 2026."
+        );
+        assert_eq!(doc.indorsements[0].office_symbol, "79 FS/DO");
+        assert_eq!(
+            doc.indorsements[0].paragraphs[0].text,
+            "Indorsed by Capt Bestin D. Blue on 15 October 2026."
+        );
+    }
+
+    #[test]
+    fn expands_today_without_author_and_preserves_missing_author_placeholders() {
+        let mut doc = MfrDocument::new_mfr("Memo for {{TODAY}}");
+        doc.date = NaiveDate::from_ymd_opt(2026, 2, 19).unwrap();
+        doc.date_format = DateFormat::MilitaryShort;
+        doc.paragraphs = vec![Paragraph::new(
+            0,
+            "POC: {{AUTHOR_NAME}}, {{AUTHOR_ORG}}, DSN {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}.",
+        )];
+
+        expand_template_variables(&mut doc, None);
+
+        assert_eq!(doc.subject, "Memo for 19 Feb 26");
+        assert_eq!(
+            doc.paragraphs[0].text,
+            "POC: {{AUTHOR_NAME}}, {{AUTHOR_ORG}}, DSN {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}."
+        );
+
+        // Partial author: missing DSN/email remain unexpanded rather than empty
+        let mut partial = sample_author();
+        partial.dsn_phone = None;
+        partial.email = None;
+        expand_template_variables(&mut doc, Some(&partial));
+        assert_eq!(
+            doc.paragraphs[0].text,
+            "POC: Capt Bestin D. Blue, 79 FS/DO, DSN {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}."
+        );
+    }
+
+    #[test]
+    fn all_builtin_templates_instantiate_cleanly() {
+        let catalog = builtin_templates();
+        assert_eq!(catalog.len(), 10);
+        for spec in &catalog {
+            let doc = instantiate_template(&spec.id);
+            assert_eq!(doc.kind, spec.kind, "template {} kind mismatch", spec.id);
+            assert!(
+                !doc.paragraphs.is_empty(),
+                "template {} should have at least one paragraph",
+                spec.id
+            );
+        }
     }
 }
