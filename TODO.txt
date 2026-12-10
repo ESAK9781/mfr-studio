@@ -20,7 +20,7 @@ MINIMAL DEPENDENCY POLICY:
 WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
 --------------------------------------------------------------------------------
 
-[ ] TASKER 01 | Wave 1 | Crate: crates/mfr-layout/
+[x] TASKER 01 | Wave 1 | Crate: crates/mfr-layout/
     Title: Full AFH 33-337 Layout & Pagination Engine
     Deps:  None
     Scope: ONLY modify crates/mfr-layout/. Zero new external crates.
@@ -42,7 +42,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
       - Keep compute_layout_metrics(&MfrDocument) backward-compatible.
       - Add thorough unit tests for all rules above.
 
-[ ] TASKER 02 | Wave 1 | Crate: crates/mfr-lint/
+[x] TASKER 02 | Wave 1 | Crate: crates/mfr-lint/
     Title: Complete Tongue & Quill Linter & Auto-Fix Engine
     Deps:  None
     Scope: ONLY modify crates/mfr-lint/ (DO NOT create/edit src/style.rs — reserved for Tasker 07).
@@ -61,7 +61,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
         apply_all_safe_fixes() and lint_summary().
       - Ensure < 1ms execution on a 5-page MFR. Add unit tests for every rule & auto-fix.
 
-[ ] TASKER 03 | Wave 1 | Crate: crates/mfr-store/
+[x] TASKER 03 | Wave 1 | Crate: crates/mfr-store/
     Title: SQLite Personnel Cache, Document Library & Custom Templates
     Deps:  None
     Scope: ONLY modify crates/mfr-store/. Zero new external crates.
@@ -76,7 +76,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
         * autosave_snapshots table: save_autosave, load_latest_autosave, clear_autosave.
       - Add comprehensive in-memory SQLite unit tests.
 
-[ ] TASKER 04 | Wave 1 | Crate: crates/mfr-core/
+[x] TASKER 04 | Wave 1 | Crate: crates/mfr-core/
     Title: Core Document Helpers, .mfr.json Schema & Outline Operations
     Deps:  None
     Scope: ONLY modify crates/mfr-core/. Only existing workspace deps (may use serde_json).
@@ -93,7 +93,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
         {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}) and add_indorsement().
       - Add thorough unit tests.
 
-[ ] TASKER 05 | Wave 1 | Crate: crates/mfr-export/
+[x] TASKER 05 | Wave 1 | Crate: crates/mfr-export/
     Title: Markdown & Plain-Text Exporters + Smart Clipboard Formatter
     Deps:  None
     Scope: ONLY modify crates/mfr-export/ (src/markdown.rs, src/plaintext.rs, src/lib.rs).
@@ -107,7 +107,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
       - export_clipboard_text() optimized for pasting into email/Word.
       - Golden/snapshot unit tests for all variants.
 
-[ ] TASKER 06 | Wave 1 | Crate: crates/mfr-sign/
+[x] TASKER 06 | Wave 1 | Crate: crates/mfr-sign/
     Title: Smart Card / CAC Hardware Discovery & Signing Backends
     Deps:  None
     Scope: ONLY modify crates/mfr-sign/ (src/macos.rs, src/windows.rs, src/pkcs11.rs,
@@ -124,7 +124,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
       - Add MockSmartCardProvider (cfg(any(test, feature = "mock"))) with ephemeral test keypair.
       - Add unit tests for filtering, mock signing, and parse_dod_cn.
 
-[ ] TASKER 07 | Wave 1 | Crate: crates/mfr-lint/src/style.rs
+[x] TASKER 07 | Wave 1 | Crate: crates/mfr-lint/src/style.rs
     Title: Military-Aware Spell Check & Style Checker
     Deps:  None
     Scope: Create crates/mfr-lint/src/style.rs and add minimal hook in src/lib.rs.
