@@ -260,6 +260,17 @@ impl LocalStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
+    /// SQLite `PRAGMA data_version` counter.
+    ///
+    /// Increments whenever *another* database connection (for example, an external
+    /// `mfr-mcp` process) commits a write to the database file. Writes made through
+    /// this connection itself do not change its own `data_version`.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// Applies pending migrations atomically.
     ///
     /// * v1 — `documents` and `personnel` tables (the original unversioned schema).
@@ -1304,5 +1315,30 @@ mod tests {
         store.save_autosave(&d).unwrap();
         store.delete_document(d.id).unwrap();
         assert!(store.load_latest_autosave().unwrap().is_none());
+    }
+
+    #[test]
+    fn data_version_detects_external_connection_writes() {
+        let dir = std::env::temp_dir().join(format!("mfr-store-sync-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let app_conn = LocalStore::open_path(&db_path).unwrap();
+        let mcp_conn = LocalStore::open_path(&db_path).unwrap();
+
+        let v0 = app_conn.data_version().unwrap();
+        // Writing on app_conn itself does not advance app_conn's data_version.
+        app_conn.save_document(&doc("Local", "body")).unwrap();
+        let v1 = app_conn.data_version().unwrap();
+        assert_eq!(v0, v1);
+
+        // Writing on another connection (e.g. mfr-mcp) advances app_conn's data_version.
+        mcp_conn
+            .save_document(&doc("From MCP", "agent draft"))
+            .unwrap();
+        let v2 = app_conn.data_version().unwrap();
+        assert_ne!(v1, v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

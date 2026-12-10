@@ -11,7 +11,7 @@ use gpui::{App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, prel
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
-    DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenTemplateGallery,
+    DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenRecentLibrary, OpenTemplateGallery,
     ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
 };
 
@@ -36,6 +36,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("e"), OpenExport, Some("Workspace")),
         KeyBinding::new(bind!("shift-s"), OpenPeopleModal, Some("Workspace")),
         KeyBinding::new(bind!("k"), OpenCommandPalette, Some("Workspace")),
+        KeyBinding::new(bind!("o"), OpenRecentLibrary, Some("Workspace")),
         KeyBinding::new(bind!("n"), OpenTemplateGallery, Some("Workspace")),
         KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
         KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
