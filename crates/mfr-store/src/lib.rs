@@ -949,6 +949,7 @@ mod tests {
             last_name: last.into(),
             suffix: None,
             rank: Rank::Capt,
+            custom_rank: None,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Flight Commander".into(),

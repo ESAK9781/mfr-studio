@@ -227,6 +227,7 @@ fn blank_person() -> PersonRecord {
         last_name: String::new(),
         suffix: None,
         rank: Rank::Civilian,
+        custom_rank: None,
         branch: Branch::USAF,
         credentials: None,
         duty_title: String::new(),

@@ -26,7 +26,7 @@ use crate::mfr_file::{
     MFR_EXTENSION, MFR_UTI, default_mfr_directory, display_short_path,
 };
 use crate::modals::palette::{build_mcp_config_json, resolve_mcp_binary_path};
-use crate::modals::people::{SELECTABLE_RANKS, rank_and_filter_people};
+use crate::modals::people::rank_and_filter_people;
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::Theme;
 
@@ -94,12 +94,12 @@ struct PersonForm {
     first_name: Entity<TextInput>,
     middle_initial: Entity<TextInput>,
     last_name: Entity<TextInput>,
+    rank: Entity<TextInput>,
     duty_title: Entity<TextInput>,
     org_symbol: Entity<TextInput>,
     org_name: Entity<TextInput>,
     dsn_phone: Entity<TextInput>,
     email: Entity<TextInput>,
-    rank_idx: usize,
     branch_idx: usize,
     is_default_author: bool,
     use_count: u32,
@@ -108,14 +108,9 @@ struct PersonForm {
 
 impl PersonForm {
     fn from_record(record: Option<&PersonRecord>, cx: &mut Context<SettingsModal>) -> Self {
-        let rank_idx = record
-            .and_then(|r| SELECTABLE_RANKS.iter().position(|x| x == &r.rank))
-            .unwrap_or_else(|| {
-                SELECTABLE_RANKS
-                    .iter()
-                    .position(|x| *x == Rank::Capt)
-                    .unwrap_or(0)
-            });
+        let initial_rank = record
+            .map(PersonRecord::rank_abbreviation)
+            .unwrap_or_default();
         let branch_idx = record
             .and_then(|r| SELECTABLE_BRANCHES.iter().position(|x| x == &r.branch))
             .unwrap_or(0);
@@ -140,6 +135,11 @@ impl PersonForm {
             last_name: mk(
                 record.map_or("", |r| r.last_name.as_str()),
                 "Last name",
+                cx,
+            ),
+            rank: mk(
+                &initial_rank,
+                "Rank (e.g., Capt, Lt Col, MSgt, GS-13)",
                 cx,
             ),
             duty_title: mk(
@@ -167,7 +167,6 @@ impl PersonForm {
                 "Email (e.g., jane.doe@us.af.mil)",
                 cx,
             ),
-            rank_idx,
             branch_idx,
             is_default_author: record.is_some_and(|r| r.is_default_author),
             use_count: record.map_or(0, |r| r.use_count),
@@ -185,16 +184,22 @@ impl PersonForm {
             let v = input.read(cx).text().trim().to_string();
             (!v.is_empty()).then_some(v)
         };
+        let rank_raw = self.rank.read(cx).text().trim().to_string();
+        let (rank, custom_rank) = if rank_raw.is_empty() {
+            (Rank::Civilian, None)
+        } else if let Some(parsed) = Rank::parse(&rank_raw) {
+            (parsed, None)
+        } else {
+            (Rank::Civilian, Some(rank_raw))
+        };
         Ok(PersonRecord {
             id: self.editing_id.unwrap_or_else(Uuid::new_v4),
             first_name: first,
             middle_initial: opt(&self.middle_initial),
             last_name: last,
             suffix: None,
-            rank: SELECTABLE_RANKS
-                .get(self.rank_idx)
-                .cloned()
-                .unwrap_or(Rank::Capt),
+            rank,
+            custom_rank,
             branch: SELECTABLE_BRANCHES
                 .get(self.branch_idx)
                 .cloned()
@@ -219,6 +224,7 @@ impl PersonForm {
             &self.first_name,
             &self.middle_initial,
             &self.last_name,
+            &self.rank,
             &self.duty_title,
             &self.org_symbol,
             &self.org_name,
@@ -394,7 +400,7 @@ impl SettingsModal {
                 self.person_form = None;
                 self.status = Some(StatusBanner::Success(format!(
                     "Saved {} {}.",
-                    person.rank.abbreviation(),
+                    person.rank_abbreviation(),
                     person.last_name
                 )));
                 cx.emit(SettingsModalEvent::SavePerson(Box::new(person)));
@@ -446,6 +452,7 @@ impl SettingsModal {
                             last_name: last,
                             suffix: None,
                             rank: Rank::Capt,
+                            custom_rank: None,
                             branch: Branch::USAF,
                             credentials: None,
                             duty_title: String::new(),
@@ -862,10 +869,6 @@ impl SettingsModal {
             )
             // Optional inline Add/Edit form
             .when_some(self.person_form.as_ref(), |el, form| {
-                let rank_label = SELECTABLE_RANKS
-                    .get(form.rank_idx)
-                    .map(|r| r.abbreviation())
-                    .unwrap_or_else(|| "Capt".into());
                 let branch_label = format!(
                     "{:?}",
                     SELECTABLE_BRANCHES
@@ -894,19 +897,7 @@ impl SettingsModal {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    secondary_button(
-                                        "settings-form-rank",
-                                        SharedString::from(format!("Rank: {rank_label} ▸")),
-                                        t,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(f) = &mut this.person_form {
-                                            f.rank_idx = (f.rank_idx + 1) % SELECTABLE_RANKS.len();
-                                            cx.notify();
-                                        }
-                                    })),
-                                )
+                                .child(div().w(px(210.0)).child(input_box(t).child(form.rank.clone())))
                                 .child(
                                     secondary_button(
                                         "settings-form-branch",
@@ -1003,7 +994,7 @@ impl SettingsModal {
                         let heading = format!(
                             "{} {}, {:?}",
                             person.uppercase_full_name(),
-                            person.rank.signature_block_display(),
+                            person.rank_signature_display(),
                             person.branch
                         );
                         let sub_parts: Vec<String> = [

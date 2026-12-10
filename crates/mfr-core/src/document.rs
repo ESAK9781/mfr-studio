@@ -584,6 +584,7 @@ mod tests {
             last_name: "Lewis".into(),
             suffix: None,
             rank: Rank::Col,
+            custom_rank: None,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Commander".into(),

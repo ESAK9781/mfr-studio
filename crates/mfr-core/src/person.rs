@@ -85,6 +85,51 @@ impl Rank {
         )
     }
 
+    /// Parses a free-form rank string (abbreviation, full title, or paygrade) into a known [`Rank`].
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized: String = trimmed
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '.' && *c != '-')
+            .collect();
+        match normalized.as_str() {
+            "ab" | "airmanbasic" | "e1" => Some(Self::AB),
+            "amn" | "airman" | "e2" => Some(Self::Amn),
+            "a1c" | "airmanfirstclass" | "e3" => Some(Self::A1C),
+            "sra" | "seniorairman" | "e4" => Some(Self::SrA),
+            "ssgt" | "staffsergeant" | "e5" => Some(Self::SSgt),
+            "tsgt" | "technicalsergeant" | "e6" => Some(Self::TSgt),
+            "msgt" | "mastersergeant" | "e7" => Some(Self::MSgt),
+            "smsgt" | "seniormastersergeant" | "e8" => Some(Self::SMSgt),
+            "cmsgt" | "chiefmastersergeant" | "e9" => Some(Self::CMSgt),
+            "2dlt" | "2ndlt" | "2lt" | "secondlieutenant" | "o1" => Some(Self::SecondLt),
+            "1stlt" | "1lt" | "firstlieutenant" | "o2" => Some(Self::FirstLt),
+            "capt" | "cpt" | "captain" | "o3" => Some(Self::Capt),
+            "maj" | "major" | "o4" => Some(Self::Maj),
+            "ltcol" | "ltc" | "lieutenantcolonel" | "o5" => Some(Self::LtCol),
+            "col" | "colonel" | "o6" => Some(Self::Col),
+            "briggen" | "bg" | "brigadiergeneral" | "o7" => Some(Self::BrigGen),
+            "majgen" | "mg" | "majorgeneral" | "o8" => Some(Self::MajGen),
+            "ltgen" | "ltg" | "lieutenantgeneral" | "o9" => Some(Self::LtGen),
+            "gen" | "general" | "o10" => Some(Self::Gen),
+            "ses" | "seniorexecutiveservice" => Some(Self::Ses),
+            "civ" | "civilian" | "daf" => Some(Self::Civilian),
+            other => {
+                if let Some(num) = other.strip_prefix("gs")
+                    && let Ok(grade) = num.parse::<u8>()
+                    && (1..=15).contains(&grade)
+                {
+                    return Some(Self::Gs(grade));
+                }
+                None
+            }
+        }
+    }
+
     /// Protocol/paygrade precedence score aligned with DoD/USAF equivalency
     /// (AFI 34-1201 / AFH 33-337 p. 170 dual-signature ordering).
     ///
@@ -215,6 +260,10 @@ pub struct PersonRecord {
     pub last_name: String,
     pub suffix: Option<String>,
     pub rank: Rank,
+    /// Optional free-form rank string when the user enters a custom rank outside [`Rank`]
+    /// (e.g., `Spc4`, `NH-03`, `CW3`, `LCDR`, `CTR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_rank: Option<String>,
     pub branch: Branch,
     /// Permitted medical/chaplain corps designators (e.g., `MSC`, `DC`, `NC`, `MC`).
     pub credentials: Option<String>,
@@ -278,12 +327,32 @@ impl PersonRecord {
         parts.join(" ")
     }
 
+    /// Returns the display rank string (custom free-form rank if set, otherwise standard abbreviation).
+    pub fn rank_abbreviation(&self) -> String {
+        if let Some(custom) = self.custom_rank.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return custom.to_string();
+        }
+        self.rank.abbreviation()
+    }
+
+    /// Returns the rank formatted for Official Memorandum signature blocks (custom free-form rank
+    /// if set, otherwise AFH 33-337 signature display with Colonels/Generals spelled out).
+    pub fn rank_signature_display(&self) -> String {
+        if let Some(custom) = self.custom_rank.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return custom.to_string();
+        }
+        self.rank.signature_block_display()
+    }
+
     /// Abbreviated rank plus full name for prose/contact references,
     /// e.g., `Col Margarette S. Lewis` or `Capt Bestin D. Blue`.
     pub fn display_rank_and_name(&self) -> String {
         let name = self.display_full_name();
         if name.is_empty() {
             return String::new();
+        }
+        if let Some(custom) = self.custom_rank.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("{custom} {name}");
         }
         match self.rank {
             Rank::Civilian => name,
@@ -344,14 +413,23 @@ impl PersonRecord {
                 } else {
                     self.branch.as_str()
                 };
-                let mut name_line = match self.rank {
-                    // An ungraded civilian has no grade to show: `JANE A. DOE, DAF`.
-                    Rank::Civilian => format!("{}, {service}", self.uppercase_full_name()),
-                    rank => format!(
-                        "{}, {}, {service}",
-                        self.uppercase_full_name(),
-                        rank.signature_block_display()
-                    ),
+                let mut name_line = if let Some(custom) = self
+                    .custom_rank
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("{}, {custom}, {}", self.uppercase_full_name(), self.branch.as_str())
+                } else {
+                    match self.rank {
+                        // An ungraded civilian has no grade to show: `JANE A. DOE, DAF`.
+                        Rank::Civilian => format!("{}, {service}", self.uppercase_full_name()),
+                        rank => format!(
+                            "{}, {}, {service}",
+                            self.uppercase_full_name(),
+                            rank.signature_block_display()
+                        ),
+                    }
                 };
                 if let Some(cred) = &self.credentials {
                     let trimmed = cred.trim();
@@ -399,6 +477,7 @@ mod tests {
             last_name: last.into(),
             suffix: None,
             rank,
+            custom_rank: None,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Commander".into(),
@@ -511,5 +590,32 @@ mod tests {
         assert!(Rank::Col < Rank::Ses);
         assert!(Rank::Ses < Rank::MajGen);
         assert!(Rank::BrigGen < Rank::Gen);
+    }
+
+    #[test]
+    fn parse_rank_handles_abbreviations_full_titles_and_gs() {
+        assert_eq!(Rank::parse("Capt"), Some(Rank::Capt));
+        assert_eq!(Rank::parse("lt col"), Some(Rank::LtCol));
+        assert_eq!(Rank::parse("Colonel"), Some(Rank::Col));
+        assert_eq!(Rank::parse("Brig Gen"), Some(Rank::BrigGen));
+        assert_eq!(Rank::parse("2d Lt"), Some(Rank::SecondLt));
+        assert_eq!(Rank::parse("2nd Lt"), Some(Rank::SecondLt));
+        assert_eq!(Rank::parse("GS-13"), Some(Rank::Gs(13)));
+        assert_eq!(Rank::parse("gs15"), Some(Rank::Gs(15)));
+        assert_eq!(Rank::parse("MSgt"), Some(Rank::MSgt));
+        assert_eq!(Rank::parse("SES"), Some(Rank::Ses));
+        assert_eq!(Rank::parse("NH-03"), None);
+        assert_eq!(Rank::parse(""), None);
+    }
+
+    #[test]
+    fn custom_rank_renders_in_signature_and_display() {
+        let mut p = person_with_rank("Alex", "Rivera", Rank::Civilian);
+        p.custom_rank = Some("NH-03".into());
+        assert_eq!(p.rank_abbreviation(), "NH-03");
+        assert_eq!(p.rank_signature_display(), "NH-03");
+        assert_eq!(p.display_rank_and_name(), "NH-03 Alex S. Rivera");
+        let sig = p.to_signature_block(DocumentKind::OfficialMemo);
+        assert_eq!(sig.name_line, "ALEX S. RIVERA, NH-03, USAF");
     }
 }

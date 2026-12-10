@@ -846,6 +846,7 @@ mod tests {
             last_name: "Blue".into(),
             suffix: None,
             rank: Rank::Capt,
+            custom_rank: None,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Director of Operations".into(),

@@ -452,6 +452,7 @@ mod tests {
             last_name: "Doe".into(),
             suffix: None,
             rank: Rank::Maj,
+            custom_rank: None,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Director of Operations".into(),
