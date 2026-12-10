@@ -13,6 +13,7 @@
 - **Real-Time Tongue & Quill Linter**: Non-intrusive live rule engine that flags formatting, structural, and style violations with exact AFH 33-337 chapter/page citations and one-click auto-fixes.
 - **Cached Personnel Directory**: Fast local SQLite-backed address/signature book to store people's rank, name, service/branch, duty title, office symbol, mailing address, email, and phone — enabling one-keystroke insertion into Signature Blocks, `FROM:`, `MEMORANDUM FOR`, `ATTENTION:`, `cc:`, and contact paragraphs.
 - **Smart Card / CAC Digital Certificate Signing**: Native PKCS#11 + OS keystore (macOS CryptoTokenKit / Windows CNG) support to sign exported PDFs directly with a DoD Common Access Card (CAC) or PIV smart card, embedding standards-compliant CMS/PKCS#7 (`/adbe.pkcs7.detached`) signatures at the exact AFH 33-337 signature-block coordinates.
+- **Full MCP Integration (`mfr-mcp`)**: Pure-Rust Model Context Protocol (MCP) server over `stdio` (JSON-RPC 2.0, zero `tokio` bloat) giving AI agents full parity with human users — create/edit/search MFRs, manipulate paragraph outlines, run Tongue & Quill linting & auto-fixes, manage cached personnel & signature blocks, inspect layout metrics, export PDF/DOCX/MD/TXT with compliance guardrails, and live-sync edits directly into the open GPUI app via shared SQLite WAL.
 - **Multi-Format Export**: Pixel-accurate `.pdf` (print-ready & CAC-signable), editable `.docx` (Word-compatible with exact twips/tabs/styles), `.md` (structured Markdown), `.txt` (plain text), and native `.mfr.json` project format.
 
 ### Non-Goals (v1)
@@ -233,6 +234,31 @@ Airmen routinely sign MFRs with a DoD Common Access Card (CAC) or PIV smart card
 
 ---
 
+## 5.4 Full Model Context Protocol (MCP) Integration (`mfr-mcp`)
+
+AI agents should be able to connect to MFR Studio and author 100% AFH 33-337 compliant MFRs just as effectively as human users:
+
+- **Zero-Bloat Transport**: Standalone `mfr-mcp` binary implementing MCP JSON-RPC 2.0 over `stdio` (newline-delimited JSON, protocol `2024-11-05` / `2025-03-26`) using only `std::io` + `serde_json` — no `tokio`, no HTTP server bloat, instant startup (`< 15 ms`).
+- **Complete Tool Parity**:
+  - **Documents**: `list_documents`, `search_documents` (FTS5), `get_document` (with layout metrics & lint diagnostics), `create_document` (from built-in/custom templates with default-author & `{{variable}}` expansion), `update_document`, `delete_document`.
+  - **Outline Authoring**: `set_paragraphs`, `insert_paragraph`, `update_paragraph`, `delete_paragraph`, `indent_paragraph`, `outdent_paragraph`, `move_paragraph`.
+  - **Compliance & Layout**: `lint_document`, `apply_fixes` (specific or all safe Tongue & Quill auto-fixes), `get_layout_metrics` (page count, dynamic margins, auto-fit font size, orphan-sig status, `SignatureRect`).
+  - **Personnel & Signatures**: `search_personnel`, `upsert_person`, `delete_person`, `set_default_author`, `apply_signature_from_person` (single or dual, auto-formatted & paygrade-ordered), `import_person_from_cac`.
+  - **Templates**: `list_templates`, `save_custom_template`.
+  - **Export & CAC Prep**: `export_document` (`pdf`, `docx`, `markdown`, `plaintext`, `mfr_json`) with `fail_on_lint_errors: true` default guardrail so agents never ship non-compliant memorandums; `list_cac_certificates` and `prepare_cac_sign_pdf` (reserves `/Sig` widget at exact `SignatureRect` — **never** accepts raw smart card PINs over MCP!).
+- **MCP Resources**:
+  - `mfr://rules/afh33-337` — Concise machine-readable Tongue & Quill writing & formatting reference.
+  - `mfr://templates` — Catalog of all built-in & custom templates.
+  - `mfr://personnel` — Cached personnel directory.
+  - `mfr://documents/{id}` — Stored document JSON and formatted plain-text views.
+- **MCP Prompts**:
+  - `draft_mfr` — Structured workflow instructing connected agents to create from template, populate content, run `lint_document` + `apply_fixes`, and verify 0 errors before exporting.
+  - `review_mfr` — Audits an existing MFR against AFH 33-337 and applies approved fixes.
+  - `convert_notes_to_mfr` — Turns raw meeting/call notes into a compliant Separate-Page MFR.
+- **Live GPUI Sync**: `mfr-mcp` and `mfr-app` share the same SQLite WAL database (`LocalStore::open_default()`). `mfr-app` monitors `PRAGMA data_version` so documents created or edited by an MCP agent appear live in the open desktop window.
+
+---
+
 ## 6. Minimalist UI / UX Design
 
 ### Visual Philosophy
@@ -263,6 +289,7 @@ mfr_tool_2/
     ├── mfr-store/              # SQLite persistence (documents, personnel cache, custom templates)
     ├── mfr-export/             # Exporters: PDF, DOCX, Markdown, Plain Text
     ├── mfr-sign/               # Smart card / CAC / PIV certificate discovery & PDF CMS signing
+    ├── mfr-mcp/                # Pure-Rust MCP stdio server (tools, resources, prompts for AI agents)
     └── mfr-app/                # GPUI desktop application (UI views, keybindings, themes, preview)
 ```
 
@@ -276,6 +303,7 @@ mfr_tool_2/
   - `DocxExporter` (`docx-rs` — native Word XML with exact 1" margins, tab stops, Times New Roman 12pt, Copperplate letterhead),
   - `MarkdownExporter` & `PlainTextExporter`.
 - **`mfr-sign`**: Depends on `mfr-core` + `mfr-layout`. Defines `SmartCardProvider` (PKCS#11 + macOS Security.framework + Windows CNG), certificate filtering, PIN zeroization, DoD CN parsing (for personnel autofill), and PDF `/ByteRange` + CMS/PKCS#7 incremental signing.
+- **`mfr-mcp`**: Depends on `mfr-core`, `mfr-layout`, `mfr-lint`, `mfr-store`, `mfr-export`, `mfr-sign`, and `serde_json`. Pure-Rust synchronous `stdio` JSON-RPC 2.0 MCP server giving AI agents full authoring, linting, personnel-cache, and export parity with humans.
 - **`mfr-app`**: Depends on `gpui = "0.3.0"` + all internal crates. Implements:
   - Theme system (Dark/Light minimalist tokens),
   - Root `WorkspaceView` with collapsible sidebar, structured editor, live page preview, status bar, and modals (Command Palette, People Picker, Template Gallery, Export Dialog, Diagnostics Drawer).

@@ -1,18 +1,39 @@
 mod modals;
+mod preview;
 mod theme;
 mod workspace;
 
-use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
 
 use crate::modals::export_sign::OpenExport;
+use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::WorkspaceView;
+
+/// Platform shortcut modifier: Cmd on macOS, Ctrl elsewhere.
+macro_rules! bind {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(bind!("="), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("+"), ZoomIn, Some("Workspace")),
+        KeyBinding::new(bind!("-"), ZoomOut, Some("Workspace")),
+        KeyBinding::new(bind!("0"), ZoomFit, Some("Workspace")),
+        KeyBinding::new(bind!("shift-g"), ToggleGuides, Some("Workspace")),
+        KeyBinding::new(bind!("e"), OpenExport, Some("Workspace")),
+    ]);
+}
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        // Cmd+E on macOS, Ctrl+E elsewhere.
-        let export_keys = if cfg!(target_os = "macos") { "cmd-e" } else { "ctrl-e" };
-        cx.bind_keys([KeyBinding::new(export_keys, OpenExport, Some("Workspace"))]);
-
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -21,8 +42,8 @@ fn main() {
             },
             |window, cx| {
                 let view = cx.new(WorkspaceView::new);
-                let focus = view.read(cx).focus_handle.clone();
-                window.focus(&focus, cx);
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
                 view
             },
         )

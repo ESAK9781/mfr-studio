@@ -3,11 +3,12 @@ use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates, compute_paragraph_labels,
     instantiate_template,
 };
-use mfr_layout::{LayoutMetrics, compute_layout_metrics};
+use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{Diagnostic, Severity, lint_document};
 use uuid::Uuid;
 
 use crate::modals::export_sign::{ExportModalEvent, ExportSignModal, OpenExport};
+use crate::preview::{self, EditorField, PreviewState, ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::theme::Theme;
 
 /// Root minimalist GPUI workspace view.
@@ -18,7 +19,12 @@ pub struct WorkspaceView {
     pub document: MfrDocument,
     pub cached_people: Vec<PersonRecord>,
     pub layout: LayoutMetrics,
+    /// Fully positioned pages (shared with PDF export); drives the live preview.
+    pub rendered: RenderedDocument,
     pub diagnostics: Vec<Diagnostic>,
+    pub preview: PreviewState,
+    /// Editor field the structured editor should focus (set by preview clicks).
+    pub focused_field: Option<EditorField>,
     pub focus_handle: FocusHandle,
     pub export_modal: Option<Entity<ExportSignModal>>,
     export_subscription: Option<Subscription>,
@@ -51,7 +57,8 @@ impl WorkspaceView {
         let mut document = instantiate_template("mfr-meeting");
         document.signature = Some(default_author.to_signature_block(document.kind));
 
-        let layout = compute_layout_metrics(&document);
+        let rendered = layout_document(&document);
+        let layout = rendered.metrics.clone();
         let diagnostics = lint_document(&document, &layout);
 
         Self {
@@ -61,7 +68,10 @@ impl WorkspaceView {
             document,
             cached_people: vec![default_author],
             layout,
+            rendered,
             diagnostics,
+            preview: PreviewState::default(),
+            focused_field: None,
             focus_handle: cx.focus_handle(),
             export_modal: None,
             export_subscription: None,
@@ -69,8 +79,15 @@ impl WorkspaceView {
     }
 
     pub fn recompute(&mut self) {
-        self.layout = compute_layout_metrics(&self.document);
+        self.rendered = layout_document(&self.document);
+        self.layout = self.rendered.metrics.clone();
         self.diagnostics = lint_document(&self.document, &self.layout);
+    }
+
+    /// Preview click-to-focus hook: records the field the structured editor should focus.
+    pub fn focus_editor_field(&mut self, field: EditorField, cx: &mut Context<Self>) {
+        self.focused_field = Some(field);
+        cx.notify();
     }
 
     pub fn load_template(&mut self, template_id: &str) {
@@ -398,103 +415,6 @@ impl WorkspaceView {
             .child(div().flex_1().text_color(t.text_primary).child(value.to_string()))
     }
 
-    fn render_preview(&self) -> impl IntoElement {
-        let t = self.theme;
-        let labels = compute_paragraph_labels(&self.document.paragraphs);
-
-        div()
-            .w(px(500.0))
-            .h_full()
-            .bg(t.bg_panel)
-            .border_l_1()
-            .border_color(t.border)
-            .p_5()
-            .flex()
-            .justify_center()
-            .items_start()
-            .child(
-                // Scaled US Letter paper preview
-                div()
-                    .w(px(440.0))
-                    .min_h(px(570.0))
-                    .bg(t.paper_bg)
-                    .text_color(t.paper_ink)
-                    .rounded_xs()
-                    .p(px(42.0))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .text_xs()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .pb_2()
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(self.document.letterhead.department_line.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .child(self.document.letterhead.organization_line.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(self.document.formatted_date()),
-                    )
-                    .child(
-                        div().child(format!(
-                            "MEMORANDUM FOR  {}",
-                            self.document.memorandum_for.join("  ")
-                        )),
-                    )
-                    .when_some(self.document.from.as_ref(), |el, from| {
-                        el.child(div().child(format!("FROM:  {}", from.org_symbol)))
-                    })
-                    .when(!self.document.subject.is_empty(), |el| {
-                        el.child(div().child(format!("SUBJECT:  {}", self.document.subject)))
-                    })
-                    .child(
-                        div()
-                            .pt_1()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(self.document.paragraphs.iter().zip(labels.iter()).map(
-                                |(p, lbl)| {
-                                    let prefix = if lbl.text.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("{}  ", lbl.text)
-                                    };
-                                    div()
-                                        .pl(px((p.depth as f32) * 14.0))
-                                        .child(format!("{prefix}{}", p.text))
-                                },
-                            )),
-                    )
-                    .when_some(self.document.signature.as_ref(), |el, sig| {
-                        el.child(
-                            div()
-                                .pt(px(36.0))
-                                .pl(px(180.0))
-                                .flex()
-                                .flex_col()
-                                .child(sig.name_line.clone())
-                                .child(sig.title_or_office_line.clone()),
-                        )
-                    }),
-            )
-    }
-
     fn render_statusbar(&self) -> impl IntoElement {
         let t = self.theme;
         let errors = self
@@ -546,13 +466,29 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div()
             .size_full()
             .relative()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.preview.zoom_in(preview::pane_width_px(window));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.preview.zoom_out(preview::pane_width_px(window));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
+                this.preview.zoom = preview::Zoom::Fit;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGuides, _, cx| {
+                this.preview.show_guides = !this.preview.show_guides;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenExport, window, cx| this.open_export(window, cx)))
             .bg(t.bg_app)
             .flex()
@@ -566,9 +502,17 @@ impl Render for WorkspaceView {
                     .overflow_hidden()
                     .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
                     .child(self.render_editor())
-                    .when(self.show_preview, |el| el.child(self.render_preview())),
+                    .when(self.show_preview, |el| {
+                        el.child(preview::render_preview(self, window, cx))
+                    }),
             )
             .child(self.render_statusbar())
             .children(self.export_modal.clone())
+    }
+}
+
+impl Focusable for WorkspaceView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
