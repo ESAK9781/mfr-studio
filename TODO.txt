@@ -244,7 +244,7 @@ WAVE 3 — GPUI MINIMALIST INTERACTIVE DESKTOP UI (AFTER WAVE 2)
 WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
 --------------------------------------------------------------------------------
 
-[ ] TASKER 16 | Wave 4 | Crate: crates/mfr-app/ + scripts/ + .github/
+[x] TASKER 16 | Wave 4 | Crate: crates/mfr-app/ + scripts/ + .github/
     Title: Auto-Save Persistence, Live MCP Sync, Native App Icon Bundling & CI
     Deps:  Wave 3
     Scope: Wire LocalStore in workspace.rs, add scripts/bundle_macos.sh and .github/workflows/ci.yml.
@@ -275,7 +275,7 @@ WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
         `lint_document` -> `apply_fixes` -> `export_document` (PDF/DOCX/MD/TXT) and
         assert 0 AFH 33-337 errors and valid exported bytes.
 
-[ ] TASKER 18 | Wave 4 | Crate: crates/mfr-mcp/ (NEW crate)
+[x] TASKER 18 | Wave 4 | Crate: crates/mfr-mcp/ (NEW crate)
     Title: Pure-Rust MCP Server (stdio JSON-RPC 2.0) & Full Tool Suite
     Deps:  Wave 2 (can run in parallel with Wave 4)
     Scope: Create crates/mfr-mcp/ and register in workspace Cargo.toml.
