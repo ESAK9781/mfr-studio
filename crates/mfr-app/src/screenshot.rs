@@ -14,6 +14,7 @@ use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
 
 use crate::preview::EditorField;
 use crate::modals::people::InsertTarget;
+use crate::modals::settings::SettingsTab;
 use crate::workspace::WorkspaceView;
 
 pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mut App) {
@@ -43,6 +44,13 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                 "library" => ws.open_recent_library(),
                 "diagnostics" => ws.show_diagnostics = true,
                 "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
+                "settings" => ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx),
+                "settings-people" => ws.open_settings_tab(SettingsTab::People, window, cx),
+                "settings-mcp" => ws.open_settings_tab(SettingsTab::McpFiles, window, cx),
+                "settings-light" => {
+                    ws.set_dark_mode(false);
+                    ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
+                }
                 "export" => ws.open_export(window, cx),
                 "focus" => {
                     ws.show_sidebar = false;

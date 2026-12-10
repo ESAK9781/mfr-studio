@@ -3158,6 +3158,7 @@ dependencies = [
  "mfr-lint",
  "mfr-sign",
  "mfr-store",
+ "serde_json",
  "uuid",
 ]
 

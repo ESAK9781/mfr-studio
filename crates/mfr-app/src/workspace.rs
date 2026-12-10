@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
+    PathPromptOptions, SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
 };
 use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates,
@@ -12,12 +14,16 @@ use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
     Diagnostic, DiagnosticTarget, apply_all_safe_fixes, apply_fix, lint_document, lint_summary,
 };
-use mfr_store::{CustomTemplate, LocalStore};
+use mfr_store::{AppSettings, CustomTemplate, LocalStore};
 use uuid::Uuid;
 
 use crate::editor::EditorPane;
 use crate::diagnostics::{
     DiagnosticsAction, DiagnosticsDrawerState, render_diagnostics_drawer,
+};
+use crate::mfr_file::{
+    default_mfr_directory, display_short_path, ensure_mfr_extension, is_supported_mfr_path,
+    load_mfr_file, save_mfr_file, suggested_mfr_filename,
 };
 use crate::modals::export_sign::{ExportModalEvent, ExportSignModal, OpenExport};
 use crate::modals::palette::{
@@ -28,6 +34,7 @@ use crate::modals::people::{
     InsertTarget, PeopleModal, PeopleModalEvent, apply_person_to_document,
     has_unsaved_signature_person, person_draft_from_signature, rank_and_filter_people,
 };
+use crate::modals::settings::{SettingsModal, SettingsModalEvent, SettingsTab};
 use crate::modals::templates::{
     TemplateGalleryAction, TemplateGalleryMode, TemplateGalleryState,
     instantiate_builtin_with_author, instantiate_custom_with_author, render_template_gallery,
@@ -42,6 +49,10 @@ actions!(
         OpenRecentLibrary,
         OpenTemplateGallery,
         OpenPeopleModal,
+        OpenSettings,
+        SaveMfrFile,
+        SaveMfrFileAs,
+        OpenMfrFile,
         ToggleDiagnosticsDrawer,
         ToggleSidebar,
         TogglePreview,
@@ -130,8 +141,11 @@ pub fn startup_document(
             return latest;
         }
     }
-    let doc = instantiate_builtin_with_author("mfr-meeting", default_author);
+    let mut doc = instantiate_builtin_with_author("mfr-meeting", default_author);
     if let Some(s) = store {
+        if let Ok(settings) = s.get_app_settings() {
+            settings.apply_to_document(&mut doc);
+        }
         let _ = s.save_document(&doc);
     }
     doc
@@ -242,6 +256,8 @@ pub struct WorkspaceView {
     pub show_diagnostics: bool,
     pub document: MfrDocument,
     pub recent_documents: Vec<MfrDocument>,
+    pub document_file_paths: HashMap<Uuid, PathBuf>,
+    pub app_settings: AppSettings,
     pub cached_people: Vec<PersonRecord>,
     pub custom_templates: Vec<CustomTemplate>,
     pub store: Option<LocalStore>,
@@ -263,6 +279,8 @@ pub struct WorkspaceView {
     export_subscription: Option<Subscription>,
     people_modal: Option<Entity<PeopleModal>>,
     _people_modal_sub: Option<Subscription>,
+    pub settings_modal: Option<Entity<SettingsModal>>,
+    _settings_modal_sub: Option<Subscription>,
     people_status: Option<String>,
     /// Persistence / auto-save / live MCP sync state.
     doc_dirty: bool,
@@ -319,6 +337,16 @@ impl WorkspaceView {
             cached_people.push(default_author);
         }
 
+        let app_settings = store
+            .as_ref()
+            .and_then(|s| s.get_app_settings().ok())
+            .unwrap_or_default();
+        let initial_theme = if app_settings.dark_mode {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+
         let custom_templates = store
             .as_ref()
             .and_then(|s| s.list_custom_templates().ok())
@@ -333,6 +361,10 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|s| s.list_documents().ok())
             .unwrap_or_else(|| vec![document.clone()]);
+        let document_file_paths = store
+            .as_ref()
+            .and_then(|s| s.list_document_file_paths().ok())
+            .unwrap_or_default();
         let last_data_version = store
             .as_ref()
             .and_then(|s| s.data_version().ok())
@@ -365,7 +397,7 @@ impl WorkspaceView {
         }));
 
         Self {
-            theme: Theme::dark(),
+            theme: initial_theme,
             show_sidebar: true,
             sidebar_pinned: false,
             window_w: f32::from(window.viewport_size().width),
@@ -373,6 +405,8 @@ impl WorkspaceView {
             show_diagnostics: false,
             document,
             recent_documents,
+            document_file_paths,
+            app_settings,
             cached_people,
             custom_templates,
             store,
@@ -393,6 +427,8 @@ impl WorkspaceView {
             export_subscription: None,
             people_modal: None,
             _people_modal_sub: None,
+            settings_modal: None,
+            _settings_modal_sub: None,
             people_status: None,
             doc_dirty: false,
             local_edit_seq: 0,
@@ -629,10 +665,301 @@ impl WorkspaceView {
 
     /// Refreshes cached library documents from `LocalStore`.
     pub fn refresh_recent_documents(&mut self) {
-        if let Some(store) = &self.store
-            && let Ok(docs) = store.list_documents()
-        {
-            self.recent_documents = docs;
+        if let Some(store) = &self.store {
+            if let Ok(docs) = store.list_documents() {
+                self.recent_documents = docs;
+            }
+            if let Ok(paths) = store.list_document_file_paths() {
+                self.document_file_paths = paths;
+            }
+        }
+    }
+
+    /// Returns the bound native `.mfr` path for the currently active document, if any.
+    pub fn active_file_path(&self) -> Option<&PathBuf> {
+        self.document_file_paths.get(&self.document.id)
+    }
+
+    /// Returns the bound native `.mfr` path for `id`, if recorded.
+    pub fn document_file_path(&self, id: Uuid) -> Option<&PathBuf> {
+        self.document_file_paths.get(&id)
+    }
+
+    /// Persists a theme toggle into [`AppSettings`] and updates the active [`Theme`].
+    pub fn set_dark_mode(&mut self, dark_mode: bool) {
+        self.app_settings.dark_mode = dark_mode;
+        self.theme = if dark_mode {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        if let Some(store) = &self.store {
+            let _ = store.save_app_settings(&self.app_settings);
+        }
+    }
+
+    /// Opens the Persistent Settings modal (`Cmd/Ctrl+,` or Settings gear button).
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
+    }
+
+    /// Opens the Persistent Settings modal on a specific tab.
+    pub fn open_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        let theme = self.theme;
+        let settings = self.app_settings.clone();
+        let people = self.cached_people.clone();
+        let active_path = self.active_file_path().cloned();
+        let modal = cx.new(|cx| {
+            SettingsModal::new(theme, settings, people, active_path, tab, window, cx)
+        });
+        let modal_focus = modal.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(&modal, window, |this, _modal, event, window, cx| {
+            this.handle_settings_modal_event(event, window, cx);
+        });
+        self.settings_modal = Some(modal);
+        self._settings_modal_sub = Some(sub);
+        window.focus(&modal_focus, cx);
+        cx.notify();
+    }
+
+    fn close_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_modal = None;
+        self._settings_modal_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn sync_settings_modal(&self, cx: &mut Context<Self>) {
+        if let Some(modal) = &self.settings_modal {
+            let theme = self.theme;
+            let settings = self.app_settings.clone();
+            let people = self.cached_people.clone();
+            let active_path = self.active_file_path().cloned();
+            modal.update(cx, |m, cx| {
+                m.sync_state(theme, settings, people, active_path, cx);
+            });
+        }
+    }
+
+    fn handle_settings_modal_event(
+        &mut self,
+        event: &SettingsModalEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SettingsModalEvent::Close => {
+                self.close_settings_modal(window, cx);
+            }
+            SettingsModalEvent::SettingsChanged(new_settings) => {
+                self.app_settings = new_settings.clone();
+                self.theme = if self.app_settings.dark_mode {
+                    Theme::dark()
+                } else {
+                    Theme::light()
+                };
+                if let Some(store) = &self.store {
+                    let _ = store.save_app_settings(&self.app_settings);
+                }
+                self.sync_people_modal(cx);
+                cx.notify();
+            }
+            SettingsModalEvent::ApplyDefaultsToCurrentDocument(settings) => {
+                settings.apply_to_document(&mut self.document);
+                self.recompute();
+                self.flush_save_now();
+                cx.notify();
+            }
+            SettingsModalEvent::SavePerson(person) => {
+                if let Some(store) = &self.store {
+                    let _ = store.upsert_person(person);
+                }
+                if person.is_default_author {
+                    for p in &mut self.cached_people {
+                        if p.id != person.id {
+                            p.is_default_author = false;
+                        }
+                    }
+                }
+                if let Some(existing) = self.cached_people.iter_mut().find(|p| p.id == person.id) {
+                    *existing = (**person).clone();
+                } else {
+                    self.cached_people.push((**person).clone());
+                }
+                self.sync_people_modal(cx);
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            SettingsModalEvent::DeletePerson(id) => {
+                if let Some(store) = &self.store {
+                    let _ = store.delete_person(*id);
+                }
+                self.cached_people.retain(|p| p.id != *id);
+                self.sync_people_modal(cx);
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            SettingsModalEvent::SetDefaultAuthor(id) => {
+                if let Some(store) = &self.store {
+                    let _ = store.set_default_author(*id);
+                }
+                for p in &mut self.cached_people {
+                    p.is_default_author = p.id == *id;
+                }
+                self.sync_people_modal(cx);
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            SettingsModalEvent::ImportPersonnelJson(json) => {
+                if let Some(store) = &self.store {
+                    if store.import_personnel_json(json).is_ok()
+                        && let Ok(list) = store.list_personnel()
+                    {
+                        self.cached_people = list;
+                    }
+                } else if let Ok(list) = serde_json::from_str::<Vec<PersonRecord>>(json) {
+                    for p in list {
+                        if let Some(existing) = self.cached_people.iter_mut().find(|x| x.id == p.id)
+                        {
+                            *existing = p;
+                        } else {
+                            self.cached_people.push(p);
+                        }
+                    }
+                }
+                self.sync_people_modal(cx);
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            SettingsModalEvent::SaveMfrFile => {
+                self.save_mfr_file(cx);
+            }
+            SettingsModalEvent::SaveMfrFileAs => {
+                self.save_mfr_file_as(cx);
+            }
+            SettingsModalEvent::OpenMfrFile => {
+                self.close_settings_modal(window, cx);
+                self.open_mfr_file_dialog(cx);
+            }
+        }
+    }
+
+    /// Saves the active document to its bound `.mfr` file path, or opens a Save As dialog
+    /// defaulting to `<slug>.mfr` on first save (`Cmd/Ctrl+S`).
+    pub fn save_mfr_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_file_path().cloned() {
+            self.write_active_mfr_to_path(path, cx);
+        } else {
+            self.save_mfr_file_as(cx);
+        }
+    }
+
+    /// Prompts for a `.mfr` destination path (`Cmd/Ctrl+Shift+S`) and writes the active document.
+    pub fn save_mfr_file_as(&mut self, cx: &mut Context<Self>) {
+        let dir = default_mfr_directory(self.active_file_path().map(PathBuf::as_path));
+        let suggested = suggested_mfr_filename(&self.document);
+        let picker = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let chosen = match picker.await {
+                Ok(Ok(Some(path))) => Some(ensure_mfr_extension(path)),
+                _ => None,
+            };
+            if let Some(path) = chosen {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.write_active_mfr_to_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn write_active_mfr_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.document.updated_at = Utc::now();
+        match save_mfr_file(&self.document, &path) {
+            Ok(()) => {
+                self.flush_save_now();
+                if let Some(store) = &self.store {
+                    let _ = store.set_document_file_path(self.document.id, Some(&path));
+                }
+                self.document_file_paths
+                    .insert(self.document.id, path.clone());
+                self.save_status = Some(format!("Saved {}", display_short_path(&path)));
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.save_status = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Prompts the user to pick a `.mfr` or `.mfr.json` file (`Cmd/Ctrl+O`) and opens it.
+    pub fn open_mfr_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open .mfr Document".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match picker.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            if let Some(path) = chosen {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.open_mfr_file_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Loads a `.mfr` / `.mfr.json` file from disk, registers its path in `LocalStore`,
+    /// and makes it the active document.
+    pub fn open_mfr_file_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !is_supported_mfr_path(&path) {
+            self.save_status = Some(format!(
+                "Unsupported file type: {} (expected .mfr or .mfr.json)",
+                display_short_path(&path)
+            ));
+            cx.notify();
+            return;
+        }
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        match load_mfr_file(&path) {
+            Ok(doc) => {
+                if let Some(store) = &self.store {
+                    let _ = store.save_document(&doc);
+                    let _ = store.set_document_file_path(doc.id, Some(&path));
+                    let _ = store.clear_autosave(doc.id);
+                }
+                self.document_file_paths.insert(doc.id, path.clone());
+                self.document = doc;
+                self.highlighted_target = None;
+                self.active_modal = None;
+                self.doc_dirty = false;
+                self.autosave_task = None;
+                self.scheduled_edit_seq = self.local_edit_seq;
+                self.save_status = Some(format!("Opened {}", display_short_path(&path)));
+                self.recompute_clean();
+                self.refresh_recent_documents();
+                self.sync_settings_modal(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.save_status = Some(err);
+                cx.notify();
+            }
         }
     }
 
@@ -742,7 +1069,8 @@ impl WorkspaceView {
                 self.document = next;
             } else {
                 let author = self.default_author().cloned();
-                let fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+                let mut fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+                self.app_settings.apply_to_document(&mut fresh);
                 if let Some(store) = &self.store {
                     let _ = store.save_document(&fresh);
                 }
@@ -756,13 +1084,14 @@ impl WorkspaceView {
         }
     }
 
-    /// Creates a new blank MFR pre-filled with the default author and persists it immediately.
+    /// Creates a new blank MFR pre-filled with the default author and persistent settings.
     pub fn create_new_document(&mut self) {
         if self.doc_dirty {
             self.flush_save_now();
         }
         let author = self.default_author().cloned();
-        let fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+        let mut fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
+        self.app_settings.apply_to_document(&mut fresh);
         if let Some(store) = &self.store {
             let _ = store.save_document(&fresh);
         }
@@ -811,7 +1140,9 @@ impl WorkspaceView {
             self.flush_save_now();
         }
         let author = self.default_author().cloned();
-        self.document = instantiate_builtin_with_author(template_id, author.as_ref());
+        let mut doc = instantiate_builtin_with_author(template_id, author.as_ref());
+        self.app_settings.apply_to_document(&mut doc);
+        self.document = doc;
         self.highlighted_target = None;
         self.recompute();
         self.flush_save_now();
@@ -825,7 +1156,9 @@ impl WorkspaceView {
             self.flush_save_now();
         }
         let author = self.default_author().cloned();
-        self.document = instantiate_custom_with_author(&tpl, author.as_ref());
+        let mut doc = instantiate_custom_with_author(&tpl, author.as_ref());
+        self.app_settings.apply_to_document(&mut doc);
+        self.document = doc;
         self.highlighted_target = None;
         self.recompute();
         self.flush_save_now();
@@ -983,11 +1316,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteAction::ToggleTheme => {
-                self.theme = if self.theme.is_dark {
-                    Theme::light()
-                } else {
-                    Theme::dark()
-                };
+                self.set_dark_mode(!self.theme.is_dark);
                 return;
             }
         }
@@ -1294,6 +1623,20 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
+                        ghost_button("save-mfr-btn", "Save", false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.save_mfr_file(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        ghost_button("open-settings-btn", "\u{2699} Settings", false, t).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings(window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
                         ghost_button(
                             "toggle-theme",
                             if t.is_dark { "Light" } else { "Dark" },
@@ -1301,11 +1644,7 @@ impl WorkspaceView {
                             t,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.theme = if this.theme.is_dark {
-                                Theme::light()
-                            } else {
-                                Theme::dark()
-                            };
+                            this.set_dark_mode(!this.theme.is_dark);
                             cx.notify();
                         })),
                     )
@@ -1404,11 +1743,16 @@ impl WorkspaceView {
                         } else {
                             doc.subject.clone()
                         };
-                        let subtitle = format!(
+                        let mut subtitle = format!(
                             "{} · {}",
                             doc.formatted_date(),
                             doc.kind.display_name()
                         );
+                        if let Some(path) = self.document_file_path(id)
+                            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        {
+                            subtitle.push_str(&format!(" · {name}"));
+                        }
                         let group = SharedString::from(format!("recent-row-{id}"));
                         div()
                             .id(SharedString::from(format!("recent-doc-{id}")))
@@ -1941,6 +2285,20 @@ impl WorkspaceView {
                     .child(format!("{pages} {}", if pages == 1 { "page" } else { "pages" }))
                     .child(sep())
                     .child(format!("Times New Roman {}pt", self.layout.font_size_pt as u32))
+                    .when_some(self.active_file_path(), |el, path| {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| display_short_path(path));
+                        el.child(sep()).child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.text_primary)
+                                .child(name),
+                        )
+                    })
                     .when_some(self.save_status.as_ref(), |el, msg| {
                         el.child(sep()).child(
                             div()
@@ -2058,6 +2416,18 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OpenPeopleModal, window, cx| {
                 this.open_people_modal(InsertTarget::Signature, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveMfrFile, _, cx| {
+                this.save_mfr_file(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveMfrFileAs, _, cx| {
+                this.save_mfr_file_as(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMfrFile, _, cx| {
+                this.open_mfr_file_dialog(cx);
+            }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
                 this.preview.zoom_in(preview::pane_width_px(window, this.show_sidebar));
                 cx.notify();
@@ -2167,6 +2537,7 @@ impl Render for WorkspaceView {
             })
             .children(self.export_modal.clone())
             .when_some(self.people_modal.clone(), |el, modal| el.child(modal))
+            .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
     }
 }
 
