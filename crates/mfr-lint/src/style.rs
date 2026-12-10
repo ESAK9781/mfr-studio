@@ -655,6 +655,12 @@ fn check_unexpanded_acronyms(
             continue;
         }
 
+        // Skip template variable placeholders like `{{TODAY}}` or `{{AUTHOR_ORG}}`.
+        if tok.leading_punct.contains("{{") && tok.trailing_punct.contains("}}") {
+            idx += 1;
+            continue;
+        }
+
         if is_office_symbol(tok.raw) || is_usaf_rank(tok.raw) {
             idx += 1;
             continue;
