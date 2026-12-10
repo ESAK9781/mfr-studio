@@ -1,11 +1,13 @@
+use std::cmp::Ordering;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::document::{DocumentKind, SignatureBlock};
+use crate::document::{DocumentKind, OriginAddress, SignatureBlock};
 
 /// Military and civilian grades with AFH 33-337 signature-block rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rank {
     // Enlisted (E-1 to E-9)
     AB,
@@ -81,6 +83,97 @@ impl Rank {
             self,
             Self::Col | Self::BrigGen | Self::MajGen | Self::LtGen | Self::Gen
         )
+    }
+
+    /// Protocol/paygrade precedence score aligned with DoD/USAF equivalency
+    /// (AFI 34-1201 / AFH 33-337 p. 170 dual-signature ordering).
+    ///
+    /// Higher values indicate senior precedence.
+    pub fn paygrade_precedence(&self) -> u16 {
+        match self {
+            Self::Civilian => 0,
+            Self::AB => 10,
+            Self::Amn => 20,
+            Self::A1C => 30,
+            Self::SrA => 40,
+            Self::SSgt => 50,
+            Self::TSgt => 60,
+            Self::MSgt => 70,
+            Self::SMSgt => 80,
+            Self::CMSgt => 90,
+            Self::SecondLt => 100,
+            Self::FirstLt => 110,
+            Self::Capt => 120,
+            Self::Maj => 130,
+            Self::LtCol => 140,
+            Self::Col => 150,
+            Self::BrigGen => 160,
+            Self::MajGen => 170,
+            Self::LtGen => 180,
+            Self::Gen => 190,
+            Self::Gs(grade) => match *grade {
+                0 => 0,
+                1 => 10,
+                2 => 20,
+                3 => 30,
+                4 => 40,
+                5 => 50,
+                6 => 60,
+                7 => 70,
+                8 => 80,
+                9 => 100,
+                10 => 105,
+                11 => 110,
+                12 => 120,
+                13 => 130,
+                14 => 140,
+                15 => 150,
+                other => 150 + u16::from((other - 15).min(9)),
+            },
+            Self::Ses => 160,
+        }
+    }
+
+    /// Deterministic tiebreaker key so `Ord` strictly agrees with `Eq`.
+    fn variant_sort_key(&self) -> (u8, u8) {
+        match self {
+            Self::Civilian => (0, 0),
+            Self::Gs(g) => (1, *g),
+            Self::Ses => (2, 0),
+            Self::AB => (10, 1),
+            Self::Amn => (10, 2),
+            Self::A1C => (10, 3),
+            Self::SrA => (10, 4),
+            Self::SSgt => (10, 5),
+            Self::TSgt => (10, 6),
+            Self::MSgt => (10, 7),
+            Self::SMSgt => (10, 8),
+            Self::CMSgt => (10, 9),
+            Self::SecondLt => (20, 1),
+            Self::FirstLt => (20, 2),
+            Self::Capt => (20, 3),
+            Self::Maj => (20, 4),
+            Self::LtCol => (20, 5),
+            Self::Col => (20, 6),
+            Self::BrigGen => (20, 7),
+            Self::MajGen => (20, 8),
+            Self::LtGen => (20, 9),
+            Self::Gen => (20, 10),
+        }
+    }
+}
+
+impl Ord for Rank {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.paygrade_precedence()
+            .cmp(&other.paygrade_precedence())
+            .then_with(|| self.variant_sort_key().cmp(&other.variant_sort_key()))
+    }
+}
+
+impl PartialOrd for Rank {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -158,6 +251,73 @@ impl PersonRecord {
         parts.join(" ")
     }
 
+    /// Standard mixed-case full name for body text and contact paragraphs,
+    /// e.g., `Margarette S. Lewis` or `Martel R. Westhaller III`.
+    pub fn display_full_name(&self) -> String {
+        let mut parts = Vec::new();
+        let first = self.first_name.trim();
+        if !first.is_empty() {
+            parts.push(first.to_string());
+        }
+        if let Some(mi) = &self.middle_initial {
+            let trimmed = mi.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                parts.push(format!("{}.", trimmed.to_uppercase()));
+            }
+        }
+        let last = self.last_name.trim();
+        if !last.is_empty() {
+            parts.push(last.to_string());
+        }
+        if let Some(suffix) = &self.suffix {
+            let trimmed = suffix.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+        parts.join(" ")
+    }
+
+    /// Abbreviated rank plus full name for prose/contact references,
+    /// e.g., `Col Margarette S. Lewis` or `Capt Bestin D. Blue`.
+    pub fn display_rank_and_name(&self) -> String {
+        let name = self.display_full_name();
+        if name.is_empty() {
+            return String::new();
+        }
+        match self.rank {
+            Rank::Civilian => name,
+            rank => format!("{} {name}", rank.abbreviation()),
+        }
+    }
+
+    /// Builds a `FROM:` [`OriginAddress`] from this person's organizational details.
+    pub fn to_origin_address(&self) -> OriginAddress {
+        let org_symbol = {
+            let trimmed = self.org_symbol.trim();
+            if trimmed.is_empty() {
+                "ORG/SYMBOL".to_string()
+            } else {
+                trimmed.to_uppercase()
+            }
+        };
+        OriginAddress {
+            org_symbol,
+            street_address: self
+                .street_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            city_state_zip: self
+                .city_state_zip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+
     /// Generates an AFH 33-337 compliant [`SignatureBlock`] tailored to the target [`DocumentKind`].
     pub fn to_signature_block(&self, kind: DocumentKind) -> SignatureBlock {
         match kind {
@@ -198,18 +358,33 @@ impl PersonRecord {
     }
 }
 
+/// Orders two signers for a dual-signature block per AFH 33-337 p. 170:
+/// junior ranking official on the left margin, senior ranking official on the right (`4.5"`).
+///
+/// When both signers hold equal protocol precedence, preserves the input order `(a, b)`.
+pub fn order_dual_signatures<'a>(
+    a: &'a PersonRecord,
+    b: &'a PersonRecord,
+) -> (&'a PersonRecord, &'a PersonRecord) {
+    if a.rank.paygrade_precedence() <= b.rank.paygrade_precedence() {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_colonel() -> PersonRecord {
+    fn person_with_rank(first: &str, last: &str, rank: Rank) -> PersonRecord {
         PersonRecord {
             id: Uuid::new_v4(),
-            first_name: "Margarette".into(),
+            first_name: first.into(),
             middle_initial: Some("S".into()),
-            last_name: "Lewis".into(),
+            last_name: last.into(),
             suffix: None,
-            rank: Rank::Col,
+            rank,
             branch: Branch::USAF,
             credentials: None,
             duty_title: "Commander".into(),
@@ -226,6 +401,10 @@ mod tests {
         }
     }
 
+    fn sample_colonel() -> PersonRecord {
+        person_with_rank("Margarette", "Lewis", Rank::Col)
+    }
+
     #[test]
     fn official_memo_spells_out_colonel() {
         let sig = sample_colonel().to_signature_block(DocumentKind::OfficialMemo);
@@ -238,5 +417,66 @@ mod tests {
         let sig = sample_colonel().to_signature_block(DocumentKind::MfrSeparatePage);
         assert_eq!(sig.name_line, "MARGARETTE S. LEWIS");
         assert_eq!(sig.title_or_office_line, "20 FW/CC");
+    }
+
+    #[test]
+    fn dual_signature_orders_junior_left_senior_right() {
+        let col = person_with_rank("Margarette", "Lewis", Rank::Col);
+        let capt = person_with_rank("Bestin", "Blue", Rank::Capt);
+
+        let (left, right) = order_dual_signatures(&col, &capt);
+        assert_eq!(left.id, capt.id);
+        assert_eq!(right.id, col.id);
+
+        let (left2, right2) = order_dual_signatures(&capt, &col);
+        assert_eq!(left2.id, capt.id);
+        assert_eq!(right2.id, col.id);
+    }
+
+    #[test]
+    fn dual_signature_handles_enlisted_officer_and_civilian_equivalents() {
+        let cmsgt = person_with_rank("Alex", "Chief", Rank::CMSgt);
+        let col = person_with_rank("Margarette", "Lewis", Rank::Col);
+        let (left, right) = order_dual_signatures(&col, &cmsgt);
+        assert_eq!(left.id, cmsgt.id);
+        assert_eq!(right.id, col.id);
+
+        let gs12 = person_with_rank("Jordan", "Smith", Rank::Gs(12));
+        let ltcol = person_with_rank("Pat", "Taylor", Rank::LtCol);
+        let (left, right) = order_dual_signatures(&ltcol, &gs12);
+        assert_eq!(left.id, gs12.id);
+        assert_eq!(right.id, ltcol.id);
+
+        let ses = person_with_rank("Morgan", "Director", Rank::Ses);
+        let (left, right) = order_dual_signatures(&ses, &col);
+        assert_eq!(left.id, col.id);
+        assert_eq!(right.id, ses.id);
+
+        let civ = person_with_rank("Casey", "Analyst", Rank::Civilian);
+        let (left, right) = order_dual_signatures(&col, &civ);
+        assert_eq!(left.id, civ.id);
+        assert_eq!(right.id, col.id);
+    }
+
+    #[test]
+    fn dual_signature_preserves_order_on_equal_precedence() {
+        let col_a = person_with_rank("Alice", "Alpha", Rank::Col);
+        let col_b = person_with_rank("Bob", "Bravo", Rank::Col);
+
+        let (left, right) = order_dual_signatures(&col_a, &col_b);
+        assert_eq!(left.id, col_a.id);
+        assert_eq!(right.id, col_b.id);
+    }
+
+    #[test]
+    fn rank_ord_agrees_with_paygrade_precedence() {
+        assert!(Rank::Civilian < Rank::AB);
+        assert!(Rank::AB < Rank::CMSgt);
+        assert!(Rank::CMSgt < Rank::SecondLt);
+        assert!(Rank::Capt < Rank::Col);
+        assert!(Rank::Gs(12) < Rank::LtCol);
+        assert!(Rank::Col < Rank::Ses);
+        assert!(Rank::Ses < Rank::MajGen);
+        assert!(Rank::BrigGen < Rank::Gen);
     }
 }
