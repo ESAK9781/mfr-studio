@@ -3,10 +3,10 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
+    MouseButton, SharedString, Subscription, Task, Window, actions, div, prelude::*, px, rgba,
 };
 use mfr_core::{
-    Branch, MfrDocument, PersonRecord, Rank, builtin_templates,
+    Branch, DocumentKind, LetterheadMode, MfrDocument, PersonRecord, Rank, builtin_templates,
 };
 use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
@@ -32,7 +32,8 @@ use crate::modals::templates::{
     TemplateGalleryAction, TemplateGalleryMode, TemplateGalleryState,
     instantiate_builtin_with_author, instantiate_custom_with_author, render_template_gallery,
 };
-use crate::preview::{self, EditorField, PreviewState, ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
+use crate::canvas::{Block, DocumentCanvas, next_letterhead_mode};
+use crate::preview::{self, PreviewState, ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::theme::Theme;
 
 actions!(
@@ -53,6 +54,12 @@ actions!(
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Polling interval for SQLite `PRAGMA data_version` live MCP sync.
 const MCP_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Width of the on-demand library rail.
+const SIDEBAR_W_PX: f32 = 232.0;
+/// Width of the on-demand structured field panel.
+const FIELD_PANEL_W_PX: f32 = 440.0;
+/// Below this window width the toolbar switches to compact labels.
+const COMPACT_TOOLBAR_PX: f32 = 1180.0;
 
 /// Currently active modal overlay in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,12 +240,17 @@ pub fn sync_from_store(
 /// Root minimalist GPUI workspace view.
 pub struct WorkspaceView {
     pub theme: Theme,
+    /// Library rail (recent documents, templates, people). Hidden by default: the document
+    /// view is paper-first (SPEC §6); `Cmd/Ctrl+B` opens it on demand.
     pub show_sidebar: bool,
-    /// User explicitly opened the rail, so it stays visible even on narrow windows.
-    pub sidebar_pinned: bool,
-    /// Last laid-out window width (drives rail auto-collapse).
+    /// Last laid-out window width (drives the compact toolbar on narrow windows).
     window_w: f32,
-    pub show_preview: bool,
+    /// Width available to the paper canvas (window minus any on-demand side panels).
+    canvas_w: f32,
+    /// Structured field panel (`Cmd/Ctrl+\`). Hidden by default; the paper is the editor.
+    pub show_fields: bool,
+    /// DocumentKind selector popover in the toolbar.
+    pub kind_menu_open: bool,
     pub show_diagnostics: bool,
     pub document: MfrDocument,
     pub recent_documents: Vec<MfrDocument>,
@@ -256,8 +268,8 @@ pub struct WorkspaceView {
     pub library_state: LibraryModalState,
     pub template_gallery_state: TemplateGalleryState,
     pub preview: PreviewState,
-    /// Editor field the structured editor should focus (set by preview clicks).
-    pub focused_field: Option<EditorField>,
+    /// Block the optional field panel should focus (click-to-focus requests).
+    pub focused_field: Option<Block>,
     pub focus_handle: FocusHandle,
     pub export_modal: Option<Entity<ExportSignModal>>,
     export_subscription: Option<Subscription>,
@@ -273,8 +285,10 @@ pub struct WorkspaceView {
     _window_activation_sub: Option<Subscription>,
     last_data_version: i64,
     save_status: Option<String>,
-    /// Center structured editor pane (Tasker 11).
+    /// Optional structured field panel (Tasker 11), shown on demand beside the canvas.
     pub editor: Entity<EditorPane>,
+    /// Paper-first WYSIWYG document canvas (Tasker 21).
+    pub canvas: Entity<DocumentCanvas>,
 }
 
 impl WorkspaceView {
@@ -341,7 +355,8 @@ impl WorkspaceView {
         let layout = rendered.metrics.clone();
         let diagnostics = lint_document(&document, &layout);
         let workspace = cx.weak_entity();
-        let editor = cx.new(|cx| EditorPane::new(workspace, window, cx));
+        let editor = cx.new(|cx| EditorPane::new(workspace.clone(), window, cx));
+        let canvas = cx.new(|cx| DocumentCanvas::new(workspace, window, cx));
 
         // Live MCP sync: poll SQLite `PRAGMA data_version` every 1.5s in the background
         // and immediately on window activation/focus.
@@ -366,10 +381,11 @@ impl WorkspaceView {
 
         Self {
             theme: Theme::dark(),
-            show_sidebar: true,
-            sidebar_pinned: false,
+            show_sidebar: false,
             window_w: f32::from(window.viewport_size().width),
-            show_preview: true,
+            canvas_w: f32::from(window.viewport_size().width),
+            show_fields: false,
+            kind_menu_open: false,
             show_diagnostics: false,
             document,
             recent_documents,
@@ -380,6 +396,7 @@ impl WorkspaceView {
             rendered,
             diagnostics,
             editor,
+            canvas,
             diagnostics_state: DiagnosticsDrawerState::default(),
             highlighted_target: None,
             active_modal: None,
@@ -405,21 +422,24 @@ impl WorkspaceView {
         }
     }
 
-    /// Whether the left rail is actually on screen (honors narrow-window auto-collapse).
-    pub fn sidebar_shown(&self) -> bool {
-        preview::sidebar_visible(self.window_w, self.show_sidebar, self.sidebar_pinned)
+    pub fn toggle_sidebar(&mut self) {
+        self.show_sidebar = !self.show_sidebar;
     }
 
-    /// Flips what the user actually sees, pinning the rail open when they ask for it on a
-    /// narrow window.
-    pub fn toggle_sidebar(&mut self) {
-        if self.sidebar_shown() {
-            self.show_sidebar = false;
-            self.sidebar_pinned = false;
-        } else {
-            self.show_sidebar = true;
-            self.sidebar_pinned = self.window_w < preview::SIDEBAR_AUTO_HIDE_PX;
+    /// Width (px) available to the paper canvas; drives "Fit" zoom.
+    pub fn canvas_width(&self) -> f32 {
+        self.canvas_w
+    }
+
+    fn compute_canvas_width(&self, window_w: f32) -> f32 {
+        let mut w = window_w;
+        if self.show_sidebar {
+            w -= SIDEBAR_W_PX;
         }
+        if self.show_fields {
+            w -= FIELD_PANEL_W_PX;
+        }
+        w.max(320.0)
     }
 
     pub fn open_people_modal(
@@ -800,10 +820,37 @@ impl WorkspaceView {
         )
     }
 
-    /// Preview click-to-focus hook: records the field the structured editor should focus.
-    pub fn focus_editor_field(&mut self, field: EditorField, cx: &mut Context<Self>) {
-        self.focused_field = Some(field);
+    /// Click-to-focus hook (palette, diagnostics, screenshots): edits `block` inline on the
+    /// paper, or in the field panel when that panel is open.
+    pub fn focus_editor_field(&mut self, block: Block, cx: &mut Context<Self>) {
+        if self.show_fields {
+            self.focused_field = Some(block);
+        } else {
+            self.canvas.update(cx, |c, cx| c.request_focus(block, cx));
+        }
         cx.notify();
+    }
+
+    /// `← Home`: leaves the document for the library. Until the landing page lands
+    /// (Tasker 20) this opens the instant-search Recent MFRs switcher.
+    pub fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.flush_save_now();
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.open_recent_library();
+    }
+
+    /// Toolbar `Save`: writes the document to the local library immediately.
+    pub fn save_now(&mut self) {
+        self.flush_save_now();
+        self.save_status = Some("Saved".into());
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme = if self.theme.is_dark {
+            Theme::light()
+        } else {
+            Theme::dark()
+        };
     }
 
     pub fn load_template(&mut self, template_id: &str) {
@@ -858,7 +905,9 @@ impl WorkspaceView {
     }
 
     pub fn dismiss_overlay(&mut self) {
-        if self.active_modal.is_some() {
+        if self.kind_menu_open {
+            self.kind_menu_open = false;
+        } else if self.active_modal.is_some() {
             self.active_modal = None;
         } else if self.show_diagnostics {
             self.show_diagnostics = false;
@@ -969,25 +1018,22 @@ impl WorkspaceView {
                 return;
             }
             PaletteAction::TogglePreview => {
-                self.show_preview = !self.show_preview;
+                self.show_fields = !self.show_fields;
                 return;
             }
             PaletteAction::ToggleFocusMode => {
-                if self.sidebar_shown() || self.show_preview {
+                // The paper canvas is always on screen; focus mode just clears side panels.
+                if self.show_sidebar || self.show_fields || self.show_diagnostics {
                     self.show_sidebar = false;
-                    self.show_preview = false;
+                    self.show_fields = false;
+                    self.show_diagnostics = false;
                 } else {
-                    self.show_sidebar = true;
-                    self.show_preview = true;
+                    self.show_fields = true;
                 }
                 return;
             }
             PaletteAction::ToggleTheme => {
-                self.theme = if self.theme.is_dark {
-                    Theme::light()
-                } else {
-                    Theme::dark()
-                };
+                self.toggle_theme();
                 return;
             }
         }
@@ -1046,9 +1092,12 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_diagnostics_action(&mut self, action: DiagnosticsAction) {
+    fn handle_diagnostics_action(&mut self, action: DiagnosticsAction, cx: &mut Context<Self>) {
         match action {
             DiagnosticsAction::JumpToTarget(target) => {
+                if let Some(block) = Block::for_target(&target, &self.document) {
+                    self.focus_editor_field(block, cx);
+                }
                 self.highlighted_target = Some(target);
             }
             DiagnosticsAction::ApplyFix(fix) => {
@@ -1197,138 +1246,285 @@ impl WorkspaceView {
         }
     }
 
-    fn render_topbar(&self, sidebar_shown: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Ultra-thin (36px) document toolbar: navigation + kind, structure inserts, view toggles,
+    /// save, zoom, the AFH 33-337 compliance pill, export/sign, settings, and theme.
+    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let subject = if self.document.subject.trim().is_empty() {
-            "Untitled".to_string()
+        let compact = self.window_w < COMPACT_TOOLBAR_PX;
+        let summary = lint_summary(&self.diagnostics);
+        let lint_color = if summary.errors > 0 {
+            t.error
+        } else if summary.warnings > 0 {
+            t.warning
         } else {
-            self.document.subject.clone()
+            t.success
         };
+        let pill_text = match (summary.is_clean(), compact) {
+            (true, false) => "AFH 33-337 \u{2713}".to_string(),
+            (true, true) => "\u{2713}".to_string(),
+            (false, false) => format!("AFH 33-337 \u{00b7} {}", summary.errors + summary.warnings + summary.infos),
+            (false, true) => format!("{}", summary.errors + summary.warnings + summary.infos),
+        };
+        let pct = self.preview.effective_percent(self.canvas_w);
+        let fit = self.preview.zoom == preview::Zoom::Fit;
+        let label = |full: &'static str, short: &'static str| if compact { short } else { full };
+
         div()
             .flex_none()
-            .h(px(40.0))
+            .h(px(36.0))
             .w_full()
-            .px_2()
+            .px(px(6.0))
             .bg(t.bg_panel)
             .border_b_1()
             .border_color(t.border)
             .flex()
             .items_center()
-            .gap_3()
-            // Left: rail toggle, product name, document kind + subject (truncates first).
+            .gap(px(2.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(
-                        ghost_button("toggle-sidebar", "Sidebar", sidebar_shown, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_sidebar();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(divider(t))
-                    .child(
-                        div()
-                            .flex_none()
-                            .pl_1()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_primary)
-                            .child("MFR Studio"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(t.accent.opacity(0.12))
-                            .text_xs()
-                            .text_color(t.accent)
-                            .child(self.document.kind.display_name()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child(subject),
-                    ),
+                ghost_button("go-home", label("\u{2190} Home", "\u{2190}"), false, t)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go_home(cx);
+                        cx.notify();
+                    })),
             )
-            // Right: library actions, view toggles, export.
             .child(
                 div()
+                    .id("kind-pill")
                     .flex_none()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .ml(px(2.0))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .child(
-                        ghost_button("open-palette-btn", "Commands \u{2318}K", false, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.open_command_palette();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ghost_button("open-templates-btn", "Templates", false, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.open_template_gallery();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ghost_button("toggle-preview", "Preview", self.show_preview, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.show_preview = !this.show_preview;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        ghost_button(
-                            "toggle-theme",
-                            if t.is_dark { "Light" } else { "Dark" },
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.theme = if this.theme.is_dark {
-                                Theme::light()
-                            } else {
-                                Theme::dark()
-                            };
-                            cx.notify();
-                        })),
-                    )
-                    .child(divider(t))
-                    .child(
+                    .gap(px(5.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.accent.opacity(if self.kind_menu_open { 0.7 } else { 0.35 }))
+                    .bg(t.accent.opacity(0.10))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.accent.opacity(0.18)))
+                    .child(kind_short_label(self.document.kind, compact))
+                    .child(div().text_color(t.accent.opacity(0.7)).child("\u{25be}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.kind_menu_open = !this.kind_menu_open;
+                        cx.notify();
+                    })),
+            )
+            .child(div().mx(px(4.0)).child(divider(t)))
+            .child(
+                ghost_button("add-paragraph", label("+ Paragraph", "+ Para"), false, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| c.add_paragraph(false, window, cx));
+                    }),
+                ),
+            )
+            .child(
+                ghost_button("add-subparagraph", label("+ Subparagraph", "+ Sub"), false, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| c.add_paragraph(true, window, cx));
+                    }),
+                ),
+            )
+            .child(
+                ghost_button("signature", label("Signature", "Sig"), false, t).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.canvas.update(cx, |c, cx| c.signature_action(window, cx));
+                    },
+                )),
+            )
+            .child(
+                ghost_button(
+                    "letterhead",
+                    label("Letterhead", "Head"),
+                    self.document.letterhead.mode == LetterheadMode::ComputerGenerated,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.document.letterhead.mode = next_letterhead_mode(&this.document.letterhead.mode);
+                    this.document.updated_at = Utc::now();
+                    this.recompute();
+                    cx.notify();
+                })),
+            )
+            .child(
+                ghost_button("toggle-guides", "Guides", self.preview.show_guides, t).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.preview.show_guides = !this.preview.show_guides;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().flex_1().min_w(px(4.0)))
+            .child(
+                ghost_button("save", "Save", false, t).on_click(cx.listener(|this, _, _, cx| {
+                    this.save_now();
+                    cx.notify();
+                })),
+            )
+            .child(div().mx(px(2.0)).child(divider(t)))
+            .child(
+                ghost_button("zoom-out", "\u{2212}", false, t).on_click(cx.listener(|this, _, _, cx| {
+                    this.preview.zoom_out(this.canvas_w);
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .id("zoom-fit")
+                    .flex_none()
+                    .h(px(24.0))
+                    .w(px(46.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .text_xs()
+                    .text_color(if fit { t.text_primary } else { t.text_muted })
+                    .when(fit, |el| el.bg(t.bg_hover))
+                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    .cursor_pointer()
+                    .child(if fit { "Fit".to_string() } else { format!("{pct}%") })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview.zoom = preview::Zoom::Fit;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                ghost_button("zoom-in", "+", false, t).on_click(cx.listener(|this, _, _, cx| {
+                    this.preview.zoom_in(this.canvas_w);
+                    cx.notify();
+                })),
+            )
+            .child(div().mx(px(2.0)).child(divider(t)))
+            .child(
+                div()
+                    .id("compliance-pill")
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(lint_color.opacity(0.45))
+                    .bg(lint_color.opacity(if self.show_diagnostics { 0.2 } else { 0.08 }))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(lint_color)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(lint_color.opacity(0.2)))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(lint_color))
+                    .child(pill_text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_diagnostics = !this.show_diagnostics;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("open-export")
+                    .flex_none()
+                    .h(px(24.0))
+                    .ml(px(4.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(t.accent)
+                    .text_color(t.on_accent)
+                    .hover(|s| s.opacity(0.88))
+                    .cursor_pointer()
+                    .child(label("Export / Sign", "Export"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
+            )
+            .child(
+                // Settings: the command palette hosts document & app preferences until the
+                // persistent Settings modal (Tasker 25) is wired here.
+                ghost_button("open-settings", "\u{2699}", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.open_command_palette();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ghost_button("toggle-theme", if t.is_dark { "\u{2600}" } else { "\u{263e}" }, false, t)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_theme();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// DocumentKind selector popover under the toolbar pill.
+    fn render_kind_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let current = self.document.kind;
+        div()
+            .id("kind-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.kind_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("kind-menu")
+                    .absolute()
+                    .top(px(38.0))
+                    .left(px(self.kind_menu_left()))
+                    .w(px(250.0))
+                    .p(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(t.bg_elevated)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(DOCUMENT_KINDS.iter().enumerate().map(|(i, &kind)| {
+                        let active = kind == current;
                         div()
-                            .id("open-export")
-                            .flex_none()
-                            .h(px(26.0))
-                            .px_3()
+                            .id(("kind-option", i))
+                            .h(px(28.0))
+                            .px(px(8.0))
                             .flex()
                             .items_center()
-                            .rounded(px(6.0))
+                            .justify_between()
+                            .rounded(px(5.0))
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(t.accent)
-                            .text_color(t.on_accent)
-                            .hover(|s| s.opacity(0.88))
+                            .text_color(if active { t.accent } else { t.text_primary })
+                            .when(active, |el| el.bg(t.accent.opacity(0.1)))
+                            .hover(move |s| s.bg(t.bg_hover))
                             .cursor_pointer()
-                            .child("Export\u{2026}")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
-                    ),
+                            .child(kind.display_name())
+                            .when(active, |el| el.child("\u{2713}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let author = this.default_author().cloned();
+                                this.document.set_document_kind(kind, author.as_ref());
+                                this.document.updated_at = Utc::now();
+                                this.kind_menu_open = false;
+                                this.recompute();
+                                cx.notify();
+                            }))
+                    })),
             )
+    }
+
+    fn kind_menu_left(&self) -> f32 {
+        if self.window_w < COMPACT_TOOLBAR_PX { 34.0 } else { 74.0 }
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1339,7 +1535,7 @@ impl WorkspaceView {
         div()
             .id("workspace-sidebar")
             .flex_none()
-            .w(px(preview::SIDEBAR_W_PX))
+            .w(px(SIDEBAR_W_PX))
             .h_full()
             .min_h_0()
             .bg(t.bg_panel)
@@ -1893,27 +2089,16 @@ impl WorkspaceView {
             )
     }
 
+    /// Minimal 24px status strip: document facts on the left, save/autosave state on the right.
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let summary = lint_summary(&self.diagnostics);
-        let lint_color = if summary.errors > 0 {
-            t.error
-        } else if summary.warnings > 0 {
-            t.warning
-        } else {
-            t.success
-        };
-        let pill_text = if summary.is_clean() {
-            "AFH 33-337 compliant".to_string()
-        } else {
-            format!("AFH 33-337 \u{00b7} {summary}")
-        };
         let pages = self.layout.page_count;
         let sep = move || div().flex_none().text_color(t.text_muted.opacity(0.5)).child("\u{00b7}");
-
+        let editing = self.canvas.read(cx).active_block().map(|b| b.label());
+        let m = self.layout.margins;
         div()
             .flex_none()
-            .h(px(28.0))
+            .h(px(24.0))
             .w_full()
             .px_3()
             .bg(t.bg_panel)
@@ -1923,7 +2108,7 @@ impl WorkspaceView {
             .items_center()
             .justify_between()
             .gap_3()
-            .text_xs()
+            .text_size(px(11.0))
             .text_color(t.text_muted)
             .child(
                 div()
@@ -1934,19 +2119,15 @@ impl WorkspaceView {
                     .gap_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(self.document.kind.display_name())
-                    .child(sep())
                     .child(format!("{} words", self.document.word_count()))
                     .child(sep())
                     .child(format!("{pages} {}", if pages == 1 { "page" } else { "pages" }))
                     .child(sep())
                     .child(format!("Times New Roman {}pt", self.layout.font_size_pt as u32))
-                    .when_some(self.save_status.as_ref(), |el, msg| {
-                        el.child(sep()).child(
-                            div()
-                                .text_color(if self.doc_dirty { t.warning } else { t.text_muted })
-                                .child(msg.clone()),
-                        )
+                    .child(sep())
+                    .child(format!("{:.2}\" margins", m.left_pt / 72.0))
+                    .when_some(editing, |el, label| {
+                        el.child(sep()).child(div().text_color(t.accent).child(format!("Editing {label}")))
                     })
                     .when_some(self.people_status.as_ref(), |el, msg| {
                         el.child(sep()).child(
@@ -1960,42 +2141,60 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .id("statusbar-diagnostics-pill")
                     .flex_none()
-                    .h(px(20.0))
-                    .px_2()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(lint_color.opacity(0.45))
-                    .bg(lint_color.opacity(if self.show_diagnostics { 0.18 } else { 0.08 }))
-                    .cursor_pointer()
-                    .text_color(lint_color)
-                    .hover(move |s| s.bg(lint_color.opacity(0.18)))
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(lint_color))
-                    .child(pill_text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_diagnostics = !this.show_diagnostics;
-                        cx.notify();
-                    })),
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .when_some(self.save_status.as_ref(), |el, msg| {
+                        el.child(
+                            div()
+                                .text_color(if self.doc_dirty { t.warning } else { t.text_muted })
+                                .child(msg.clone()),
+                        )
+                    })
+                    .child(sep())
+                    .child("Local library \u{00b7} autosave on"),
             )
+    }
+}
+
+/// Document kinds offered by the toolbar selector.
+const DOCUMENT_KINDS: [DocumentKind; 6] = [
+    DocumentKind::MfrSeparatePage,
+    DocumentKind::MfrExplanatoryNote,
+    DocumentKind::MfrCompactNote,
+    DocumentKind::OfficialMemo,
+    DocumentKind::InTurnMemo,
+    DocumentKind::IndorsementMemo,
+];
+
+fn kind_short_label(kind: DocumentKind, compact: bool) -> &'static str {
+    match (kind, compact) {
+        (DocumentKind::MfrSeparatePage, _) => "MFR",
+        (DocumentKind::MfrExplanatoryNote, false) => "MFR Note",
+        (DocumentKind::MfrExplanatoryNote, true) => "Note",
+        (DocumentKind::MfrCompactNote, _) => "MR:",
+        (DocumentKind::OfficialMemo, false) => "Official Memo",
+        (DocumentKind::OfficialMemo, true) => "Memo",
+        (DocumentKind::InTurnMemo, _) => "IN TURN",
+        (DocumentKind::IndorsementMemo, false) => "Indorsement",
+        (DocumentKind::IndorsementMemo, true) => "Ind",
     }
 }
 
 /// Small top-bar text button; `active` renders it as a pressed toggle.
 fn ghost_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
-        .h(px(26.0))
-        .px(px(9.0))
+        .h(px(24.0))
+        .px(px(8.0))
         .flex()
         .items_center()
         .rounded(px(6.0))
@@ -2005,7 +2204,7 @@ fn ghost_button(
         .when(active, |el| el.bg(t.bg_hover))
         .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
 }
 
 fn divider(t: Theme) -> gpui::Div {
@@ -2044,7 +2243,7 @@ impl Render for WorkspaceView {
         let t = self.theme;
         let active_modal = self.active_modal;
         self.window_w = f32::from(window.viewport_size().width);
-        let sidebar_shown = self.sidebar_shown();
+        self.canvas_w = self.compute_canvas_width(self.window_w);
 
         div()
             .id("workspace-root")
@@ -2058,12 +2257,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OpenPeopleModal, window, cx| {
                 this.open_people_modal(InsertTarget::Signature, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
-                this.preview.zoom_in(preview::pane_width_px(window, this.show_sidebar));
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.preview.zoom_in(this.canvas_w);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
-                this.preview.zoom_out(preview::pane_width_px(window, this.show_sidebar));
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.preview.zoom_out(this.canvas_w);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
@@ -2096,18 +2295,27 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
-                this.show_preview = !this.show_preview;
+                this.show_fields = !this.show_fields;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                this.dismiss_overlay();
+            .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                let nothing_open = !this.kind_menu_open
+                    && this.active_modal.is_none()
+                    && !this.show_diagnostics;
+                if nothing_open {
+                    // Esc on the paper ends inline editing.
+                    this.canvas.update(cx, |c, cx| c.deactivate(cx));
+                    window.focus(&this.focus_handle, cx);
+                } else {
+                    this.dismiss_overlay();
+                }
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.handle_modal_key_down(event, cx);
             }))
             .text_color(t.text_primary)
-            .child(self.render_topbar(sidebar_shown, cx))
+            .child(self.render_topbar(cx))
             .child(
                 div()
                     .flex_1()
@@ -2115,10 +2323,19 @@ impl Render for WorkspaceView {
                     .w_full()
                     .flex()
                     .overflow_hidden()
-                    .when(sidebar_shown, |el| el.child(self.render_sidebar(cx)))
-                    .child(self.editor.clone())
-                    .when(self.show_preview, |el| {
-                        el.child(preview::render_preview(self, window, cx))
+                    .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
+                    .child(self.canvas.clone())
+                    .when(self.show_fields, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .w(px(FIELD_PANEL_W_PX))
+                                .h_full()
+                                .flex()
+                                .border_l_1()
+                                .border_color(t.border)
+                                .child(self.editor.clone()),
+                        )
                     }),
             )
             .when(self.show_diagnostics, |el| {
@@ -2128,13 +2345,14 @@ impl Render for WorkspaceView {
                     &self.document,
                     t,
                     |this, action, cx| {
-                        this.handle_diagnostics_action(action);
+                        this.handle_diagnostics_action(action, cx);
                         cx.notify();
                     },
                     cx,
                 ))
             })
             .child(self.render_statusbar(cx))
+            .when(self.kind_menu_open, |el| el.child(self.render_kind_menu(cx)))
             .when(active_modal == Some(ActiveModal::CommandPalette), |el| {
                 el.child(render_command_palette(
                     &self.palette_state,

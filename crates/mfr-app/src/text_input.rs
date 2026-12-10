@@ -12,7 +12,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine,
     actions, div, fill, point, prelude::*, px, relative, size,
 };
 
@@ -482,6 +482,19 @@ pub struct InputColors {
     pub selection: Hsla,
 }
 
+impl InputColors {
+    /// Seamless "ink on paper" styling for inline editing directly on the US Letter canvas:
+    /// muted pencil-grey placeholder, a crisp black caret, and a faint accent selection wash.
+    /// The input paints no background or border of its own, so the sheet shows through.
+    pub fn paper(accent: Hsla) -> Self {
+        Self {
+            placeholder: gpui::hsla(0., 0., 0.45, 0.55),
+            cursor: gpui::hsla(0., 0., 0.07, 1.0),
+            selection: accent.opacity(0.24),
+        }
+    }
+}
+
 impl Default for InputColors {
     fn default() -> Self {
         Self {
@@ -564,6 +577,9 @@ pub struct TextInput {
     colors: InputColors,
     last_layout: Option<InputLayout>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Height of the last painted layout; a change re-notifies observers so parents that
+    /// reflow around the input (the paper canvas) can catch up on the next frame.
+    last_height: Option<Pixels>,
     is_selecting: bool,
     /// Preferred x for vertical cursor motion.
     goal_x: Option<Pixels>,
@@ -589,6 +605,7 @@ impl TextInput {
             colors: InputColors::default(),
             last_layout: None,
             last_bounds: None,
+            last_height: None,
             is_selecting: false,
             goal_x: None,
         }
@@ -631,6 +648,18 @@ impl TextInput {
         self.buffer.move_to(offset);
         self.goal_x = None;
         cx.notify();
+    }
+
+    /// Selects the whole content (used when a freshly inserted block holds starter text).
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.buffer.select_all();
+        self.goal_x = None;
+        cx.notify();
+    }
+
+    /// Wrapped content height measured during the last paint (`None` before first paint).
+    pub fn content_height(&self) -> Option<Pixels> {
+        self.last_height
     }
 
     pub fn set_colors(&mut self, colors: InputColors, cx: &mut Context<Self>) {
@@ -1198,8 +1227,7 @@ struct PrepaintState {
 }
 
 /// Display text + runs (placeholder when empty; IME marked range underlined).
-fn display_runs(input: &TextInput, window: &Window) -> (SharedString, Vec<TextRun>, bool) {
-    let style = window.text_style();
+fn display_runs(input: &TextInput, style: &TextStyle) -> (SharedString, Vec<TextRun>, bool) {
     let content = input.buffer.text();
     let (text, color, is_placeholder): (SharedString, Hsla, bool) = if content.is_empty() {
         (input.placeholder.clone(), input.colors.placeholder, true)
@@ -1244,14 +1272,14 @@ fn display_runs(input: &TextInput, window: &Window) -> (SharedString, Vec<TextRu
 
 fn shape(
     window: &Window,
+    style: &TextStyle,
+    line_height: Pixels,
     text: SharedString,
     runs: &[TextRun],
     width: Option<Pixels>,
     is_placeholder: bool,
 ) -> InputLayout {
-    let style = window.text_style();
     let font_size = style.font_size.to_pixels(window.rem_size());
-    let line_height = window.line_height();
     let wrapped = if text.is_empty() {
         Default::default()
     } else {
@@ -1302,6 +1330,10 @@ impl Element for TextElement {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.clone();
+        // The measure closure runs during layout solving, outside this element's inherited
+        // text-style scope, so capture the effective style (font, size, line height) now.
+        let text_style = window.text_style();
+        let line_height = window.line_height();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let layout_id = window.request_measured_layout(style, move |known, available, window, cx| {
@@ -1309,8 +1341,8 @@ impl Element for TextElement {
                 gpui::AvailableSpace::Definite(w) => Some(w),
                 _ => None,
             });
-            let (text, runs, is_placeholder) = display_runs(input.read(cx), window);
-            let layout = shape(window, text, &runs, width, is_placeholder);
+            let (text, runs, is_placeholder) = display_runs(input.read(cx), &text_style);
+            let layout = shape(window, &text_style, line_height, text, &runs, width, is_placeholder);
             size(width.unwrap_or(px(0.)), layout.height())
         });
         (layout_id, ())
@@ -1326,8 +1358,17 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let (text, runs, is_placeholder) = display_runs(input, window);
-        let layout = shape(window, text, &runs, Some(bounds.size.width), is_placeholder);
+        let text_style = window.text_style();
+        let (text, runs, is_placeholder) = display_runs(input, &text_style);
+        let layout = shape(
+            window,
+            &text_style,
+            window.line_height(),
+            text,
+            &runs,
+            Some(bounds.size.width),
+            is_placeholder,
+        );
         let lh = layout.line_height;
         let selection = input.buffer.selection();
         let colors = input.colors;
@@ -1402,10 +1443,16 @@ impl Element for TextElement {
         if focused && let Some(c) = prepaint.cursor.take() {
             window.paint_quad(c);
         }
-        self.input.update(cx, |input, _| {
+        let height = layout.height();
+        let input = self.input.clone();
+        let resized = self.input.update(cx, |input, _| {
             input.last_layout = Some(layout);
             input.last_bounds = Some(bounds);
+            input.last_height.replace(height) != Some(height)
         });
+        if resized {
+            cx.defer(move |cx| input.update(cx, |_, cx| cx.notify()));
+        }
     }
 }
 

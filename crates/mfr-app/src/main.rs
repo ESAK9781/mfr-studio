@@ -1,3 +1,4 @@
+mod canvas;
 mod diagnostics;
 mod editor;
 mod modals;
@@ -76,8 +77,8 @@ fn set_menus(cx: &mut App) {
         Menu::new("View").items([
             MenuItem::action("Command Palette", OpenCommandPalette),
             MenuItem::separator(),
-            MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Toggle Preview", TogglePreview),
+            MenuItem::action("Toggle Library Rail", ToggleSidebar),
+            MenuItem::action("Toggle Field Panel", TogglePreview),
             MenuItem::action("Toggle Diagnostics", ToggleDiagnosticsDrawer),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),

@@ -2,8 +2,9 @@
 //!
 //! `MFR_SCREENSHOT=/path/out.png` renders the live window to a PNG with GPUI's
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
-//! overlay first: `palette`, `templates`, `people`, `export`, `library`,
-//! `diagnostics`, `focus` (no sidebar/preview), `light`, `subject`.
+//! overlay first (comma-separated states combine): `palette`, `templates`, `people`, `export`,
+//! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
+//! `official`, `light`, and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
 //! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.
 //! Runs against an in-memory store, never the user's library.
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
 
-use crate::preview::EditorField;
+use crate::canvas::Block;
 use crate::modals::people::InsertTarget;
 use crate::workspace::WorkspaceView;
 
@@ -37,20 +38,39 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
         }
         cx.background_executor().timer(Duration::from_millis(600)).await;
         let _ = handle.update(cx, |ws, window, cx| {
-            match state.as_str() {
-                "palette" => ws.open_command_palette(),
-                "templates" => ws.open_template_gallery(),
-                "library" => ws.open_recent_library(),
-                "diagnostics" => ws.show_diagnostics = true,
-                "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
-                "export" => ws.open_export(window, cx),
-                "focus" => {
-                    ws.show_sidebar = false;
-                    ws.show_preview = false;
+            // Comma-separated states combine, e.g. `light,paragraph,guides`.
+            for state in state.split(',').map(str::trim) {
+                match state {
+                    "palette" => ws.open_command_palette(),
+                    "templates" => ws.open_template_gallery(),
+                    "library" => ws.open_recent_library(),
+                    "diagnostics" => ws.show_diagnostics = true,
+                    "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
+                    "export" => ws.open_export(window, cx),
+                    "focus" => {
+                        ws.show_sidebar = false;
+                        ws.show_fields = false;
+                    }
+                    "rail" => ws.show_sidebar = true,
+                    "fields" => ws.show_fields = true,
+                    "kind" => ws.kind_menu_open = true,
+                    "guides" => ws.preview.show_guides = true,
+                    "official" => {
+                        ws.document
+                            .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
+                        ws.recompute();
+                    }
+                    "light" => ws.theme = crate::theme::Theme::light(),
+                    "subject" => ws.focus_editor_field(Block::Subject, cx),
+                    "signature" => ws.focus_editor_field(Block::Signature, cx),
+                    "paragraph" => {
+                        if let Some(p) = ws.document.paragraphs.get(1).or(ws.document.paragraphs.first()) {
+                            let block = Block::Paragraph(p.id);
+                            ws.focus_editor_field(block, cx);
+                        }
+                    }
+                    _ => {}
                 }
-                "light" => ws.theme = crate::theme::Theme::light(),
-                "subject" => ws.focus_editor_field(EditorField::Subject, cx),
-                _ => {}
             }
             cx.notify();
             window.refresh();

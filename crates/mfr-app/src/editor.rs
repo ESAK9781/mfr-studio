@@ -18,7 +18,7 @@ use mfr_core::{
 use mfr_lint::DiagnosticTarget;
 use uuid::Uuid;
 
-use crate::preview::EditorField;
+use crate::canvas::Block;
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::Theme;
 use crate::workspace::WorkspaceView;
@@ -155,22 +155,23 @@ impl Field {
         }
     }
 
-    /// Maps a preview click-to-focus request onto a heading/closing field.
-    pub fn for_request(request: EditorField) -> Option<Field> {
+    /// Maps a click-to-focus request (canvas block) onto a heading/closing field.
+    pub fn for_request(request: Block) -> Option<Field> {
         Some(match request {
-            EditorField::Letterhead => Field::DepartmentLine,
-            EditorField::Date => Field::Date,
-            EditorField::MemorandumFor => Field::MemoFor,
-            EditorField::Attention => Field::Attention,
-            EditorField::From => Field::FromOrg,
-            EditorField::Subject => Field::Subject,
-            EditorField::References => Field::References,
-            EditorField::Signature => Field::SigName,
-            EditorField::JuniorSignature => Field::DualName,
-            EditorField::Attachments => Field::Attachments,
-            EditorField::CourtesyCopies => Field::CourtesyCopies,
-            EditorField::Distribution => Field::Distribution,
-            EditorField::Paragraph(_) | EditorField::FileDesignator => return None,
+            Block::Letterhead => Field::DepartmentLine,
+            Block::Date => Field::Date,
+            Block::MemoFor => Field::MemoFor,
+            Block::Attention => Field::Attention,
+            Block::From => Field::FromOrg,
+            Block::Subject => Field::Subject,
+            Block::References => Field::References,
+            Block::Authority => Field::Authority,
+            Block::Signature => Field::SigName,
+            Block::JuniorSignature => Field::DualName,
+            Block::Attachments => Field::Attachments,
+            Block::CourtesyCopies => Field::CourtesyCopies,
+            Block::Distribution => Field::Distribution,
+            Block::Paragraph(_) => return None,
         })
     }
 
@@ -533,7 +534,7 @@ pub struct EditorPane {
     /// Diagnostics-drawer selection mirrored from the workspace on each render.
     highlight: Option<DiagnosticTarget>,
     /// Last preview click-to-focus request already applied.
-    applied_focus_request: Option<EditorField>,
+    applied_focus_request: Option<Block>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1175,13 +1176,15 @@ impl Render for EditorPane {
         // Reflect external document changes (templates, people, modals) into unfocused inputs.
         self.sync_paragraphs(&doc, false, window, cx);
 
-        // Preview click-to-focus (Tasker 12 hook).
+        // Click-to-focus requests (palette, diagnostics) while the field panel is open.
         if focus_request != self.applied_focus_request {
             self.applied_focus_request = focus_request;
             match focus_request {
-                Some(EditorField::Paragraph(index)) => {
-                    let offset = doc.paragraphs.get(index).map_or(0, |p| p.text.len());
-                    self.focus_paragraph(FocusTarget { index, offset }, window, cx);
+                Some(Block::Paragraph(id)) => {
+                    if let Some(index) = doc.paragraphs.iter().position(|p| p.id == id) {
+                        let offset = doc.paragraphs[index].text.len();
+                        self.focus_paragraph(FocusTarget { index, offset }, window, cx);
+                    }
                 }
                 Some(req) => {
                     if let Some(field) = Field::for_request(req) {
@@ -1393,8 +1396,8 @@ mod tests {
         assert!(Field::FromCity.is_highlighted_by(Some(&from)));
         assert!(Field::SigTitle.is_highlighted_by(Some(&DiagnosticTarget::Signature)));
         assert!(!Field::Subject.is_highlighted_by(None));
-        assert_eq!(Field::for_request(EditorField::From), Some(Field::FromOrg));
-        assert_eq!(Field::for_request(EditorField::Paragraph(2)), None);
+        assert_eq!(Field::for_request(Block::From), Some(Field::FromOrg));
+        assert_eq!(Field::for_request(Block::Paragraph(Uuid::nil())), None);
     }
 
     #[test]
