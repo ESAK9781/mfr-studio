@@ -142,7 +142,7 @@ WAVE 1 — INDEPENDENT CORE, LAYOUT, LINT, STORE, EXPORT & SMART CARD CRATES
 WAVE 2 — PRECISION PDF/DOCX EXPORTERS & CMS/PKCS#7 PDF SIGNING (AFTER WAVE 1)
 --------------------------------------------------------------------------------
 
-[ ] TASKER 08 | Wave 2 | Crate: crates/mfr-export/src/pdf.rs
+[x] TASKER 08 | Wave 2 | Crate: crates/mfr-export/src/pdf.rs
     Title: Pixel-Accurate AFH 33-337 PDF Exporter
     Deps:  Tasker 01
     Scope: Create crates/mfr-export/src/pdf.rs and wire ExportFormat::Pdf in src/lib.rs.
@@ -156,7 +156,7 @@ WAVE 2 — PRECISION PDF/DOCX EXPORTERS & CMS/PKCS#7 PDF SIGNING (AFTER WAVE 1)
         at SignatureRect.
       - Unit tests validating PDF structure, page count, and text operators.
 
-[ ] TASKER 09 | Wave 2 | Crate: crates/mfr-export/src/docx.rs
+[x] TASKER 09 | Wave 2 | Crate: crates/mfr-export/src/docx.rs
     Title: Native Word (.docx) Exporter
     Deps:  Tasker 01
     Scope: Create crates/mfr-export/src/docx.rs and wire ExportFormat::Docx in src/lib.rs.
@@ -168,7 +168,7 @@ WAVE 2 — PRECISION PDF/DOCX EXPORTERS & CMS/PKCS#7 PDF SIGNING (AFTER WAVE 1)
         4.5" signature block with keep_next/keep_lines orphan prevention.
       - Unit tests verifying ZIP/.docx validity and word/document.xml structure.
 
-[ ] TASKER 10 | Wave 2 | Crate: crates/mfr-sign/src/pdf_sign.rs
+[x] TASKER 10 | Wave 2 | Crate: crates/mfr-sign/src/pdf_sign.rs
     Title: PDF CMS/PKCS#7 Incremental Digital Signing (CAC / PAdES)
     Deps:  Taskers 06, 08
     Scope: Create crates/mfr-sign/src/pdf_sign.rs and wire sign_pdf_bytes() in src/lib.rs.
