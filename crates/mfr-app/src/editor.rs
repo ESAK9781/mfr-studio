@@ -517,7 +517,8 @@ pub fn append_paragraph(doc: &mut MfrDocument) -> Option<FocusTarget> {
 // GPUI view
 // ---------------------------------------------------------------------------
 
-const LABEL_W: f32 = 118.0;
+/// Widest the editor column grows before centering in the pane.
+const EDITOR_MAX_W: f32 = 720.0;
 const INDENT_PX: f32 = 22.0;
 const MAX_STRUCTURAL_HISTORY: usize = 100;
 
@@ -823,31 +824,29 @@ impl EditorPane {
         };
         div()
             .flex_1()
-            .min_w(px(0.))
-            .px_2()
-            .py(px(3.))
-            .rounded_sm()
-            .bg(if highlighted { t.bg_hover } else { t.bg_app })
+            .w_full()
+            .min_w_0()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(if highlighted { t.warning.opacity(0.08) } else { t.bg_input })
             .border_1()
             .border_color(border)
+            .when(focused, |el| el.bg(t.bg_input))
             .text_sm()
             .text_color(t.text_primary)
+            .cursor_text()
             .child(input.clone())
     }
 
     fn field_row(&self, field: Field, t: Theme, window: &Window, cx: &App) -> Div {
-        div()
-            .flex()
-            .items_start()
-            .gap_3()
-            .child(label_cell(field.label(), t))
-            .child(self.input_box(
+        row(field.label(), t).child(self.input_box(
                 self.field_input(field),
                 field.is_highlighted_by(self.highlight.as_ref()),
-                t,
-                window,
-                cx,
-            ))
+            t,
+            window,
+            cx,
+        ))
     }
 
     fn render_kind_row(&self, doc: &MfrDocument, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -892,7 +891,7 @@ impl EditorPane {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_4()
             .child(mode_row)
             .when(show_lines, |el| {
                 el.child(self.field_row(Field::DepartmentLine, t, window, cx))
@@ -906,51 +905,55 @@ impl EditorPane {
             (DateFormat::MilitaryShort, "15 Oct 26"),
             (DateFormat::Civilian, "October 15, 2026"),
         ];
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(self.field_row(Field::Date, t, window, cx))
-            .child(
-                div()
-                    .pl(px(LABEL_W + 12.))
-                    .child(chips(FORMATS.iter().enumerate().map(|(i, &(fmt, label))| {
-                        chip(("datefmt", i), label, doc.date_format == fmt, t).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.update_doc(cx, |d| d.date_format = fmt);
-                                this.force_sync_fields(cx);
-                            }),
-                        )
-                    }))),
-            )
+        self.field_row(Field::Date, t, window, cx).child(chips(FORMATS.iter().enumerate().map(
+            |(i, &(fmt, label))| {
+                chip(("datefmt", i), label, doc.date_format == fmt, t).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.update_doc(cx, |d| d.date_format = fmt);
+                        this.force_sync_fields(cx);
+                    },
+                ))
+            },
+        )))
     }
 
     fn render_subject(&self, doc: &MfrDocument, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let suggestion = title_case_suggestion(&doc.subject);
-        self.field_row(Field::Subject, t, window, cx)
-            .when_some(suggestion, |el, tc| {
-                el.child(
-                    div()
-                        .id("title-case-fix")
-                        .flex_none()
-                        .mt(px(3.))
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(t.warning)
-                        .text_xs()
-                        .text_color(t.warning)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(t.bg_hover))
-                        .child("Aa Title Case")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let tc = tc.clone();
-                            this.update_doc(cx, |d| d.subject = tc);
-                            this.force_sync_fields(cx);
-                        })),
-                )
-            })
+        let label = label_line(Field::Subject.label(), t).when_some(suggestion, |el, tc| {
+            el.child(
+                div()
+                    .id("title-case-fix")
+                    .flex_none()
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.warning.opacity(0.6))
+                    .bg(t.warning.opacity(0.08))
+                    .text_xs()
+                    .text_color(t.warning)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.warning.opacity(0.18)))
+                    .child("Fix: Title Case")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let tc = tc.clone();
+                        this.update_doc(cx, |d| d.subject = tc);
+                        this.force_sync_fields(cx);
+                    })),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label)
+            .child(self.input_box(
+                self.field_input(Field::Subject),
+                Field::Subject.is_highlighted_by(self.highlight.as_ref()),
+                t,
+                window,
+                cx,
+            ))
     }
 
     fn render_paragraphs(&self, doc: &MfrDocument, t: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -973,8 +976,9 @@ impl EditorPane {
                             .child(
                                 div()
                                     .flex_none()
-                                    .min_w(px(30.))
-                                    .pt(px(4.))
+                                    .w(px(26.))
+                                    .pt(px(7.))
+                                    .text_right()
                                     .text_sm()
                                     .text_color(t.accent)
                                     .when(label.underlined, |el| el.underline())
@@ -999,8 +1003,10 @@ impl EditorPane {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .pt_1()
                     .child(
                         chip("add-paragraph", "+ Paragraph", false, t).on_click(cx.listener(
@@ -1010,7 +1016,7 @@ impl EditorPane {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(t.text_muted)
+                            .text_color(t.text_muted.opacity(0.8))
                             .child("Enter new · Tab indent · ⇧Tab outdent · ⌥↑↓ move · ⌫ merge"),
                     ),
             )
@@ -1059,7 +1065,7 @@ impl EditorPane {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_4()
             .child(row("Signature", t).child(controls))
             .when(has_sig, |el| {
                 el.child(self.field_row(Field::SigName, t, window, cx))
@@ -1075,28 +1081,36 @@ impl EditorPane {
     }
 }
 
-fn label_cell(text: &'static str, t: Theme) -> Div {
+/// Field caption row (label on the left, optional trailing action on the right).
+fn label_line(text: &'static str, t: Theme) -> Div {
     div()
-        .flex_none()
-        .w(px(LABEL_W))
-        .pt(px(5.))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_muted)
-        .child(text)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_muted)
+                .child(text),
+        )
 }
 
+/// A form row: caption stacked above its control(s).
 fn row(label: &'static str, t: Theme) -> Div {
     div()
         .flex()
-        .items_start()
-        .gap_3()
-        .child(label_cell(label, t))
+        .flex_col()
+        .gap(px(6.))
+        .child(label_line(label, t))
 }
 
 fn sub_header(text: &'static str, t: Theme) -> Div {
     div()
-        .pt_1()
+        .pt_2()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.text_muted)
@@ -1105,38 +1119,42 @@ fn sub_header(text: &'static str, t: Theme) -> Div {
 
 fn section(title: &'static str, t: Theme) -> Div {
     div()
-        .p_3()
-        .rounded_md()
+        .px_4()
+        .pt_3()
+        .pb_4()
+        .rounded(px(10.))
         .bg(t.bg_elevated)
         .border_1()
         .border_color(t.border)
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_4()
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_muted)
-                .pb_1()
+                .text_color(t.text_primary)
                 .child(title),
         )
 }
 
 fn chips(items: impl IntoIterator<Item = Stateful<Div>>) -> Div {
-    div().flex().flex_wrap().gap_1().children(items)
+    div().flex().flex_wrap().gap(px(6.)).children(items)
 }
 
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, t: Theme) -> Stateful<Div> {
     div()
         .id(id.into())
-        .px_2()
-        .py(px(2.))
-        .rounded_sm()
+        .h(px(24.))
+        .px(px(9.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
         .border_1()
-        .border_color(if active { t.accent } else { t.border })
-        .bg(if active { t.bg_hover } else { t.bg_app })
+        .border_color(if active { t.accent.opacity(0.7) } else { t.border })
+        .bg(if active { t.accent.opacity(0.12) } else { t.bg_input })
         .text_xs()
+        .whitespace_nowrap()
         .text_color(if active { t.accent } else { t.text_primary })
         .cursor_pointer()
         .hover(move |s| s.bg(t.bg_hover))
@@ -1195,7 +1213,7 @@ impl Render for EditorPane {
 
         let is_mfr = doc.kind.omits_from_line();
 
-        let heading = section("HEADING", t)
+        let heading = section("Heading", t)
             .child(self.render_kind_row(&doc, t, cx))
             .child(self.render_letterhead(&doc, t, window, cx))
             .child(self.render_date(&doc, t, window, cx))
@@ -1209,10 +1227,10 @@ impl Render for EditorPane {
             .child(self.render_subject(&doc, t, window, cx))
             .child(self.field_row(Field::References, t, window, cx));
 
-        let body = section("BODY (AFH 33-337 p. 180 outline)", t)
+        let body = section("Body", t)
             .child(self.render_paragraphs(&doc, t, window, cx));
 
-        let closing = section("CLOSING", t)
+        let closing = section("Closing", t)
             .when(!is_mfr, |el| el.child(self.field_row(Field::Authority, t, window, cx)))
             .child(self.render_signatures(&doc, t, window, cx))
             .child(self.field_row(Field::Attachments, t, window, cx))
@@ -1222,16 +1240,21 @@ impl Render for EditorPane {
         div()
             .id("editor-scroll")
             .flex_1()
-            .min_w(px(360.))
+            .min_w_0()
             .h_full()
+            .min_h_0()
             .bg(t.bg_app)
             .overflow_y_scroll()
             .child(
                 div()
-                    .p_5()
+                    .w_full()
+                    .max_w(px(EDITOR_MAX_W))
+                    .mx_auto()
+                    .px_5()
+                    .py_5()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
                     .child(heading)
                     .child(body)
                     .child(closing),

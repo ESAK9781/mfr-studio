@@ -234,6 +234,10 @@ pub fn sync_from_store(
 pub struct WorkspaceView {
     pub theme: Theme,
     pub show_sidebar: bool,
+    /// User explicitly opened the rail, so it stays visible even on narrow windows.
+    pub sidebar_pinned: bool,
+    /// Last laid-out window width (drives rail auto-collapse).
+    window_w: f32,
     pub show_preview: bool,
     pub show_diagnostics: bool,
     pub document: MfrDocument,
@@ -275,9 +279,13 @@ pub struct WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = LocalStore::open_default()
-            .or_else(|_| LocalStore::open_in_memory())
-            .ok();
+        // Visual-verification runs must never touch the user's real library.
+        let store = if cfg!(feature = "screenshot") {
+            LocalStore::open_in_memory()
+        } else {
+            LocalStore::open_default().or_else(|_| LocalStore::open_in_memory())
+        }
+        .ok();
         let mut cached_people = store
             .as_ref()
             .and_then(|s| s.list_personnel().ok())
@@ -359,6 +367,8 @@ impl WorkspaceView {
         Self {
             theme: Theme::dark(),
             show_sidebar: true,
+            sidebar_pinned: false,
+            window_w: f32::from(window.viewport_size().width),
             show_preview: true,
             show_diagnostics: false,
             document,
@@ -392,6 +402,23 @@ impl WorkspaceView {
             _window_activation_sub: window_activation_sub,
             last_data_version,
             save_status: Some("Saved".into()),
+        }
+    }
+
+    /// Whether the left rail is actually on screen (honors narrow-window auto-collapse).
+    pub fn sidebar_shown(&self) -> bool {
+        preview::sidebar_visible(self.window_w, self.show_sidebar, self.sidebar_pinned)
+    }
+
+    /// Flips what the user actually sees, pinning the rail open when they ask for it on a
+    /// narrow window.
+    pub fn toggle_sidebar(&mut self) {
+        if self.sidebar_shown() {
+            self.show_sidebar = false;
+            self.sidebar_pinned = false;
+        } else {
+            self.show_sidebar = true;
+            self.sidebar_pinned = self.window_w < preview::SIDEBAR_AUTO_HIDE_PX;
         }
     }
 
@@ -938,7 +965,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteAction::ToggleSidebar => {
-                self.show_sidebar = !self.show_sidebar;
+                self.toggle_sidebar();
                 return;
             }
             PaletteAction::TogglePreview => {
@@ -946,7 +973,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteAction::ToggleFocusMode => {
-                if self.show_sidebar || self.show_preview {
+                if self.sidebar_shown() || self.show_preview {
                     self.show_sidebar = false;
                     self.show_preview = false;
                 } else {
@@ -1170,153 +1197,136 @@ impl WorkspaceView {
         }
     }
 
-    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&self, sidebar_shown: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let subject = if self.document.subject.trim().is_empty() {
+            "Untitled".to_string()
+        } else {
+            self.document.subject.clone()
+        };
         div()
+            .flex_none()
             .h(px(40.0))
             .w_full()
-            .px_3()
+            .px_2()
             .bg(t.bg_panel)
             .border_b_1()
             .border_color(t.border)
             .flex()
             .items_center()
-            .justify_between()
+            .gap_3()
+            // Left: rail toggle, product name, document kind + subject (truncates first).
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .overflow_hidden()
                     .child(
-                        div()
-                            .id("toggle-sidebar")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .child(if self.show_sidebar { "Hide Rail" } else { "Show Rail" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_sidebar = !this.show_sidebar;
+                        ghost_button("toggle-sidebar", "Sidebar", sidebar_shown, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_sidebar();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
+                    .child(divider(t))
                     .child(
                         div()
+                            .flex_none()
+                            .pl_1()
                             .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
                             .child("MFR Studio"),
                     )
                     .child(
                         div()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded_sm()
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border)
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.accent.opacity(0.12))
                             .text_xs()
                             .text_color(t.accent)
                             .child(self.document.kind.display_name()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(subject),
                     ),
             )
+            // Right: library actions, view toggles, export.
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
-                        div()
-                            .id("open-templates-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .child("Templates")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_template_gallery();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("open-palette-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .child("Commands (Cmd+K)")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        ghost_button("open-palette-btn", "Commands \u{2318}K", false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.open_command_palette();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        div()
-                            .id("toggle-preview")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .child(if self.show_preview {
-                                "Hide Preview"
-                            } else {
-                                "Show Preview"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        ghost_button("open-templates-btn", "Templates", false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_template_gallery();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ghost_button("toggle-preview", "Preview", self.show_preview, t).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.show_preview = !this.show_preview;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
+                    .child(
+                        ghost_button(
+                            "toggle-theme",
+                            if t.is_dark { "Light" } else { "Dark" },
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.theme = if this.theme.is_dark {
+                                Theme::light()
+                            } else {
+                                Theme::dark()
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .child(divider(t))
                     .child(
                         div()
                             .id("open-export")
+                            .flex_none()
+                            .h(px(26.0))
                             .px_3()
-                            .py_1()
-                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
                             .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .bg(t.accent)
-                            .text_color(t.bg_app)
-                            .hover(|s| s.opacity(0.85))
+                            .text_color(t.on_accent)
+                            .hover(|s| s.opacity(0.88))
                             .cursor_pointer()
-                            .child("Export")
+                            .child("Export\u{2026}")
                             .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-theme")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                            .cursor_pointer()
-                            .child(if t.is_dark { "Light" } else { "Dark" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme = if this.theme.is_dark {
-                                    Theme::light()
-                                } else {
-                                    Theme::dark()
-                                };
-                                cx.notify();
-                            })),
                     ),
             )
     }
@@ -1328,16 +1338,19 @@ impl WorkspaceView {
 
         div()
             .id("workspace-sidebar")
-            .w(px(236.0))
+            .flex_none()
+            .w(px(preview::SIDEBAR_W_PX))
             .h_full()
+            .min_h_0()
             .bg(t.bg_panel)
             .border_r_1()
             .border_color(t.border)
-            .p_3()
+            .px_2()
+            .py_3()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             // Recent MFRs Library section
             .child(
                 div()
@@ -1349,52 +1362,23 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .px_2()
                             .pb_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_muted)
-                                    .child("RECENT MFRS"),
-                            )
+                            .child(rail_heading("Recent", t))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        div()
-                                            .id("sidebar-new-mfr")
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_sm()
-                                            .bg(t.bg_elevated)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_xs()
-                                            .text_color(t.accent)
-                                            .hover(move |s| s.bg(t.bg_hover))
-                                            .cursor_pointer()
-                                            .child("+ New")
+                                        rail_link("sidebar-new-mfr", "+ New", t)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.create_new_document();
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
-                                        div()
-                                            .id("sidebar-search-library")
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_sm()
-                                            .bg(t.bg_elevated)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_xs()
-                                            .text_color(t.text_muted)
-                                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
-                                            .cursor_pointer()
-                                            .child("⌘O")
+                                        rail_link("sidebar-search-library", "Search", t)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.open_recent_library();
                                                 cx.notify();
@@ -1425,19 +1409,21 @@ impl WorkspaceView {
                             doc.formatted_date(),
                             doc.kind.display_name()
                         );
+                        let group = SharedString::from(format!("recent-row-{id}"));
                         div()
                             .id(SharedString::from(format!("recent-doc-{id}")))
+                            .group(group.clone())
+                            .w_full()
+                            .min_w_0()
                             .px_2()
-                            .py(px(4.0))
-                            .rounded_sm()
-                            .bg(if is_active { t.bg_hover } else { t.bg_panel })
-                            .border_l_2()
-                            .border_color(if is_active { t.accent } else { t.bg_panel })
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .when(is_active, |el| el.bg(t.bg_hover))
                             .hover(move |s| s.bg(t.bg_hover))
                             .cursor_pointer()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(1.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_recent_document(id);
                                 cx.notify();
@@ -1451,7 +1437,8 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .overflow_hidden()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_xs()
                                             .font_weight(if is_active {
                                                 FontWeight::SEMIBOLD
@@ -1463,9 +1450,12 @@ impl WorkspaceView {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .items_center()
-                                            .gap_1()
+                                            .gap(px(2.0))
+                                            .invisible()
+                                            .group_hover(group.clone(), |s| s.visible())
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!("dup-doc-{id}")))
@@ -1504,6 +1494,8 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(t.text_muted)
                                     .child(subtitle),
@@ -1520,21 +1512,11 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .px_2()
                             .pb_1()
+                            .child(rail_heading("Templates", t))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.text_muted)
-                                    .child("TEMPLATES"),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-template-gallery")
-                                    .text_xs()
-                                    .text_color(t.accent)
-                                    .cursor_pointer()
-                                    .child("Gallery...")
+                                rail_link("sidebar-template-gallery", "Gallery", t)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_template_gallery();
                                         cx.notify();
@@ -1545,9 +1527,12 @@ impl WorkspaceView {
                         let id = tpl.id.clone();
                         div()
                             .id(gpui::SharedString::from(format!("tpl-{}", tpl.id)))
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .px_2()
-                            .py_1()
-                            .rounded_sm()
+                            .py(px(5.0))
+                            .rounded(px(6.0))
                             .text_xs()
                             .text_color(t.text_primary)
                             .hover(move |s| s.bg(t.bg_hover))
@@ -1569,28 +1554,11 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .px_2()
                             .pb_1()
+                            .child(rail_heading("People", t))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.text_muted)
-                                    .child("CACHED PEOPLE"),
-                            )
-                            .child(
-                                div()
-                                    .id("open-people-modal-btn")
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(t.bg_elevated)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_xs()
-                                    .text_color(t.accent)
-                                    .hover(move |s| s.bg(t.bg_hover))
-                                    .cursor_pointer()
-                                    .child("People ⇧⌘S")
+                                rail_link("open-people-modal-btn", "Manage", t)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_people_modal(InsertTarget::Signature, window, cx);
                                     })),
@@ -1633,9 +1601,12 @@ impl WorkspaceView {
                                 );
                                 div()
                                     .id(gpui::SharedString::from(format!("person-{}", person.id)))
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .px_2()
-                                    .py_1()
-                                    .rounded_sm()
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
                                     .text_xs()
                                     .text_color(t.text_primary)
                                     .hover(move |s| s.bg(t.bg_hover))
@@ -1678,6 +1649,7 @@ impl WorkspaceView {
             .absolute()
             .inset_0()
             .bg(rgba(0x00000088))
+            .occlude()
             .flex()
             .justify_center()
             .items_start()
@@ -1932,13 +1904,16 @@ impl WorkspaceView {
             t.success
         };
         let pill_text = if summary.is_clean() {
-            "AFH 33-337: Compliant".to_string()
+            "AFH 33-337 compliant".to_string()
         } else {
-            format!("AFH 33-337: {summary}")
+            format!("AFH 33-337 \u{00b7} {summary}")
         };
+        let pages = self.layout.page_count;
+        let sep = move || div().flex_none().text_color(t.text_muted.opacity(0.5)).child("\u{00b7}");
 
         div()
-            .h(px(26.0))
+            .flex_none()
+            .h(px(28.0))
             .w_full()
             .px_3()
             .bg(t.bg_panel)
@@ -1947,40 +1922,59 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .text_xs()
             .text_color(t.text_muted)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(format!(
-                        "{} words · {} page(s) · {}pt Times New Roman",
-                        self.document.word_count(),
-                        self.layout.page_count,
-                        self.layout.font_size_pt as u32
-                    ))
+                    .gap_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.document.kind.display_name())
+                    .child(sep())
+                    .child(format!("{} words", self.document.word_count()))
+                    .child(sep())
+                    .child(format!("{pages} {}", if pages == 1 { "page" } else { "pages" }))
+                    .child(sep())
+                    .child(format!("Times New Roman {}pt", self.layout.font_size_pt as u32))
                     .when_some(self.save_status.as_ref(), |el, msg| {
-                        el.child(
+                        el.child(sep()).child(
                             div()
                                 .text_color(if self.doc_dirty { t.warning } else { t.text_muted })
                                 .child(msg.clone()),
                         )
                     })
                     .when_some(self.people_status.as_ref(), |el, msg| {
-                        el.child(div().text_color(t.accent).child(msg.clone()))
+                        el.child(sep()).child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.accent)
+                                .child(msg.clone()),
+                        )
                     }),
             )
             .child(
                 div()
                     .id("statusbar-diagnostics-pill")
+                    .flex_none()
+                    .h(px(20.0))
                     .px_2()
-                    .py(px(1.0))
-                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(lint_color.opacity(0.45))
+                    .bg(lint_color.opacity(if self.show_diagnostics { 0.18 } else { 0.08 }))
                     .cursor_pointer()
                     .text_color(lint_color)
-                    .when(self.show_diagnostics, |el| el.bg(t.bg_hover))
-                    .hover(move |s| s.bg(t.bg_hover))
+                    .hover(move |s| s.bg(lint_color.opacity(0.18)))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(lint_color))
                     .child(pill_text)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_diagnostics = !this.show_diagnostics;
@@ -1988,6 +1982,56 @@ impl WorkspaceView {
                     })),
             )
     }
+}
+
+/// Small top-bar text button; `active` renders it as a pressed toggle.
+fn ghost_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.0))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .text_xs()
+        .whitespace_nowrap()
+        .text_color(if active { t.text_primary } else { t.text_muted })
+        .when(active, |el| el.bg(t.bg_hover))
+        .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+        .cursor_pointer()
+        .child(label)
+}
+
+fn divider(t: Theme) -> gpui::Div {
+    div().flex_none().w(px(1.0)).h(px(16.0)).bg(t.border)
+}
+
+fn rail_heading(label: &'static str, t: Theme) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_muted)
+        .child(label)
+}
+
+fn rail_link(id: &'static str, label: &'static str, t: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .text_xs()
+        .text_color(t.accent)
+        .hover(move |s| s.bg(t.bg_hover))
+        .cursor_pointer()
+        .child(label)
 }
 
 impl Render for WorkspaceView {
@@ -1999,6 +2043,8 @@ impl Render for WorkspaceView {
 
         let t = self.theme;
         let active_modal = self.active_modal;
+        self.window_w = f32::from(window.viewport_size().width);
+        let sidebar_shown = self.sidebar_shown();
 
         div()
             .id("workspace-root")
@@ -2013,11 +2059,11 @@ impl Render for WorkspaceView {
                 this.open_people_modal(InsertTarget::Signature, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
-                this.preview.zoom_in(preview::pane_width_px(window));
+                this.preview.zoom_in(preview::pane_width_px(window, this.show_sidebar));
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
-                this.preview.zoom_out(preview::pane_width_px(window));
+                this.preview.zoom_out(preview::pane_width_px(window, this.show_sidebar));
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
@@ -2046,7 +2092,7 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.show_sidebar = !this.show_sidebar;
+                this.toggle_sidebar();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
@@ -2060,14 +2106,16 @@ impl Render for WorkspaceView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.handle_modal_key_down(event, cx);
             }))
-            .child(self.render_topbar(cx))
+            .text_color(t.text_primary)
+            .child(self.render_topbar(sidebar_shown, cx))
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
                     .flex()
                     .overflow_hidden()
-                    .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
+                    .when(sidebar_shown, |el| el.child(self.render_sidebar(cx)))
                     .child(self.editor.clone())
                     .when(self.show_preview, |el| {
                         el.child(preview::render_preview(self, window, cx))

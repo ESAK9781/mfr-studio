@@ -20,5 +20,10 @@ uuid.workspace = true
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 mfr-sign = { workspace = true, features = ["pkcs11"] }
 
+[features]
+# Dev-only: `MFR_SCREENSHOT=out.png cargo run -p mfr-app --features screenshot`
+# renders the live window to a PNG via GPUI's offscreen renderer and exits.
+screenshot = ["gpui/test-support", "gpui_platform/test-support"]
+
 [dev-dependencies]
 mfr-sign = { workspace = true, features = ["mock"] }

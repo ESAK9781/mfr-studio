@@ -31,4 +31,5 @@ thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 directories = "6"
 gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["runtime_shaders"] }
+# `font-kit` is REQUIRED: without it gpui_platform falls back to NoopTextSystem and renders no text.
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }

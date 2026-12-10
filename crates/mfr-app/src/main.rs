@@ -6,7 +6,13 @@ mod text_input;
 mod theme;
 mod workspace;
 
-use gpui::{App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, prelude::*, px, size};
+#[cfg(feature = "screenshot")]
+mod screenshot;
+
+use gpui::{
+    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, prelude::*, px, size,
+};
 
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
@@ -14,6 +20,8 @@ use crate::workspace::{
     DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenRecentLibrary, OpenTemplateGallery,
     ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
 };
+
+actions!(mfr_app, [Quit]);
 
 /// Platform shortcut modifier: Cmd on macOS, Ctrl elsewhere.
 macro_rules! bind {
@@ -42,6 +50,41 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
         KeyBinding::new(bind!("\\"), TogglePreview, Some("Workspace")),
         KeyBinding::new("escape", DismissOverlay, Some("Workspace")),
+        KeyBinding::new(bind!("q"), Quit, None),
+    ]);
+}
+
+/// Native menu bar: Quit, File, standard Edit items (routed to the focused text field), View.
+fn set_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("MFR Studio").items([MenuItem::action("Quit MFR Studio", Quit)]),
+        Menu::new("File").items([
+            MenuItem::action("New from Template\u{2026}", OpenTemplateGallery),
+            MenuItem::action("Open Recent\u{2026}", OpenRecentLibrary),
+            MenuItem::separator(),
+            MenuItem::action("Export\u{2026}", OpenExport),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", text_input::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", text_input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", text_input::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", text_input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Command Palette", OpenCommandPalette),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Preview", TogglePreview),
+            MenuItem::action("Toggle Diagnostics", ToggleDiagnosticsDrawer),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Fit Page Width", ZoomFit),
+            MenuItem::action("Toggle Margin Guides", ToggleGuides),
+        ]),
     ]);
 }
 
@@ -49,10 +92,28 @@ fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         bind_keys(cx);
         text_input::bind_keys(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        set_menus(cx);
+        // Single-window app: closing the window quits instead of leaving a headless process.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.0), px(520.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("MFR Studio".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                app_id: Some("mil.mfrstudio.app".into()),
                 ..Default::default()
             },
             |window, cx| {
@@ -61,7 +122,10 @@ fn main() {
                 window.focus(&handle, cx);
                 view
             },
-        )
-        .detach();
+        );
+        #[cfg(feature = "screenshot")]
+        screenshot::schedule(window, cx);
+        #[cfg(not(feature = "screenshot"))]
+        window.detach();
     });
 }

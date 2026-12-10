@@ -152,7 +152,8 @@ where
 
     div()
         .id("diagnostics-drawer")
-        .h(px(220.0))
+        .flex_none()
+        .max_h(px(260.0))
         .w_full()
         .bg(theme.bg_panel)
         .border_t_1()
@@ -261,6 +262,7 @@ where
             div()
                 .id("diagnostics-list")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .p_2()
                 .flex()

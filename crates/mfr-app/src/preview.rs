@@ -5,8 +5,8 @@
 //! points scaled to pixels, so preview == print.
 
 use gpui::{
-    Context, ElementId, Hsla, MouseButton, ScrollHandle, SharedString, Window, actions, div,
-    prelude::*, px, relative,
+    BoxShadow, Context, ElementId, Hsla, MouseButton, ScrollHandle, SharedString, Window, actions,
+    div, hsla, point, prelude::*, px,
 };
 use mfr_layout::{
     ElementKind, INCH_PT, LETTER_HEIGHT_PT, LETTER_WIDTH_PT, RenderedDocument, RenderedPage,
@@ -20,15 +20,22 @@ actions!(preview, [ZoomIn, ZoomOut, ZoomFit, ToggleGuides]);
 
 /// Preview pane width as a fraction of the window width (SPEC §6: 45%).
 pub const PANE_WIDTH_FRACTION: f32 = 0.45;
+/// Narrowest / widest the preview pane may get, in pixels.
+const PANE_MIN_PX: f32 = 300.0;
+const PANE_MAX_PX: f32 = 900.0;
+/// Room always reserved for the structured editor next to the preview.
+const EDITOR_MIN_PX: f32 = 380.0;
+/// Width of the collapsible left rail.
+pub const SIDEBAR_W_PX: f32 = 232.0;
+/// Below this window width the left rail auto-collapses so the editor keeps breathing room.
+pub const SIDEBAR_AUTO_HIDE_PX: f32 = 1000.0;
 /// Padding around the sheets inside the pane, in pixels (per side).
-const PANE_PAD_PX: f32 = 20.0;
+const PANE_PAD_PX: f32 = 24.0;
 /// Pixels per typographic point at 100% zoom (CSS inch: 96 px / 72 pt).
 const PX_PER_PT_100: f32 = 96.0 / 72.0;
 /// Percent zoom presets cycled by `Cmd/Ctrl +` / `Cmd/Ctrl -`.
 const ZOOM_STEPS: [u16; 7] = [50, 75, 100, 125, 150, 200, 300];
-/// Presets exposed as toolbar buttons (besides Fit).
-const ZOOM_BUTTONS: [u16; 3] = [75, 100, 125];
-const SHEET_GAP_PX: f32 = 16.0;
+const SHEET_GAP_PX: f32 = 20.0;
 
 /// Zoom level of the preview.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -174,9 +181,23 @@ pub fn next_step(current: u16, up: bool) -> u16 {
     }
 }
 
-/// Pane width in pixels for a given window width.
-pub fn pane_width_px(window: &Window) -> f32 {
-    f32::from(window.viewport_size().width) * PANE_WIDTH_FRACTION
+/// Whether the left rail is actually shown: it auto-collapses on narrow windows unless the user
+/// explicitly pinned it open.
+pub fn sidebar_visible(window_w: f32, requested: bool, pinned: bool) -> bool {
+    requested && (pinned || window_w >= SIDEBAR_AUTO_HIDE_PX)
+}
+
+/// Exact preview pane width for a window width: 45% of the window, clamped so the sheet stays
+/// readable and the structured editor always keeps at least [`EDITOR_MIN_PX`].
+pub fn pane_width_for(window_w: f32, sidebar_shown: bool) -> f32 {
+    let remaining = window_w - if sidebar_shown { SIDEBAR_W_PX } else { 0.0 };
+    let preferred = (window_w * PANE_WIDTH_FRACTION).clamp(PANE_MIN_PX, PANE_MAX_PX);
+    preferred.min(remaining - EDITOR_MIN_PX).max(PANE_MIN_PX * 0.8)
+}
+
+/// Pane width in pixels for the current window and (effective) rail visibility.
+pub fn pane_width_px(window: &Window, sidebar_shown: bool) -> f32 {
+    pane_width_for(f32::from(window.viewport_size().width), sidebar_shown)
 }
 
 /// Paragraph index for each element of a page, given the running label count so far.
@@ -204,7 +225,7 @@ pub fn render_preview(
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     let t = ws.theme;
-    let pane_px = pane_width_px(window);
+    let pane_px = pane_width_px(window, ws.sidebar_shown());
     let state = &ws.preview;
     let s = state.px_per_pt(pane_px);
     let pct = state.effective_percent(pane_px);
@@ -218,30 +239,35 @@ pub fn render_preview(
         sheets.push(render_sheet(ws, rendered, page, &indices, s, cx));
     }
 
+    let fits = state.zoom == Zoom::Fit;
     div()
-        .w(relative(PANE_WIDTH_FRACTION))
-        .min_w(px(280.0))
+        .flex_none()
+        .w(px(pane_px))
         .h_full()
-        .bg(t.bg_panel)
+        .min_h_0()
+        .bg(t.bg_canvas)
         .border_l_1()
         .border_color(t.border)
         .flex()
         .flex_col()
+        .overflow_hidden()
         .child(render_toolbar(ws, pct, cx))
         .child(
             div()
                 .id("preview-scroll")
                 .flex_1()
+                .min_h_0()
                 .w_full()
-                .overflow_scroll()
+                .when(fits, |el| el.overflow_y_scroll())
+                .when(!fits, |el| el.overflow_scroll())
                 .track_scroll(&state.scroll)
                 .child(
                     div()
-                        .mx_auto()
-                        .py(px(PANE_PAD_PX))
-                        .px(px(PANE_PAD_PX))
+                        .min_w_full()
+                        .p(px(PANE_PAD_PX))
                         .flex()
                         .flex_col()
+                        .items_center()
                         .gap(px(SHEET_GAP_PX))
                         .children(sheets),
                 ),
@@ -257,22 +283,27 @@ fn render_toolbar(
     let zoom = ws.preview.zoom;
     let guides = ws.preview.show_guides;
 
-    let chip = move |id: SharedString, label: String, active: bool| {
+    let button = move |id: &'static str, label: SharedString, active: bool| {
         div()
-            .id(ElementId::Name(id))
-            .px_2()
-            .py(px(2.0))
-            .rounded_sm()
+            .id(id)
+            .h(px(22.0))
+            .min_w(px(22.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
             .text_xs()
-            .text_color(if active { t.accent } else { t.text_muted })
-            .when(active, |el| el.bg(t.bg_elevated))
+            .text_color(if active { t.text_primary } else { t.text_muted })
+            .when(active, |el| el.bg(t.bg_hover))
             .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
             .cursor_pointer()
             .child(label)
     };
 
     div()
-        .h(px(32.0))
+        .flex_none()
+        .h(px(34.0))
         .w_full()
         .px_2()
         .bg(t.bg_panel)
@@ -281,54 +312,74 @@ fn render_toolbar(
         .flex()
         .items_center()
         .justify_between()
+        .gap_2()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .child(
-                    chip("zoom-fit".into(), "Fit".into(), zoom == Zoom::Fit).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.preview.zoom = Zoom::Fit;
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .children(ZOOM_BUTTONS.into_iter().map(|p| {
-                    chip(
-                        format!("zoom-{p}").into(),
-                        format!("{p}%"),
-                        zoom == Zoom::Percent(p),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview.zoom = Zoom::Percent(p);
-                        cx.notify();
-                    }))
-                }))
+                .gap(px(2.0))
                 .child(
                     div()
-                        .pl_2()
+                        .pl_1()
+                        .pr_2()
                         .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text_muted)
-                        .child(format!("{pct}%")),
+                        .child("Preview"),
                 )
+                .child(button("zoom-out", "\u{2212}".into(), false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let pane = pane_width_px(window, this.sidebar_shown());
+                        this.preview.zoom_out(pane);
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    button("zoom-100", format!("{pct}%").into(), false)
+                        .w(px(48.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.zoom = Zoom::Percent(100);
+                            cx.notify();
+                        })),
+                )
+                .child(button("zoom-in", "+".into(), false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let pane = pane_width_px(window, this.sidebar_shown());
+                        this.preview.zoom_in(pane);
+                        cx.notify();
+                    },
+                )))
+                .child(button("zoom-fit", "Fit".into(), zoom == Zoom::Fit).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.preview.zoom = Zoom::Fit;
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
                 .when_some(ws.focused_field, |el, f| {
                     el.child(
                         div()
-                            .pl_2()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(t.accent)
-                            .child(format!("→ {}", f.label())),
+                            .child(f.label()),
                     )
-                }),
-        )
-        .child(
-            chip("toggle-guides".into(), "Guides".into(), guides).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.preview.show_guides = !this.preview.show_guides;
-                    cx.notify();
-                },
-            )),
+                })
+                .child(
+                    button("toggle-guides", "Guides".into(), guides).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.preview.show_guides = !this.preview.show_guides;
+                            cx.notify();
+                        },
+                    )),
+                ),
         )
         .into_any_element()
 }
@@ -357,8 +408,22 @@ fn render_sheet(
         .h(h)
         .bg(t.paper_bg)
         .text_color(t.paper_ink)
-        .border_1()
-        .border_color(t.border)
+        .shadow(vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if t.is_dark { 0.45 } else { 0.10 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if t.is_dark { 0.35 } else { 0.08 }),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
         .overflow_hidden();
 
     if let Some(seal) = page.seal {
@@ -536,6 +601,22 @@ mod tests {
         assert_eq!(st.zoom, Zoom::Percent(75));
         st.zoom_out(576.0);
         assert_eq!(st.zoom, Zoom::Percent(50));
+    }
+
+    #[test]
+    fn pane_widths_never_crowd_out_the_editor() {
+        // Standard desktop: 45% of the window, rail shown.
+        assert!((pane_width_for(1280.0, true) - 576.0).abs() < 1e-3);
+        assert!(sidebar_visible(1280.0, true, false));
+        // Narrow window: rail auto-collapses unless pinned; editor keeps its minimum width.
+        assert!(!sidebar_visible(900.0, true, false));
+        assert!(sidebar_visible(900.0, true, true));
+        for (w, rail) in [(760.0, false), (900.0, true), (1100.0, true), (2560.0, true)] {
+            let pane = pane_width_for(w, rail);
+            let editor = w - pane - if rail { SIDEBAR_W_PX } else { 0.0 };
+            assert!((PANE_MIN_PX * 0.8..=PANE_MAX_PX).contains(&pane), "{w}: {pane}");
+            assert!(editor >= EDITOR_MIN_PX - 1.0 || pane <= PANE_MIN_PX * 0.8 + 1e-3, "{w}");
+        }
     }
 
     #[test]

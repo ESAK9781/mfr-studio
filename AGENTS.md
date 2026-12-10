@@ -60,6 +60,8 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 
 ## Platform & GPUI Notes
 
-- The workspace uses `gpui = "0.3"` and `gpui_platform = { version = "0.3", features = ["runtime_shaders"] }` so macOS builds work with CommandLineTools alone (no full Xcode installation required).
+- The workspace uses `gpui = "0.3"` and `gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }` so macOS builds work with CommandLineTools alone (no full Xcode installation required).
+- **Never drop the `font-kit` feature**: without it `gpui_platform` silently falls back to `NoopTextSystem` and the app renders *no text at all*.
+- Visual verification without Screen Recording permission: `MFR_SCREENSHOT=/tmp/out.png cargo run -p mfr-app --features screenshot` renders the live window to a PNG via GPUI's offscreen renderer (see `crates/mfr-app/src/screenshot.rs` for overlay states and simulated clicks/keys/scroll). It uses an in-memory store.
 - Launch the app locally with: `cargo run -p mfr-app`
 - Security for `mfr-sign` & `mfr-mcp`: Smart card PINs must be held in `zeroize::Zeroizing<String>`, wiped immediately after signing, and **never** logged, persisted to disk, or accepted over MCP JSON-RPC.

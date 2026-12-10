@@ -1,0 +1,134 @@
+//! Dev-only visual verification hook (enabled with `--features screenshot`).
+//!
+//! `MFR_SCREENSHOT=/path/out.png` renders the live window to a PNG with GPUI's
+//! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
+//! overlay first: `palette`, `templates`, `people`, `export`, `library`,
+//! `diagnostics`, `focus` (no sidebar/preview), `light`, `subject`.
+//! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
+//! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.
+//! Runs against an in-memory store, never the user's library.
+
+use std::time::Duration;
+
+use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
+
+use crate::preview::EditorField;
+use crate::modals::people::InsertTarget;
+use crate::workspace::WorkspaceView;
+
+pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mut App) {
+    let Ok(path) = std::env::var("MFR_SCREENSHOT") else {
+        window.detach();
+        return;
+    };
+    let state = std::env::var("MFR_SCREENSHOT_STATE").unwrap_or_default();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok(handle) = window.await else {
+            return;
+        };
+        if let Ok(sz) = std::env::var("MFR_SCREENSHOT_SIZE") {
+            let mut it = sz.split('x').filter_map(|v| v.parse::<f32>().ok());
+            if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+                    window.refresh();
+                });
+            }
+        }
+        cx.background_executor().timer(Duration::from_millis(600)).await;
+        let _ = handle.update(cx, |ws, window, cx| {
+            match state.as_str() {
+                "palette" => ws.open_command_palette(),
+                "templates" => ws.open_template_gallery(),
+                "library" => ws.open_recent_library(),
+                "diagnostics" => ws.show_diagnostics = true,
+                "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
+                "export" => ws.open_export(window, cx),
+                "focus" => {
+                    ws.show_sidebar = false;
+                    ws.show_preview = false;
+                }
+                "light" => ws.theme = crate::theme::Theme::light(),
+                "subject" => ws.focus_editor_field(EditorField::Subject, cx),
+                _ => {}
+            }
+            cx.notify();
+            window.refresh();
+        });
+        cx.background_executor().timer(Duration::from_millis(300)).await;
+        if let Ok(click) = std::env::var("MFR_SCREENSHOT_CLICK") {
+            let mut it = click.split(',').filter_map(|v| v.trim().parse::<f32>().ok());
+            if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                let position = gpui::point(gpui::px(x), gpui::px(y));
+                let _ = cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_mouse_move(position, cx);
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                });
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
+        }
+        if let Ok(scroll) = std::env::var("MFR_SCREENSHOT_SCROLL") {
+            // x,y,dy — wheel-scroll the element under (x, y) by dy pixels (negative = down).
+            let v: Vec<f32> = scroll.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if let [x, y, dy] = v[..] {
+                let position = gpui::point(gpui::px(x), gpui::px(y));
+                let _ = cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_mouse_move(position, cx);
+                    window.dispatch_event(
+                        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                            position,
+                            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+                            modifiers: Default::default(),
+                            touch_phase: gpui::TouchPhase::Moved,
+                            source: Default::default(),
+                        }),
+                        cx,
+                    );
+                });
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
+        }
+        if let Ok(keys) = std::env::var("MFR_SCREENSHOT_KEYS") {
+            let keys: Vec<String> = keys.split_whitespace().map(str::to_owned).collect();
+            for key in keys {
+                let Some(ks) = gpui::Keystroke::parse(Box::leak(key.into_boxed_str())).ok() else {
+                    continue;
+                };
+                let _ = cx.update_window(handle.into(), move |_, window, cx| {
+                    window.dispatch_keystroke(ks, cx);
+                });
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+            }
+        }
+        cx.background_executor().timer(Duration::from_millis(700)).await;
+        let _ = handle.update(cx, |_, window, _| match window.render_to_image() {
+            Ok(img) => {
+                if let Err(err) = img.save(&path) {
+                    eprintln!("screenshot save failed: {err}");
+                }
+            }
+            Err(err) => eprintln!("screenshot render failed: {err}"),
+        });
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
