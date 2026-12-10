@@ -11,3 +11,4 @@ mfr-layout.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 uuid.workspace = true
+chrono.workspace = true

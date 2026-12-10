@@ -1,4 +1,4 @@
-use gpui::{Context, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Window, div, prelude::*, px};
 use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates, compute_paragraph_labels,
     instantiate_template,
@@ -7,6 +7,7 @@ use mfr_layout::{LayoutMetrics, compute_layout_metrics};
 use mfr_lint::{Diagnostic, Severity, lint_document};
 use uuid::Uuid;
 
+use crate::editor::EditorPane;
 use crate::theme::Theme;
 
 /// Root minimalist GPUI workspace view.
@@ -18,10 +19,12 @@ pub struct WorkspaceView {
     pub cached_people: Vec<PersonRecord>,
     pub layout: LayoutMetrics,
     pub diagnostics: Vec<Diagnostic>,
+    /// Center structured editor pane (Tasker 11).
+    pub editor: Entity<EditorPane>,
 }
 
 impl WorkspaceView {
-    pub fn new() -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let default_author = PersonRecord {
             id: Uuid::new_v4(),
             first_name: "Bestin".into(),
@@ -49,6 +52,8 @@ impl WorkspaceView {
 
         let layout = compute_layout_metrics(&document);
         let diagnostics = lint_document(&document, &layout);
+        let workspace = cx.weak_entity();
+        let editor = cx.new(|cx| EditorPane::new(workspace, window, cx));
 
         Self {
             theme: Theme::dark(),
@@ -58,6 +63,7 @@ impl WorkspaceView {
             cached_people: vec![default_author],
             layout,
             diagnostics,
+            editor,
         }
     }
 
@@ -261,91 +267,6 @@ impl WorkspaceView {
             )
     }
 
-    fn render_editor(&self) -> impl IntoElement {
-        let t = self.theme;
-        let labels = compute_paragraph_labels(&self.document.paragraphs);
-
-        div()
-            .flex_1()
-            .h_full()
-            .bg(t.bg_app)
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .child("STRUCTURED EDITOR (AFH 33-337)"),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.meta_row("DATE", &self.document.formatted_date()))
-                    .child(self.meta_row("MEMORANDUM FOR", &self.document.memorandum_for.join(", ")))
-                    .child(self.meta_row("SUBJECT", &self.document.subject)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(
-                        self.document
-                            .paragraphs
-                            .iter()
-                            .zip(labels.iter())
-                            .map(|(p, lbl)| {
-                                div()
-                                    .pl(px((p.depth as f32) * 18.0))
-                                    .flex()
-                                    .gap_2()
-                                    .text_sm()
-                                    .text_color(t.text_primary)
-                                    .child(
-                                        div()
-                                            .text_color(t.accent)
-                                            .min_w(px(22.0))
-                                            .child(lbl.text.clone()),
-                                    )
-                                    .child(div().flex_1().child(p.text.clone()))
-                            }),
-                    ),
-            )
-    }
-
-    fn meta_row(&self, label: &str, value: &str) -> impl IntoElement {
-        let t = self.theme;
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .text_xs()
-            .child(
-                div()
-                    .w(px(120.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.text_muted)
-                    .child(label.to_string()),
-            )
-            .child(div().flex_1().text_color(t.text_primary).child(value.to_string()))
-    }
-
     fn render_preview(&self) -> impl IntoElement {
         let t = self.theme;
         let labels = compute_paragraph_labels(&self.document.paragraphs);
@@ -509,7 +430,7 @@ impl Render for WorkspaceView {
                     .flex()
                     .overflow_hidden()
                     .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
-                    .child(self.render_editor())
+                    .child(self.editor.clone())
                     .when(self.show_preview, |el| el.child(self.render_preview())),
             )
             .child(self.render_statusbar())
