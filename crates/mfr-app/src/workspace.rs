@@ -1,4 +1,4 @@
-use gpui::{Context, Window, div, prelude::*, px};
+use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px};
 use mfr_core::{
     Branch, MfrDocument, PersonRecord, Rank, builtin_templates, compute_paragraph_labels,
     instantiate_template,
@@ -7,6 +7,7 @@ use mfr_layout::{LayoutMetrics, compute_layout_metrics};
 use mfr_lint::{Diagnostic, Severity, lint_document};
 use uuid::Uuid;
 
+use crate::modals::export_sign::{ExportModalEvent, ExportSignModal, OpenExport};
 use crate::theme::Theme;
 
 /// Root minimalist GPUI workspace view.
@@ -18,10 +19,13 @@ pub struct WorkspaceView {
     pub cached_people: Vec<PersonRecord>,
     pub layout: LayoutMetrics,
     pub diagnostics: Vec<Diagnostic>,
+    pub focus_handle: FocusHandle,
+    pub export_modal: Option<Entity<ExportSignModal>>,
+    export_subscription: Option<Subscription>,
 }
 
 impl WorkspaceView {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let default_author = PersonRecord {
             id: Uuid::new_v4(),
             first_name: "Bestin".into(),
@@ -58,6 +62,9 @@ impl WorkspaceView {
             cached_people: vec![default_author],
             layout,
             diagnostics,
+            focus_handle: cx.focus_handle(),
+            export_modal: None,
+            export_subscription: None,
         }
     }
 
@@ -73,6 +80,36 @@ impl WorkspaceView {
         }
         self.document = doc;
         self.recompute();
+    }
+
+    /// Opens the Export modal (Cmd/Ctrl+E or the topbar Export button).
+    pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_modal.is_some() {
+            return;
+        }
+        let document = self.document.clone();
+        let theme = self.theme;
+        let modal = cx.new(|cx| ExportSignModal::new(document, theme, cx));
+        self.export_subscription = Some(cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &ExportModalEvent, window, cx| match event {
+                ExportModalEvent::Close => {
+                    this.export_modal = None;
+                    this.export_subscription = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                ExportModalEvent::DocumentChanged(doc) => {
+                    this.document = (**doc).clone();
+                    this.recompute();
+                    cx.notify();
+                }
+            },
+        ));
+        window.focus(&modal.focus_handle(cx), cx);
+        self.export_modal = Some(modal);
+        cx.notify();
     }
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -152,6 +189,21 @@ impl WorkspaceView {
                                 this.show_preview = !this.show_preview;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("open-export")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .bg(t.accent)
+                            .text_color(t.bg_app)
+                            .hover(|s| s.opacity(0.85))
+                            .cursor_pointer()
+                            .child("Export")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
                     )
                     .child(
                         div()
@@ -498,6 +550,10 @@ impl Render for WorkspaceView {
         let t = self.theme;
         div()
             .size_full()
+            .relative()
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenExport, window, cx| this.open_export(window, cx)))
             .bg(t.bg_app)
             .flex()
             .flex_col()
@@ -513,5 +569,6 @@ impl Render for WorkspaceView {
                     .when(self.show_preview, |el| el.child(self.render_preview())),
             )
             .child(self.render_statusbar())
+            .children(self.export_modal.clone())
     }
 }
