@@ -1,4 +1,4 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
 use mfr_core::{
     MfrDocument, PersonRecord, TemplateSpec, builtin_templates, expand_template_variables,
     instantiate_template,
@@ -7,7 +7,7 @@ use mfr_store::CustomTemplate;
 use uuid::Uuid;
 
 use crate::modals::palette::fuzzy_score;
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Which sub-mode of the Template Gallery is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,6 +270,7 @@ pub fn render_template_gallery<V: 'static>(
     let selected = state.selected_index.min(entries.len().saturating_sub(1));
     let is_browse = state.mode == TemplateGalleryMode::Browse;
     let dismiss_cb = on_action.clone();
+    let dismiss_esc = on_action.clone();
     let switch_browse = on_action.clone();
     let switch_save = on_action.clone();
 
@@ -277,7 +278,7 @@ pub fn render_template_gallery<V: 'static>(
         .id("template-gallery-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000088))
+        .bg(theme.backdrop())
         .flex()
         .justify_center()
         .items_start()
@@ -289,11 +290,11 @@ pub fn render_template_gallery<V: 'static>(
             div()
                 .id("template-gallery-dialog")
                 .w(px(640.0))
-                .max_h(px(540.0))
+                .max_h(px(548.0))
                 .bg(theme.bg_elevated)
                 .border_1()
-                .border_color(theme.border)
-                .rounded_md()
+                .border_color(theme.border_strong())
+                .rounded_lg()
                 .shadow_lg()
                 .flex()
                 .flex_col()
@@ -301,14 +302,14 @@ pub fn render_template_gallery<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                // Header + mode tabs
+                // Header + segmented mode switcher
                 .child(
                     div()
                         .px_4()
-                        .py_3()
+                        .py(px(10.0))
                         .bg(theme.bg_panel)
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_subtle())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -326,29 +327,39 @@ pub fn render_template_gallery<V: 'static>(
                                 )
                                 .child(
                                     div()
+                                        .p(px(2.0))
+                                        .rounded_md()
+                                        .bg(theme.bg_input)
+                                        .border_1()
+                                        .border_color(theme.border_subtle())
                                         .flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap(px(2.0))
                                         .child(
                                             div()
                                                 .id("tpl-tab-browse")
-                                                .px_2()
+                                                .px(px(10.0))
                                                 .py(px(3.0))
                                                 .rounded_sm()
                                                 .text_xs()
+                                                .font_weight(if is_browse {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
                                                 .cursor_pointer()
                                                 .bg(if is_browse {
-                                                    theme.bg_hover
+                                                    theme.bg_elevated
                                                 } else {
-                                                    theme.bg_panel
+                                                    theme.bg_input
                                                 })
                                                 .text_color(if is_browse {
                                                     theme.text_primary
                                                 } else {
                                                     theme.text_muted
                                                 })
-                                                .hover(move |s| s.bg(theme.bg_hover))
-                                                .child("Browse Templates")
+                                                .hover(move |s| s.text_color(theme.text_primary))
+                                                .child("Browse")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     switch_browse(
                                                         this,
@@ -362,23 +373,28 @@ pub fn render_template_gallery<V: 'static>(
                                         .child(
                                             div()
                                                 .id("tpl-tab-save")
-                                                .px_2()
+                                                .px(px(10.0))
                                                 .py(px(3.0))
                                                 .rounded_sm()
                                                 .text_xs()
+                                                .font_weight(if !is_browse {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
                                                 .cursor_pointer()
                                                 .bg(if !is_browse {
-                                                    theme.bg_hover
+                                                    theme.bg_elevated
                                                 } else {
-                                                    theme.bg_panel
+                                                    theme.bg_input
                                                 })
                                                 .text_color(if !is_browse {
                                                     theme.accent
                                                 } else {
                                                     theme.text_muted
                                                 })
-                                                .hover(move |s| s.bg(theme.bg_hover))
-                                                .child("+ Save Current as Template")
+                                                .hover(move |s| s.text_color(theme.text_primary))
+                                                .child("+ Save Current")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     switch_save(
                                                         this,
@@ -393,15 +409,13 @@ pub fn render_template_gallery<V: 'static>(
                         )
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .bg(theme.bg_elevated)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child("ESC"),
+                                .id("tpl-esc-btn")
+                                .cursor_pointer()
+                                .hover(move |s| s.opacity(0.8))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    dismiss_esc(this, TemplateGalleryAction::Dismiss, cx);
+                                }))
+                                .child(render_keycap("Esc", theme)),
                         ),
                 )
                 // Body: either Browse list or Save Current form
@@ -410,32 +424,47 @@ pub fn render_template_gallery<V: 'static>(
                     let query_text = if query_empty {
                         "Filter templates by name, type, or purpose...".to_string()
                     } else {
-                        state.query.clone()
+                        format!("{}│", state.query)
                     };
                     let custom_count = custom_templates.len();
                     el.child(
                         div()
                             .px_4()
-                            .py_2()
+                            .py(px(9.0))
                             .border_b_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border_subtle())
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(if query_empty {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .child(query_text),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.accent)
+                                            .child("›"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if query_empty {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(query_text),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_faint())
                                     .child(format!(
                                         "{custom_count} custom · {} built-in",
                                         builtin_templates().len()
@@ -446,16 +475,16 @@ pub fn render_template_gallery<V: 'static>(
                         div()
                             .id("template-gallery-list")
                             .flex_1()
-                            .max_h(px(370.0))
+                            .max_h(px(376.0))
                             .overflow_y_scroll()
-                            .p_2()
+                            .p(px(6.0))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(px(2.0))
                             .when(entries.is_empty(), |list| {
                                 list.child(
                                     div()
-                                        .py_6()
+                                        .py_8()
                                         .flex()
                                         .justify_center()
                                         .text_xs()
@@ -495,8 +524,8 @@ pub fn render_template_gallery<V: 'static>(
                                 div()
                                     .id(SharedString::from(row_id))
                                     .px_3()
-                                    .py_2()
-                                    .rounded_sm()
+                                    .py(px(8.0))
+                                    .rounded_md()
                                     .cursor_pointer()
                                     .bg(if is_selected {
                                         theme.bg_hover
@@ -516,7 +545,7 @@ pub fn render_template_gallery<V: 'static>(
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(px(3.0))
                                             .child(
                                                 div()
                                                     .flex()
@@ -531,13 +560,16 @@ pub fn render_template_gallery<V: 'static>(
                                                     )
                                                     .child(
                                                         div()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
                                                             .rounded_sm()
-                                                            .bg(theme.bg_panel)
-                                                            .border_1()
-                                                            .border_color(theme.border)
-                                                            .text_xs()
+                                                            .bg(if is_custom {
+                                                                theme.success_soft()
+                                                            } else {
+                                                                theme.accent_soft()
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(if is_custom {
                                                                 theme.success
                                                             } else {
@@ -568,12 +600,12 @@ pub fn render_template_gallery<V: 'static>(
                                                     "tpl-delete-{id}"
                                                 )))
                                                 .px_2()
-                                                .py(px(2.0))
+                                                .py(px(3.0))
                                                 .rounded_sm()
                                                 .text_xs()
                                                 .text_color(theme.text_muted)
                                                 .hover(move |s| {
-                                                    s.bg(theme.bg_panel).text_color(theme.error)
+                                                    s.bg(theme.error_soft()).text_color(theme.error)
                                                 })
                                                 .cursor_pointer()
                                                 .child("Delete")
@@ -614,9 +646,13 @@ pub fn render_template_gallery<V: 'static>(
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_muted)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if name_focused {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            })
                                             .child("TEMPLATE NAME"),
                                     )
                                     .child(
@@ -624,8 +660,8 @@ pub fn render_template_gallery<V: 'static>(
                                             .id("tpl-save-name-field")
                                             .px_3()
                                             .py_2()
-                                            .rounded_sm()
-                                            .bg(theme.bg_panel)
+                                            .rounded_md()
+                                            .bg(theme.bg_input)
                                             .border_1()
                                             .border_color(if name_focused {
                                                 theme.accent
@@ -638,9 +674,11 @@ pub fn render_template_gallery<V: 'static>(
                                             } else {
                                                 theme.text_primary
                                             })
-                                            .cursor_pointer()
+                                            .cursor_text()
                                             .child(if name_val.is_empty() {
                                                 "Enter template name...".to_string()
+                                            } else if name_focused {
+                                                format!("{name_val}│")
                                             } else {
                                                 name_val
                                             })
@@ -662,9 +700,13 @@ pub fn render_template_gallery<V: 'static>(
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_muted)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if desc_focused {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            })
                                             .child("DESCRIPTION (OPTIONAL)"),
                                     )
                                     .child(
@@ -672,8 +714,8 @@ pub fn render_template_gallery<V: 'static>(
                                             .id("tpl-save-desc-field")
                                             .px_3()
                                             .py_2()
-                                            .rounded_sm()
-                                            .bg(theme.bg_panel)
+                                            .rounded_md()
+                                            .bg(theme.bg_input)
                                             .border_1()
                                             .border_color(if desc_focused {
                                                 theme.accent
@@ -686,10 +728,12 @@ pub fn render_template_gallery<V: 'static>(
                                             } else {
                                                 theme.text_primary
                                             })
-                                            .cursor_pointer()
+                                            .cursor_text()
                                             .child(if desc_val.is_empty() {
                                                 "Brief summary of when to use this template..."
                                                     .to_string()
+                                            } else if desc_focused {
+                                                format!("{desc_val}│")
                                             } else {
                                                 desc_val
                                             })
@@ -706,11 +750,12 @@ pub fn render_template_gallery<V: 'static>(
                             )
                             .child(
                                 div()
-                                    .p_2()
-                                    .rounded_sm()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
                                     .bg(theme.bg_panel)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(theme.border_subtle())
                                     .text_xs()
                                     .text_color(theme.text_muted)
                                     .child(
@@ -732,11 +777,12 @@ pub fn render_template_gallery<V: 'static>(
                                             .id("tpl-save-submit")
                                             .px_3()
                                             .py(px(6.0))
-                                            .rounded_sm()
+                                            .rounded_md()
                                             .bg(theme.accent)
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.paper_bg)
+                                            .text_color(theme.on_accent)
+                                            .hover(|s| s.opacity(0.9))
                                             .cursor_pointer()
                                             .child("Save Template")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -757,21 +803,31 @@ pub fn render_template_gallery<V: 'static>(
                 .child(
                     div()
                         .px_4()
-                        .py_2()
+                        .py(px(8.0))
                         .bg(theme.bg_panel)
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_subtle())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
-                        .text_color(theme.text_muted)
                         .child(if is_browse {
-                            "Up/Down Navigate  ·  Enter Create  ·  Esc Close"
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(render_footer_hint("↑↓", "Navigate", theme))
+                                .child(render_footer_hint("↵", "Create", theme))
+                                .child(render_footer_hint("Esc", "Close", theme))
                         } else {
-                            "Tab Switch Field  ·  Enter Save  ·  Esc Close"
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(render_footer_hint("Tab", "Switch Field", theme))
+                                .child(render_footer_hint("↵", "Save", theme))
+                                .child(render_footer_hint("Esc", "Close", theme))
                         })
-                        .child("Cmd/Ctrl+N"),
+                        .child(render_keycap(format_shortcut("Cmd/Ctrl+N"), theme)),
                 ),
         )
 }

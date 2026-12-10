@@ -28,37 +28,65 @@ const MINOR_WORDS: &[&str] = &[
     "off", "on", "per", "to", "up", "via", "with", "from", "into", "onto", "over",
 ];
 
-/// Converts a subject string into AFH 33-337 Title Case while preserving ALL-CAPS acronyms.
+/// Converts a subject string into AFH 33-337 Title Case (p. 167): capitalize the first letter
+/// of each word except articles, prepositions and conjunctions.
+///
+/// - The first and last words, the first word after a colon (`(SUSPENSE: ...)`), and the first
+///   word inside parentheses are always capitalized.
+/// - ALL-CAPS acronyms (`USAF`, `PACAF`, `SUSPENSE:`) and intentionally mixed-case words
+///   (`SSgt`, `DoD`, `McDonald`) are preserved verbatim.
+/// - Each part of a hyphenated compound is cased on its own (`Self-Inspection`).
+/// - Leading punctuation is skipped and words starting with a digit (`1st`, `36-2903`) are left
+///   alone, so `(ssgt` never becomes `(ssgt` and `1st` never becomes `1St`.
 pub fn to_title_case(input: &str) -> String {
     let words: Vec<&str> = input.split_whitespace().collect();
     let len = words.len();
+    let mut force_next = false;
     words
         .into_iter()
         .enumerate()
         .map(|(idx, word)| {
-            let is_edge = idx == 0 || idx + 1 == len;
-            // Preserve acronyms like USAF, MFR, AFI, PACAF, SUSPENSE:
-            if word.len() >= 2
-                && word
-                    .chars()
-                    .filter(|c| c.is_alphabetic())
-                    .all(|c| c.is_uppercase())
-                && word.chars().any(|c| c.is_alphabetic())
-            {
-                return word.to_string();
-            }
-            let lower = word.to_lowercase();
-            if !is_edge && MINOR_WORDS.contains(&lower.as_str()) {
-                return lower;
-            }
-            let mut chars = lower.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
+            let force = idx == 0 || idx + 1 == len || force_next || word.starts_with('(');
+            force_next = word.ends_with(':');
+            word.split('-')
+                .enumerate()
+                .map(|(i, seg)| title_case_segment(seg, force && i == 0))
+                .collect::<Vec<_>>()
+                .join("-")
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn title_case_segment(seg: &str, force: bool) -> String {
+    let alpha: Vec<char> = seg.chars().filter(|c| c.is_alphabetic()).collect();
+    if alpha.is_empty() {
+        return seg.to_string();
+    }
+    // Acronyms (2+ letters, all uppercase) and deliberate mixed case (SSgt, DoD) are kept.
+    let all_upper = alpha.len() >= 2 && alpha.iter().all(|c| c.is_uppercase());
+    let mixed = alpha.iter().skip(1).any(|c| c.is_uppercase());
+    if all_upper || mixed {
+        return seg.to_string();
+    }
+    let lower = seg.to_lowercase();
+    let core = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    if !force && MINOR_WORDS.contains(&core) {
+        return lower;
+    }
+    let mut out = String::with_capacity(lower.len());
+    let mut done = false;
+    for c in lower.chars() {
+        if !done && c.is_alphanumeric() {
+            done = true;
+            if c.is_alphabetic() {
+                out.extend(c.to_uppercase());
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Computed label for a paragraph in the AFH 33-337 p. 180 7-level hierarchy.
@@ -169,13 +197,38 @@ mod tests {
             Paragraph::new(5, "Sub a"),
             Paragraph::new(6, "Sub [1]"),
             Paragraph::new(1, "Sub b"),
+            Paragraph::new(0, "Two"),
         ];
         let labels = compute_paragraph_labels(&paras);
         let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(texts, vec!["1.", "a.", "(1)", "(a)", "1", "a", "[1]", "b."]);
+        assert_eq!(texts, vec!["1.", "a.", "(1)", "(a)", "1", "a", "[1]", "b.", "2."]);
         assert!(labels[4].underlined);
         assert!(labels[5].underlined);
         assert!(!labels[6].underlined);
+    }
+
+    #[test]
+    fn title_case_matches_tongue_and_quill_examples() {
+        // AFH 33-337 p. 167 examples must be left unchanged.
+        for subject in [
+            "Official Memorandum Format Standards",
+            "Letter of Appreciation (SSgt Angela Harkins)",
+            "Self-Inspection Checklist Completion (SUSPENSE: 23 September 2014)",
+            "PACAF Work Center Standard (PACAF Memo, Same Subject, 6 June 2012)",
+            "DoD Guidance for the 1st Quarter",
+        ] {
+            assert_eq!(to_title_case(subject), subject);
+        }
+        assert_eq!(
+            to_title_case("letter of appreciation (ssgt angela harkins)"),
+            "Letter of Appreciation (Ssgt Angela Harkins)"
+        );
+        assert_eq!(to_title_case("self-inspection results"), "Self-Inspection Results");
+        assert_eq!(
+            to_title_case("training due (suspense: 1 june 2026)"),
+            "Training Due (Suspense: 1 June 2026)"
+        );
+        assert_eq!(to_title_case("plan for the 2d quarter"), "Plan for the 2d Quarter");
     }
 
     #[test]

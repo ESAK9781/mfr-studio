@@ -249,7 +249,8 @@ fn indorsement_p182_renders_ordinal_blocks_in_every_format() {
     assert_eq!(doc.kind, DocumentKind::IndorsementMemo);
     assert_eq!(doc.indorsements.len(), 2);
     assert_eq!(doc.indorsements[0].ordinal_label(), "1st Ind");
-    assert_eq!(doc.indorsements[1].ordinal_label(), "2nd Ind");
+    // AFH 33-337 p. 182 uses military ordinals: `2d Ind`, `3d Ind`.
+    assert_eq!(doc.indorsements[1].ordinal_label(), "2d Ind");
     let ex = export_and_validate("indorsement", &doc, layout_document(&doc).pages.len());
     for text in [&ex.plaintext, &ex.markdown, &ex.docx_xml] {
         assert!(text.contains("1st Ind"), "{text}");

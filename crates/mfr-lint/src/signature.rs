@@ -1,19 +1,27 @@
 //! Closing / signature block rules: `TNQ-SIG-001` .. `TNQ-SIG-005`.
 
-use mfr_core::{DateFormat, MfrDocument, SignatureBlock};
+use mfr_core::{DateFormat, DocumentKind, MfrDocument, SignatureBlock};
 use mfr_layout::LayoutMetrics;
 
 use crate::util::contains_phrase;
 use crate::{Diagnostic, DiagnosticTarget, FixAction, Severity};
 
 /// Academic/legal degrees AFH 33-337 keeps out of signature blocks (compared without dots).
-const DEGREES: &[&str] = &["phd", "jd", "mba", "edd", "dba"];
+const DEGREES: &[&str] = &[
+    "phd", "jd", "mba", "edd", "dba", "llm", "psyd", "dsc", "esq", "md", "dds",
+];
 
 /// Maximum number of lines in a signature block.
 const MAX_SIGNATURE_LINES: usize = 3;
 
 pub(crate) fn check(doc: &MfrDocument, metrics: &LayoutMetrics, out: &mut Vec<Diagnostic>) {
     for sig in [&doc.signature, &doc.dual_signature_left].into_iter().flatten() {
+        check_block(sig, out);
+        if doc.kind == DocumentKind::MfrSeparatePage {
+            check_mfr_two_line_block(sig, out);
+        }
+    }
+    for sig in doc.indorsements.iter().filter_map(|i| i.signature.as_ref()) {
         check_block(sig, out);
     }
 
@@ -116,6 +124,25 @@ fn check_block(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
             "AFH 33-337, p. 170",
             Some(FixAction::StripSignatureDegrees),
         );
+    }
+}
+
+/// The Separate-Page MFR uses a *modified* 2-line signature block: `NAME` and `ORG/SYMBOL`
+/// (AFH 33-337 p. 188), never a third organization line.
+fn check_mfr_two_line_block(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
+    if sig
+        .organization_line
+        .as_deref()
+        .is_some_and(|l| !l.trim().is_empty())
+    {
+        out.push(Diagnostic::new(
+            "TNQ-SIG-004",
+            Severity::Warning,
+            "A Memorandum for Record uses the modified 2-line signature block (NAME and ORG/SYMBOL); remove the third line.",
+            "AFH 33-337, p. 188",
+            DiagnosticTarget::Signature,
+            None,
+        ));
     }
 }
 
@@ -346,6 +373,7 @@ mod tests {
     #[test]
     fn sig_004_more_than_three_lines() {
         let mut doc = doc_with_sig("JANE DOE, Maj, USAF", "Chief");
+        doc.kind = DocumentKind::OfficialMemo;
         doc.signature.as_mut().unwrap().organization_line = Some("20th Fighter Wing".into());
         assert!(!has(&doc, "TNQ-SIG-004"));
         doc.signature.as_mut().unwrap().organization_line = Some("20th Fighter Wing\nShaw AFB SC".into());
@@ -353,6 +381,28 @@ mod tests {
         let hit = d.iter().find(|d| d.rule_id == "TNQ-SIG-004").unwrap();
         assert_eq!(hit.severity, Severity::Warning);
         assert!(hit.fix.is_none());
+    }
+
+    #[test]
+    fn sig_004_mfr_block_is_two_lines_only() {
+        let mut doc = doc_with_sig("BESTIN D. BLUE", "ACSC/CCS");
+        assert!(!has(&doc, "TNQ-SIG-004"));
+        doc.signature.as_mut().unwrap().organization_line = Some("Air Command and Staff College".into());
+        assert!(has(&doc, "TNQ-SIG-004"));
+        // The same 3-line block is fine on an Official Memorandum.
+        doc.kind = DocumentKind::OfficialMemo;
+        assert!(!has(&doc, "TNQ-SIG-004"));
+    }
+
+    #[test]
+    fn sig_rules_cover_indorsement_signatures_and_more_degrees() {
+        let mut doc = doc_with_sig("JANE DOE, Lt Col, USAF", "Chief");
+        doc.kind = DocumentKind::OfficialMemo;
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.signature = Some(sig("PAT Q. MORGAN, Col, USAF", "Commander"));
+        assert!(has(&doc, "TNQ-SIG-001"));
+        assert!(has(&doc_with_sig("JANE DOE, Maj, USAF, LLM", "Chief"), "TNQ-SIG-004"));
+        assert!(has(&doc_with_sig("JANE DOE, Esq.", "Chief"), "TNQ-SIG-004"));
     }
 
     #[test]

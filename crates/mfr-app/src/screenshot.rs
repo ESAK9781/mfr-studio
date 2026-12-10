@@ -2,7 +2,7 @@
 //!
 //! `MFR_SCREENSHOT=/path/out.png` renders the live window to a PNG with GPUI's
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
-//! overlay first (comma-separated states combine): `palette`, `templates`, `people`, `export`,
+//! overlay first (comma-separated states combine): `landing`, `doc`, `palette`, `templates`, `people`, `export`,
 //! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
 //! `official`, `light`, and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
@@ -15,7 +15,8 @@ use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
 
 use crate::canvas::Block;
 use crate::modals::people::InsertTarget;
-use crate::workspace::WorkspaceView;
+use crate::modals::settings::SettingsTab;
+use crate::workspace::{WorkspaceScreen, WorkspaceView};
 
 pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mut App) {
     let Ok(path) = std::env::var("MFR_SCREENSHOT") else {
@@ -38,14 +39,29 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
         }
         cx.background_executor().timer(Duration::from_millis(600)).await;
         let _ = handle.update(cx, |ws, window, cx| {
-            // Comma-separated states combine, e.g. `light,paragraph,guides`.
-            for state in state.split(',').map(str::trim) {
+            // Comma-separated states combine, e.g. `light,paragraph,guides`. Any state other
+            // than the landing/theme ones opens the Document screen first.
+            for state in state.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches!(state, "landing" | "landing_light" | "light") {
+                    ws.screen = WorkspaceScreen::Document;
+                }
                 match state {
+                    "landing" => ws.screen = WorkspaceScreen::Landing,
+                    "landing_light" | "light" | "document_light" => {
+                        ws.theme = crate::theme::Theme::light();
+                    }
                     "palette" => ws.open_command_palette(),
                     "templates" => ws.open_template_gallery(),
                     "library" => ws.open_recent_library(),
                     "diagnostics" => ws.show_diagnostics = true,
                     "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
+                    "settings" => ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx),
+                    "settings-people" => ws.open_settings_tab(SettingsTab::People, window, cx),
+                    "settings-mcp" => ws.open_settings_tab(SettingsTab::McpFiles, window, cx),
+                    "settings-light" => {
+                        ws.set_dark_mode(false);
+                        ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
+                    }
                     "export" => ws.open_export(window, cx),
                     "focus" => {
                         ws.show_sidebar = false;
@@ -60,11 +76,11 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                             .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
                         ws.recompute();
                     }
-                    "light" => ws.theme = crate::theme::Theme::light(),
                     "subject" => ws.focus_editor_field(Block::Subject, cx),
                     "signature" => ws.focus_editor_field(Block::Signature, cx),
                     "paragraph" => {
-                        if let Some(p) = ws.document.paragraphs.get(1).or(ws.document.paragraphs.first()) {
+                        let doc = &ws.document;
+                        if let Some(p) = doc.paragraphs.get(1).or(doc.paragraphs.first()) {
                             let block = Block::Paragraph(p.id);
                             ws.focus_editor_field(block, cx);
                         }

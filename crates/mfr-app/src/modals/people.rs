@@ -11,7 +11,7 @@
 use chrono::{DateTime, Utc};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px, rgba,
+    SharedString, Window, div, prelude::*, px,
 };
 use mfr_core::{
     Branch, CourtesyCopyItem, MfrDocument, OriginAddress, Paragraph, PersonRecord, Rank,
@@ -21,7 +21,7 @@ use mfr_sign::{SigningCertificate, default_provider, parse_dod_cn};
 use mfr_store::frecency_score;
 use uuid::Uuid;
 
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Where in the active [`MfrDocument`] a selected person will be inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1165,9 +1165,10 @@ impl PeopleModal {
 
         div()
             .px_4()
-            .py_3()
+            .py(px(10.0))
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border)
+            .border_color(t.border_subtle())
             .flex()
             .items_center()
             .justify_between()
@@ -1182,20 +1183,20 @@ impl PeopleModal {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
                             .child(if in_edit {
-                                "Personnel Directory · Add / Edit Person"
+                                "Personnel · Add / Edit"
                             } else {
-                                "Personnel Directory & Quick Picker"
+                                "Personnel Directory"
                             }),
                     )
                     .child(
                         div()
                             .px(px(6.0))
-                            .py(px(1.0))
+                            .py(px(1.5))
                             .rounded_sm()
-                            .bg(t.bg_elevated)
+                            .bg(t.bg_input)
                             .border_1()
-                            .border_color(t.border)
-                            .text_xs()
+                            .border_color(t.border_subtle())
+                            .text_size(px(10.5))
                             .text_color(t.text_muted)
                             .child(format!("{} cached", self.people.len())),
                     ),
@@ -1212,16 +1213,17 @@ impl PeopleModal {
                                 div()
                                     .id("people-save-sig-pill")
                                     .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(t.bg_elevated)
+                                    .py(px(4.0))
+                                    .rounded_md()
+                                    .bg(t.accent_soft())
                                     .border_1()
-                                    .border_color(t.accent)
+                                    .border_color(t.accent_border())
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.accent)
-                                    .hover(move |s| s.bg(t.bg_hover))
+                                    .hover(|s| s.opacity(0.88))
                                     .cursor_pointer()
-                                    .child("+ Save Signature to People")
+                                    .child("+ Save Signature")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.mode = ModalMode::EditForm(Box::new(sig_draft.clone()));
                                         this.active_field = FormField::FirstName;
@@ -1238,9 +1240,9 @@ impl PeopleModal {
                     .child(
                         div()
                             .id("people-import-cac")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_md()
                             .bg(t.bg_elevated)
                             .border_1()
                             .border_color(t.border)
@@ -1249,9 +1251,9 @@ impl PeopleModal {
                             .hover(move |s| s.bg(t.bg_hover))
                             .cursor_pointer()
                             .child(if self.cac_loading {
-                                "Reading CAC..."
+                                "Reading CAC…"
                             } else {
-                                "Import from CAC"
+                                "Import CAC"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_import_from_cac(cx);
@@ -1261,13 +1263,14 @@ impl PeopleModal {
                         el.child(
                             div()
                                 .id("people-add-new")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded_md()
                                 .bg(t.accent)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(gpui::rgb(0x0b1120))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.on_accent)
+                                .hover(|s| s.opacity(0.9))
                                 .cursor_pointer()
                                 .child("+ Add Person")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1278,17 +1281,12 @@ impl PeopleModal {
                     .child(
                         div()
                             .id("people-close-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                             .cursor_pointer()
-                            .child("✕")
+                            .hover(|s| s.opacity(0.8))
                             .on_click(cx.listener(|_this, _, _, cx| {
                                 cx.emit(PeopleModalEvent::Close);
-                            })),
+                            }))
+                            .child(render_keycap("Esc", t)),
                     ),
             )
     }
@@ -1296,16 +1294,16 @@ impl PeopleModal {
     fn render_status_banner(&self) -> impl IntoElement {
         let t = self.theme;
         div().when_some(self.status.as_ref(), |el, (msg, kind)| {
-            let color = match kind {
-                StatusKind::Info => t.accent,
-                StatusKind::Success => t.success,
-                StatusKind::Error => t.error,
+            let (bg, color) = match kind {
+                StatusKind::Info => (t.accent_soft(), t.accent),
+                StatusKind::Success => (t.success_soft(), t.success),
+                StatusKind::Error => (t.error_soft(), t.error),
             };
             el.px_4()
                 .py(px(6.0))
-                .bg(t.bg_elevated)
+                .bg(bg)
                 .border_b_1()
-                .border_color(t.border)
+                .border_color(t.border_subtle())
                 .text_xs()
                 .text_color(color)
                 .child(msg.clone())
@@ -1328,44 +1326,62 @@ impl PeopleModal {
             .flex_col()
             .overflow_hidden()
             .child(
-                // Search input bar
+                // Search input bar + target slot selector
                 div()
                     .px_4()
                     .py_3()
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.border_subtle())
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(10.0))
                     .child(
                         div()
                             .px_3()
-                            .py_2()
+                            .py(px(8.0))
                             .rounded_md()
-                            .bg(t.bg_app)
+                            .bg(t.bg_input)
                             .border_1()
-                            .border_color(t.accent)
+                            .border_color(t.border)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_sm()
-                            .child(if self.query.is_empty() {
+                            .gap_2()
+                            .child(
                                 div()
-                                    .text_color(t.text_muted)
-                                    .child("Type name, rank, or office symbol (e.g. \"blu\", \"col\", \"79 fs\")...")
-                            } else {
-                                div()
-                                    .text_color(t.text_primary)
-                                    .child(format!("{}│", self.query))
-                            })
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.accent)
+                                            .child("›"),
+                                    )
+                                    .child(if self.query.is_empty() {
+                                        div()
+                                            .text_sm()
+                                            .text_color(t.text_muted)
+                                            .child("Type name, rank, or office symbol (e.g. \"blu\", \"col\", \"79 fs\")...")
+                                    } else {
+                                        div()
+                                            .text_sm()
+                                            .text_color(t.text_primary)
+                                            .child(format!("{}│", self.query))
+                                    }),
+                            )
                             .when(!self.query.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .id("people-clear-query")
-                                        .px_1()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded_sm()
                                         .text_xs()
                                         .text_color(t.text_muted)
-                                        .hover(move |s| s.text_color(t.text_primary))
+                                        .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                                         .cursor_pointer()
                                         .child("Clear")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1381,30 +1397,46 @@ impl PeopleModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(5.0))
                             .flex_wrap()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_faint())
                                     .pr_1()
-                                    .child("Insert into:"),
+                                    .child("Insert into"),
                             )
                             .children(InsertTarget::ALL.iter().copied().map(|target| {
                                 let is_active = self.target == target;
                                 div()
                                     .id(SharedString::from(format!("target-{target:?}")))
-                                    .px_2()
+                                    .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(if is_active { t.accent } else { t.border })
-                                    .bg(if is_active { t.bg_hover } else { t.bg_elevated })
+                                    .border_color(if is_active {
+                                        t.accent_border()
+                                    } else {
+                                        t.border_subtle()
+                                    })
+                                    .bg(if is_active { t.accent_soft() } else { t.bg_panel })
                                     .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(if is_active {
                                         t.accent
                                     } else {
                                         t.text_muted
+                                    })
+                                    .hover(move |s| {
+                                        if is_active {
+                                            s
+                                        } else {
+                                            s.bg(t.bg_hover).text_color(t.text_primary)
+                                        }
                                     })
                                     .cursor_pointer()
                                     .child(target.label())
@@ -1421,18 +1453,18 @@ impl PeopleModal {
                     .id("people-picker-list")
                     .flex_1()
                     .overflow_y_scroll()
-                    .p_2()
+                    .p(px(6.0))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(3.0))
                     .when(is_empty, |el| {
                         el.child(
                             div()
-                                .p_6()
+                                .p_8()
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap_2()
+                                .gap_3()
                                 .text_xs()
                                 .text_color(t.text_muted)
                                 .child("No cached people match your search.")
@@ -1440,12 +1472,14 @@ impl PeopleModal {
                                     div()
                                         .id("people-empty-add")
                                         .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(t.bg_elevated)
+                                        .py(px(5.0))
+                                        .rounded_md()
+                                        .bg(t.accent_soft())
                                         .border_1()
-                                        .border_color(t.border)
+                                        .border_color(t.accent_border())
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.accent)
+                                        .hover(|s| s.opacity(0.88))
                                         .cursor_pointer()
                                         .child("+ Create New Person")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1460,17 +1494,34 @@ impl PeopleModal {
                 // Keyboard hint footer
                 div()
                     .px_4()
-                    .py_2()
+                    .py(px(8.0))
                     .border_t_1()
-                    .border_color(t.border)
-                    .bg(t.bg_elevated)
+                    .border_color(t.border_subtle())
+                    .bg(t.bg_panel)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_xs()
-                    .text_color(t.text_muted)
-                    .child("↑↓ Navigate · Enter Insert · Tab Switch Target · Esc Close")
-                    .child(format!("Target: {}", self.target.label())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(render_footer_hint("↑↓", "Navigate", t))
+                            .child(render_footer_hint("↵", "Insert", t))
+                            .child(render_footer_hint("Tab", "Target", t))
+                            .child(render_footer_hint("Esc", "Close", t)),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_sm()
+                            .bg(t.accent_soft())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.accent)
+                            .child(format!("Target: {}", self.target.label())),
+                    ),
             )
     }
 
@@ -1503,11 +1554,15 @@ impl PeopleModal {
         div()
             .id(SharedString::from(format!("people-row-{}", person.id)))
             .px_3()
-            .py_2()
+            .py(px(9.0))
             .rounded_md()
-            .bg(if is_selected { t.bg_hover } else { t.bg_panel })
+            .bg(if is_selected { t.bg_hover } else { t.bg_elevated })
             .border_1()
-            .border_color(if is_selected { t.accent } else { t.border })
+            .border_color(if is_selected {
+                t.border_strong()
+            } else {
+                t.border_subtle()
+            })
             .hover(move |s| s.bg(t.bg_hover))
             .flex()
             .items_center()
@@ -1526,7 +1581,7 @@ impl PeopleModal {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         div()
                             .flex()
@@ -1535,7 +1590,7 @@ impl PeopleModal {
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
                                     .child(format!(
                                         "{}, {}",
@@ -1546,13 +1601,12 @@ impl PeopleModal {
                             .when(is_default, |el| {
                                 el.child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
                                         .rounded_sm()
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(t.success)
-                                        .text_xs()
+                                        .bg(t.success_soft())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.success)
                                         .child("Default Author"),
                                 )
@@ -1564,7 +1618,7 @@ impl PeopleModal {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(!is_default, |el| {
                         el.child(
@@ -1573,12 +1627,16 @@ impl PeopleModal {
                                 .px_2()
                                 .py(px(3.0))
                                 .rounded_sm()
-                                .bg(t.bg_elevated)
+                                .bg(t.bg_panel)
                                 .border_1()
-                                .border_color(t.border)
+                                .border_color(t.border_subtle())
                                 .text_xs()
                                 .text_color(t.text_muted)
-                                .hover(move |s| s.text_color(t.success).border_color(t.success))
+                                .hover(move |s| {
+                                    s.bg(t.success_soft())
+                                        .text_color(t.success)
+                                        .border_color(t.success_border())
+                                })
                                 .cursor_pointer()
                                 .child("Set Default")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1597,12 +1655,12 @@ impl PeopleModal {
                             .px_2()
                             .py(px(3.0))
                             .rounded_sm()
-                            .bg(t.bg_elevated)
+                            .bg(t.bg_panel)
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.border_subtle())
                             .text_xs()
                             .text_color(t.text_muted)
-                            .hover(move |s| s.text_color(t.text_primary))
+                            .hover(move |s| s.text_color(t.text_primary).border_color(t.border))
                             .cursor_pointer()
                             .child("Edit")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1615,12 +1673,16 @@ impl PeopleModal {
                             .px_2()
                             .py(px(3.0))
                             .rounded_sm()
-                            .bg(t.bg_elevated)
+                            .bg(t.bg_panel)
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.border_subtle())
                             .text_xs()
-                            .text_color(t.error)
-                            .hover(move |s| s.border_color(t.error))
+                            .text_color(t.text_muted)
+                            .hover(move |s| {
+                                s.bg(t.error_soft())
+                                    .text_color(t.error)
+                                    .border_color(t.error_border())
+                            })
                             .cursor_pointer()
                             .child("Del")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1697,9 +1759,9 @@ impl PeopleModal {
                                             .items_center()
                                             .justify_between()
                                             .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(t.bg_app)
+                                            .py(px(5.0))
+                                            .rounded_md()
+                                            .bg(t.bg_input)
                                             .border_1()
                                             .border_color(t.border)
                                             .text_xs()
@@ -1757,9 +1819,9 @@ impl PeopleModal {
                                             .items_center()
                                             .justify_between()
                                             .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(t.bg_app)
+                                            .py(px(5.0))
+                                            .rounded_md()
+                                            .bg(t.bg_input)
                                             .border_1()
                                             .border_color(t.border)
                                             .text_xs()
@@ -1809,15 +1871,15 @@ impl PeopleModal {
                                     .id("toggle-default-author")
                                     .px_3()
                                     .py(px(6.0))
-                                    .rounded_sm()
+                                    .rounded_md()
                                     .bg(if draft.is_default_author {
-                                        t.bg_hover
+                                        t.success_soft()
                                     } else {
-                                        t.bg_app
+                                        t.bg_input
                                     })
                                     .border_1()
                                     .border_color(if draft.is_default_author {
-                                        t.success
+                                        t.success_border()
                                     } else {
                                         t.border
                                     })
@@ -1878,18 +1940,21 @@ impl PeopleModal {
             .child(
                 div()
                     .px_4()
-                    .py_3()
+                    .py(px(9.0))
                     .border_t_1()
-                    .border_color(t.border)
-                    .bg(t.bg_elevated)
+                    .border_color(t.border_subtle())
+                    .bg(t.bg_panel)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child("Tab Next Field · ⌘/Ctrl+S Save · Esc Back"),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(render_footer_hint("Tab", "Next Field", t))
+                            .child(render_footer_hint(format_shortcut("Cmd/Ctrl+S"), "Save", t))
+                            .child(render_footer_hint("Esc", "Back", t)),
                     )
                     .child(
                         div()
@@ -1900,14 +1965,14 @@ impl PeopleModal {
                                 div()
                                     .id("form-cancel-btn")
                                     .px_3()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(t.bg_panel)
+                                    .py(px(5.0))
+                                    .rounded_md()
+                                    .bg(t.bg_elevated)
                                     .border_1()
                                     .border_color(t.border)
                                     .text_xs()
                                     .text_color(t.text_muted)
-                                    .hover(move |s| s.text_color(t.text_primary))
+                                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                                     .cursor_pointer()
                                     .child("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1920,12 +1985,13 @@ impl PeopleModal {
                                 div()
                                     .id("form-save-btn")
                                     .px_3()
-                                    .py_1()
-                                    .rounded_sm()
+                                    .py(px(5.0))
+                                    .rounded_md()
                                     .bg(t.accent)
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(gpui::rgb(0x0b1120))
+                                    .text_color(t.on_accent)
+                                    .hover(|s| s.opacity(0.9))
                                     .cursor_pointer()
                                     .child("Save Person")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1953,17 +2019,18 @@ impl PeopleModal {
             .gap_1()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active { t.accent } else { t.text_muted })
                     .child(field.label()),
             )
             .child(
                 div()
                     .id(SharedString::from(format!("field-{field:?}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(t.bg_app)
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded_md()
+                    .bg(t.bg_input)
                     .border_1()
                     .border_color(if is_active { t.accent } else { t.border })
                     .text_xs()
@@ -2001,7 +2068,7 @@ impl Render for PeopleModal {
             .on_key_down(cx.listener(Self::handle_key_down))
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000099))
+            .bg(t.backdrop())
             .flex()
             .items_center()
             .justify_center()
@@ -2014,11 +2081,12 @@ impl Render for PeopleModal {
             .child(
                 div()
                     .w(px(680.0))
-                    .h(px(540.0))
-                    .bg(t.bg_panel)
+                    .h(px(544.0))
+                    .bg(t.bg_elevated)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(t.border_strong())
                     .rounded_lg()
+                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
