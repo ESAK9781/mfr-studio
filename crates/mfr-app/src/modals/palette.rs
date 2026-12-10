@@ -1,8 +1,10 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use std::rc::Rc;
+
+use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
 use mfr_core::{DateFormat, DocumentKind, LetterheadMode, builtin_templates};
 use mfr_lint::FixAction;
 
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Executable action dispatched by the Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,35 +512,38 @@ pub fn render_command_palette<V: 'static>(
 ) -> impl IntoElement {
     let matches = state.filtered_commands();
     let selected = state.selected_index.min(matches.len().saturating_sub(1));
+    let on_dismiss = Rc::new(on_dismiss);
+    let dismiss_backdrop = Rc::clone(&on_dismiss);
+    let dismiss_esc = Rc::clone(&on_dismiss);
 
-    let query_display = if state.query.is_empty() {
+    let query_is_empty = state.query.is_empty();
+    let query_display = if query_is_empty {
         "Type a command, template, or formatting action...".to_string()
     } else {
-        state.query.clone()
+        format!("{}│", state.query)
     };
-    let query_is_empty = state.query.is_empty();
 
     div()
         .id("palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000088))
+        .bg(theme.backdrop())
         .flex()
         .justify_center()
         .items_start()
         .pt(px(72.0))
         .on_click(cx.listener(move |this, _, _, cx| {
-            on_dismiss(this, cx);
+            dismiss_backdrop(this, cx);
         }))
         .child(
             div()
                 .id("palette-dialog")
                 .w(px(580.0))
-                .max_h(px(460.0))
+                .max_h(px(468.0))
                 .bg(theme.bg_elevated)
                 .border_1()
-                .border_color(theme.border)
-                .rounded_md()
+                .border_color(theme.border_strong())
+                .rounded_lg()
                 .shadow_lg()
                 .flex()
                 .flex_col()
@@ -550,25 +555,25 @@ pub fn render_command_palette<V: 'static>(
                 .child(
                     div()
                         .px_4()
-                        .py_3()
+                        .py(px(12.0))
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_subtle())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(10.0))
                                 .flex_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.accent)
-                                        .child(">"),
+                                        .child("›"),
                                 )
                                 .child(
                                     div()
@@ -583,15 +588,13 @@ pub fn render_command_palette<V: 'static>(
                         )
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .bg(theme.bg_panel)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child("ESC"),
+                                .id("palette-esc-btn")
+                                .cursor_pointer()
+                                .hover(move |s| s.opacity(0.8))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    dismiss_esc(this, cx);
+                                }))
+                                .child(render_keycap("Esc", theme)),
                         ),
                 )
                 // Filtered command list
@@ -599,16 +602,16 @@ pub fn render_command_palette<V: 'static>(
                     div()
                         .id("palette-list")
                         .flex_1()
-                        .max_h(px(340.0))
+                        .max_h(px(352.0))
                         .overflow_y_scroll()
-                        .p_2()
+                        .p(px(6.0))
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(2.0))
                         .when(matches.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .py_6()
+                                    .py_8()
                                     .flex()
                                     .justify_center()
                                     .text_xs()
@@ -622,9 +625,9 @@ pub fn render_command_palette<V: 'static>(
                             let exec = on_execute.clone();
                             div()
                                 .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
-                                .px_3()
-                                .py_2()
-                                .rounded_sm()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded_md()
                                 .cursor_pointer()
                                 .bg(if is_selected {
                                     theme.bg_hover
@@ -643,16 +646,28 @@ pub fn render_command_palette<V: 'static>(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap(px(10.0))
                                         .child(
                                             div()
+                                                .w(px(72.0))
+                                                .flex()
+                                                .justify_center()
                                                 .px(px(6.0))
-                                                .py(px(1.0))
+                                                .py(px(2.0))
                                                 .rounded_sm()
-                                                .bg(theme.bg_panel)
+                                                .bg(if is_selected {
+                                                    theme.accent_soft()
+                                                } else {
+                                                    theme.bg_panel
+                                                })
                                                 .border_1()
-                                                .border_color(theme.border)
-                                                .text_xs()
+                                                .border_color(if is_selected {
+                                                    theme.accent_border()
+                                                } else {
+                                                    theme.border_subtle()
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_selected {
                                                     theme.accent
                                                 } else {
@@ -673,12 +688,7 @@ pub fn render_command_palette<V: 'static>(
                                         ),
                                 )
                                 .when_some(cmd.shortcut, |el, shortcut| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .child(shortcut),
-                                    )
+                                    el.child(render_keycap(format_shortcut(shortcut), theme))
                                 })
                         })),
                 )
@@ -686,17 +696,23 @@ pub fn render_command_palette<V: 'static>(
                 .child(
                     div()
                         .px_4()
-                        .py_2()
+                        .py(px(8.0))
                         .bg(theme.bg_panel)
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_subtle())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Up/Down Navigate  ·  Enter Run  ·  Esc Close")
-                        .child("Cmd/Ctrl+K"),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(render_footer_hint("↑↓", "Navigate", theme))
+                                .child(render_footer_hint("↵", "Run", theme))
+                                .child(render_footer_hint("Esc", "Close", theme)),
+                        )
+                        .child(render_keycap(format_shortcut("Cmd/Ctrl+K"), theme)),
                 ),
         )
 }
