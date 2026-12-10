@@ -260,7 +260,7 @@ WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
         `mfr-app` and `mfr-mcp` binaries.
       - GitHub Actions CI running cargo test --workspace and cargo clippy --workspace.
 
-[ ] TASKER 17 | Wave 4 | Crate: Workspace integration tests (tests/)
+[x] TASKER 17 | Wave 4 | Crate: Workspace integration tests (tests/)
     Title: AFH 33-337 Golden Test Suite, MCP Agent E2E & Performance Benchmarks
     Deps:  Wave 3, Tasker 18
     Scope: Add integration tests in tests/. Zero new dependencies (std::time::Instant).
@@ -299,7 +299,7 @@ WAVE 4 — MCP SERVER, LIVE SYNC, PACKAGING & GOLDEN QA (AFTER WAVE 3)
           prepare_cac_sign_pdf (reserves AcroForm /Sig widget; NEVER accepts raw PINs!).
       - Clean unit & stdio round-trip tests covering every tool.
 
-[ ] TASKER 19 | Wave 4 | Crate: crates/mfr-mcp/ (resources.rs, prompts.rs) + docs/MCP.md
+[x] TASKER 19 | Wave 4 | Crate: crates/mfr-mcp/ (resources.rs, prompts.rs) + docs/MCP.md
     Title: MCP Resources (AFH 33-337 Guide), Guided Prompts & Client Setup Docs
     Deps:  Tasker 18
     Scope: Add resources.rs, prompts.rs in crates/mfr-mcp/ and docs/MCP.md. Zero new deps.
