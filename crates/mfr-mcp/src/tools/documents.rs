@@ -511,7 +511,7 @@ pub(super) fn apply_document_fields(
 }
 
 /// Full document view: fields, outline, layout, diagnostics.
-pub(super) fn full_document_view(doc: &MfrDocument) -> Value {
+pub(crate) fn full_document_view(doc: &MfrDocument) -> Value {
     let (rendered, diags) = analyze(doc);
     json!({
         "document": doc,

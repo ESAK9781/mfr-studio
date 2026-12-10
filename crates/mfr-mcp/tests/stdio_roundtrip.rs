@@ -709,3 +709,186 @@ fn binary_speaks_stdio_and_honors_db_override() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("mfr-mcp "));
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn resources_roundtrip_covers_rules_templates_personnel_and_documents() {
+    let mut c = Client::new();
+
+    // 1. Capabilities advertised in initialize include tools, resources, and prompts.
+    let init = c.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "res-test", "version": "1.0" },
+        }),
+    );
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. Seed a person (default author), a document, and a custom template.
+    let pid = c.create_person("Jane", "Doe", "Maj");
+    c.call("set_default_author", json!({ "person_id": pid }));
+    let doc_id = c.create_doc(json!({
+        "template_id": "mfr-blank",
+        "subject": "Weekly Operations Synchronization",
+        "paragraphs": [
+            { "depth": 0, "text": "This memorandum records the weekly operations synchronization." },
+            { "depth": 0, "text": "Flight commanders will submit updated schedules by Friday." },
+        ],
+    }));
+    c.call(
+        "save_custom_template",
+        json!({ "document_id": doc_id, "name": "Ops Sync", "description": "Weekly ops sync" }),
+    );
+
+    // 3. resources/list contains static resources + the stored document.
+    let listed = c.request("resources/list", json!({}));
+    let resources = listed["result"]["resources"].as_array().unwrap();
+    let uris: Vec<&str> = resources
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert!(uris.contains(&"mfr://rules/afh33-337"));
+    assert!(uris.contains(&"mfr://templates"));
+    assert!(uris.contains(&"mfr://personnel"));
+    assert!(uris.contains(&format!("mfr://documents/{doc_id}").as_str()));
+
+    // 4. resources/templates/list exposes both document URI templates.
+    let tmpls = c.request("resources/templates/list", json!({}));
+    let tmpl_uris: Vec<&str> = tmpls["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["uriTemplate"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tmpl_uris,
+        vec!["mfr://documents/{id}", "mfr://documents/{id}/text"]
+    );
+
+    // 5. Read mfr://rules/afh33-337.
+    let rules = c.request("resources/read", json!({ "uri": "mfr://rules/afh33-337" }));
+    assert_eq!(rules["result"]["contents"][0]["mimeType"], "text/markdown");
+    let rules_text = rules["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(rules_text.contains("AFH 33-337"));
+    assert!(rules_text.contains("MEMORANDUM FOR  RECORD"));
+    assert!(rules_text.contains("TNQ-HDR-001"));
+
+    // 6. Read mfr://templates (built-in + custom).
+    let templates = c.request("resources/read", json!({ "uri": "mfr://templates" }));
+    assert_eq!(templates["result"]["contents"][0]["mimeType"], "application/json");
+    let tpl_json: Value =
+        serde_json::from_str(templates["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let tpl_arr = tpl_json["templates"].as_array().unwrap();
+    assert!(tpl_arr.iter().any(|t| t["id"] == "mfr-blank" && t["source"] == "builtin"));
+    assert!(tpl_arr.iter().any(|t| t["name"] == "Ops Sync" && t["source"] == "custom"));
+
+    // 7. Read mfr://personnel.
+    let personnel = c.request("resources/read", json!({ "uri": "mfr://personnel" }));
+    assert_eq!(personnel["result"]["contents"][0]["mimeType"], "application/json");
+    let ppl_json: Value =
+        serde_json::from_str(personnel["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ppl_json["count"], 1);
+    assert_eq!(ppl_json["default_author_id"], pid);
+    assert_eq!(ppl_json["personnel"][0]["last_name"], "Doe");
+
+    // 8. Read mfr://documents/{id} (JSON) and mfr://documents/{id}/text (Plain Text).
+    let doc_res = c.request(
+        "resources/read",
+        json!({ "uri": format!("mfr://documents/{doc_id}") }),
+    );
+    assert_eq!(doc_res["result"]["contents"][0]["mimeType"], "application/json");
+    let doc_json: Value =
+        serde_json::from_str(doc_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(doc_json["document"]["id"], doc_id);
+    assert_eq!(doc_json["outline"][0]["label"], "1.");
+    assert_eq!(doc_json["lint_summary"]["errors"], 0);
+
+    let text_res = c.request(
+        "resources/read",
+        json!({ "uri": format!("mfr://documents/{doc_id}/text") }),
+    );
+    assert_eq!(text_res["result"]["contents"][0]["mimeType"], "text/plain");
+    let plain = text_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(plain.contains("MEMORANDUM FOR  RECORD"));
+    assert!(plain.contains("SUBJECT:  Weekly Operations Synchronization"));
+    assert!(plain.contains("1.  This memorandum records the weekly operations synchronization."));
+
+    // 9. Unknown resource URI returns MCP RESOURCE_NOT_FOUND (-32002).
+    let missing = c.request("resources/read", json!({ "uri": "mfr://documents/does-not-exist" }));
+    assert_eq!(missing["error"]["code"], mfr_mcp::jsonrpc::RESOURCE_NOT_FOUND);
+}
+
+#[test]
+fn prompts_roundtrip_covers_draft_review_and_convert_notes() {
+    let mut c = Client::new();
+
+    // 1. prompts/list returns all three guided prompts.
+    let listed = c.request("prompts/list", json!({}));
+    let prompts = listed["result"]["prompts"].as_array().unwrap();
+    let names: Vec<&str> = prompts
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["draft_mfr", "review_mfr", "convert_notes_to_mfr"]);
+
+    // 2. prompts/get draft_mfr.
+    let draft = c.request(
+        "prompts/get",
+        json!({
+            "name": "draft_mfr",
+            "arguments": {
+                "topic": "Annual Training Waiver",
+                "document_kind": "MfrSeparatePage",
+                "template_id": "mfr-policy",
+                "export_format": "pdf",
+            }
+        }),
+    );
+    assert!(draft.get("error").is_none());
+    let draft_text = draft["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(draft_text.contains("Annual Training Waiver"));
+    assert!(draft_text.contains("lint_document"));
+    assert!(draft_text.contains("apply_fixes"));
+
+    // 3. prompts/get review_mfr on a real stored document.
+    let doc_id = c.create_doc(json!({ "subject": "bad lowercase subject" }));
+    let review = c.request(
+        "prompts/get",
+        json!({
+            "name": "review_mfr",
+            "arguments": { "document_id": doc_id, "auto_fix": "true" }
+        }),
+    );
+    assert!(review.get("error").is_none());
+    let review_text = review["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(review_text.contains(&doc_id));
+    assert!(review_text.contains("bad lowercase subject"));
+    assert!(review_text.contains("lint_document"));
+
+    // 4. prompts/get convert_notes_to_mfr.
+    let convert = c.request(
+        "prompts/get",
+        json!({
+            "name": "convert_notes_to_mfr",
+            "arguments": {
+                "notes": "Spoke with 79 OSS/DO on 14 Oct. Approved simulator reallocation for Q1.",
+                "subject": "Simulator Reallocation Approval",
+            }
+        }),
+    );
+    assert!(convert.get("error").is_none());
+    let convert_text = convert["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(convert_text.contains("Spoke with 79 OSS/DO"));
+    assert!(convert_text.contains("MfrSeparatePage"));
+    assert!(convert_text.contains("Simulator Reallocation Approval"));
+
+    // 5. Missing required argument or unknown prompt returns INVALID_PARAMS (-32602).
+    let bad = c.request("prompts/get", json!({ "name": "draft_mfr", "arguments": {} }));
+    assert_eq!(bad["error"]["code"], mfr_mcp::jsonrpc::INVALID_PARAMS);
+
+    let unknown = c.request("prompts/get", json!({ "name": "nope" }));
+    assert_eq!(unknown["error"]["code"], mfr_mcp::jsonrpc::INVALID_PARAMS);
+}

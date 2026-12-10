@@ -14,7 +14,7 @@ use crate::args::{Args, BRANCH_NAMES, RANK_HELP, ToolError, ToolResult, parse_br
 
 /// JSON view of a person with the rank rendered as its AFH 33-337 abbreviation
 /// (the same spelling `upsert_person` accepts).
-pub(super) fn person_json(p: &PersonRecord) -> Value {
+pub(crate) fn person_json(p: &PersonRecord) -> Value {
     let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
     v["rank"] = json!(p.rank.abbreviation());
     v["display_name"] = json!(p.display_rank_and_name());

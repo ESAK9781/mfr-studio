@@ -19,6 +19,8 @@ use crate::args::{Args, ToolError, ToolResult, find_secret_key, validate};
 use crate::jsonrpc::RpcError;
 
 pub use export::base64_encode;
+pub(crate) use documents::full_document_view;
+pub(crate) use personnel::person_json;
 
 /// Signature of every tool handler.
 pub type Handler = fn(&mut McpServer, Args<'_>) -> ToolResult<Value>;
