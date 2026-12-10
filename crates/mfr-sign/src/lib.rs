@@ -24,6 +24,7 @@ pub use zeroize::Zeroizing;
 pub mod macos;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod pdf_sign;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
 #[cfg(target_os = "windows")]
@@ -341,18 +342,22 @@ impl SmartCardProvider for UnavailableProvider {
     }
 }
 
-/// Embeds a CMS/PKCS#7 detached signature into a PDF byte stream using a [`SmartCardProvider`].
+/// Digitally signs a PDF with a smart card certificate, returning the signed PDF bytes.
 ///
-/// Full implementation is assigned to Task S2 in `TASKS.md`.
+/// Appends a PDF incremental update (the input bytes are preserved verbatim, so signing an
+/// already-signed MFR keeps the first signature valid) containing a `/Type /Sig` dictionary
+/// (`/Filter /Adobe.PPKLite`, `/SubFilter /adbe.pkcs7.detached`, `/ByteRange`), a DER CMS
+/// `SignedData` with the signer's leaf certificate, and a visible appearance at
+/// [`PdfSignRequest::rect`]. See [`pdf_sign`] for details.
+///
+/// The PIN is consumed and wiped as soon as the provider's signing call returns.
 pub fn sign_pdf_bytes(
-    _pdf_bytes: &[u8],
-    _provider: &dyn SmartCardProvider,
-    _request: &PdfSignRequest,
-    _pin: &str,
+    pdf_bytes: &[u8],
+    provider: &dyn SmartCardProvider,
+    request: &PdfSignRequest,
+    pin: Pin,
 ) -> Result<Vec<u8>> {
-    Err(SignError::Pdf(
-        "PDF CMS/PKCS#7 incremental signing is assigned to Task S2".into(),
-    ))
+    pdf_sign::sign_pdf_bytes_at(pdf_bytes, provider, request, pin, Utc::now())
 }
 
 /// Minimal hand-written DER / X.509 reader — only what certificate filtering needs.

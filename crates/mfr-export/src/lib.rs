@@ -2,10 +2,12 @@
 
 pub mod docx;
 pub mod markdown;
+pub mod pdf;
 pub mod plaintext;
 
 pub use docx::DocxExporter;
 pub use markdown::MarkdownExporter;
+pub use pdf::{PdfExportOptions, PdfExporter, signature_rect_to_pdf_coords};
 pub use plaintext::{PlainTextExporter, export_clipboard_text};
 
 use mfr_core::{AttachmentItem, MfrDocument, ReferenceItem, format_date};
@@ -41,9 +43,7 @@ pub fn export_document(doc: &MfrDocument, format: ExportFormat) -> Result<Vec<u8
     match format {
         ExportFormat::PlainText => PlainTextExporter.export_bytes(doc, &metrics),
         ExportFormat::Markdown => MarkdownExporter.export_bytes(doc, &metrics),
-        ExportFormat::Pdf => Err(ExportError::Failed(
-            "PDF exporter implementation assigned to Task E1".into(),
-        )),
+        ExportFormat::Pdf => PdfExporter::new().export_bytes(doc, &metrics),
         ExportFormat::Docx => DocxExporter.export_bytes(doc, &metrics),
     }
 }
@@ -812,10 +812,13 @@ mod tests {
         assert!(!md.contains("**FROM:**"));
         assert!(!clip.contains("FROM:"));
 
-        // Pdf stub remains intact for Tasker 08; Docx is implemented in Tasker 09
-        assert!(export_document(&doc, ExportFormat::Pdf).is_err());
+        // Both Pdf and Docx exporters succeed without emitting FROM:
+        let pdf_bytes = export_document(&doc, ExportFormat::Pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.7\n"));
+        assert!(!String::from_utf8_lossy(&pdf_bytes).contains("(FROM:"));
         let docx_bytes = export_document(&doc, ExportFormat::Docx).unwrap();
         assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+        assert!(!String::from_utf8_lossy(&docx_bytes).contains("FROM:"));
     }
 
     #[test]
