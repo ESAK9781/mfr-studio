@@ -236,31 +236,21 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     // Body paragraphs
     push_paragraphs(&mut out, &doc.paragraphs);
 
-    // Modified compact sign-off (omits full 3-line official block)
+    // Last-name sign-off only (AFH 33-337 p. 188: "merely sign your last name after the last
+    // word of the MR"); one blank line of signing space (or the `//SIGNED//` line) above it.
     if let Some(sig) = &doc.signature {
         let indent = " ".repeat(SIGNATURE_COL);
         if sig.electronic_signed_stamp {
-            out.push_str("\n\n");
             out.push_str(&indent);
             out.push_str("//SIGNED//\n");
         } else {
-            out.push_str("\n\n");
+            out.push('\n');
         }
-        let name = sig.name_line.trim();
-        if !name.is_empty() {
-            for line in wrap_signature_line(name, SIG_RIGHT_WIDTH) {
-                out.push_str(&indent);
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-        let office = sig.title_or_office_line.trim();
-        if !office.is_empty() {
-            for line in wrap_signature_line(office, SIG_RIGHT_WIDTH) {
-                out.push_str(&indent);
-                out.push_str(&line);
-                out.push('\n');
-            }
+        let last_name = extract_last_name(&sig.name_line);
+        if !last_name.is_empty() {
+            out.push_str(&indent);
+            out.push_str(&last_name);
+            out.push('\n');
         }
     }
 

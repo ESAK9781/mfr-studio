@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 mfr-core.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

@@ -243,9 +243,10 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     push_paragraphs(&mut out, &doc.paragraphs);
 
     if let Some(sig) = &doc.signature {
+        // Last-name sign-off only (AFH 33-337 p. 188).
         let compact_sig = SignatureBlock {
-            name_line: sig.name_line.clone(),
-            title_or_office_line: sig.title_or_office_line.clone(),
+            name_line: extract_last_name(&sig.name_line),
+            title_or_office_line: String::new(),
             organization_line: None,
             electronic_signed_stamp: sig.electronic_signed_stamp,
             person_id: sig.person_id,

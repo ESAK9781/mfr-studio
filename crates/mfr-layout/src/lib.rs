@@ -13,8 +13,8 @@
 pub mod text;
 
 use mfr_core::{
-    DateFormat, DocumentKind, LetterheadMode, MfrDocument, SignatureBlock,
-    compute_paragraph_labels, format_date,
+    DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
+    SignatureBlock, compute_paragraph_labels, format_date,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,18 @@ pub const AUTO_FIT_FONT_SIZES_PT: [f32; 3] = [12.0, 11.0, 10.0];
 const LABEL_SEPARATOR: &str = "  ";
 /// Gap between the junior (left) signature column and the primary column.
 const DUAL_SIGNATURE_GUTTER_PT: f32 = 0.25 * INCH_PT;
+/// First text line of an Explanatory / Compact Note MFR: the standard 1" top margin.
+pub const NOTE_TOP_PT: f32 = 1.0 * INCH_PT;
+/// Space between columns when two or three office symbols share a `MEMORANDUM FOR` line.
+const ADDRESS_COLUMN_GAP: &str = "   ";
+
+/// `true` for the two record-copy MFR forms (Explanatory Note and Compact Note).
+fn is_note(kind: DocumentKind) -> bool {
+    matches!(
+        kind,
+        DocumentKind::MfrExplanatoryNote | DocumentKind::MfrCompactNote
+    )
+}
 
 /// Computed page margins in points.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -242,11 +254,16 @@ pub fn layout_document(doc: &MfrDocument) -> RenderedDocument {
 /// effect of a proposed font size.
 pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocument {
     let estimated_body_lines = count_body_lines(doc);
-    let margins = if doc.auto_margins {
+    let mut margins = if doc.auto_margins {
         PageMargins::for_line_count(estimated_body_lines)
     } else {
         PageMargins::standard()
     };
+    if is_note(doc.kind) {
+        // Explanatory / Compact Note MFRs are written on a record copy, not a fresh memo:
+        // no letterhead and no 1.75" date position, so they start at the 1" top margin.
+        margins.top_to_date_pt = NOTE_TOP_PT;
+    }
     let ctx = Ctx {
         size: font_size_pt,
         lh: line_height_pt(font_size_pt),
@@ -272,7 +289,9 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
         })
         .collect();
 
-    add_letterhead(doc, &mut pages[0]);
+    if !is_note(doc.kind) {
+        add_letterhead(doc, &mut pages[0]);
+    }
 
     let row_y = |page: usize, row: usize| {
         let top = if page == 0 {
@@ -291,13 +310,14 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
             pages[pl.page].elements.push(piece.render(y));
         }
         if block.name_line == Some(pl.line) {
+            let space = block.signing_space_lines as f32 * ctx.lh;
             signatures.extend(block.sig_columns.iter().map(|&(role, x, w)| SignatureRect {
                 role,
                 page_index: pl.page,
                 x_pt: x,
-                y_pt: y - 3.0 * ctx.lh,
+                y_pt: y - space,
                 width_pt: w,
-                height_pt: 3.0 * ctx.lh,
+                height_pt: space,
             }));
         }
     }
@@ -349,7 +369,7 @@ fn count_body_lines(doc: &MfrDocument) -> usize {
         left: m.left_pt,
         right_edge: LETTER_WIDTH_PT - m.right_pt,
     };
-    paragraph_blocks(doc, &ctx)
+    paragraph_blocks(&doc.paragraphs, &ctx)
         .iter()
         .map(|b| b.lines.len())
         .sum()
@@ -452,6 +472,8 @@ struct Block {
     name_line: Option<usize>,
     /// `(role, x, width)` of each signature column.
     sig_columns: Vec<(SignatureRole, f32, f32)>,
+    /// Blank lines above the name line reserved for the handwritten/CAC signature.
+    signing_space_lines: usize,
     /// Attachments: replacement lines used when the list overflows to its own page.
     overflow_alt: Option<Vec<FlowLine>>,
     /// Always start on a fresh page.
@@ -466,6 +488,7 @@ impl Block {
             lines,
             name_line: None,
             sig_columns: Vec::new(),
+            signing_space_lines: 3,
             overflow_alt: None,
             new_page: false,
         }
@@ -538,17 +561,52 @@ fn blank() -> FlowLine {
 // ---------------------------------------------------------------------------------------
 
 fn build_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
+    match doc.kind {
+        DocumentKind::MfrCompactNote => return compact_note_blocks(doc, ctx),
+        DocumentKind::MfrExplanatoryNote => {
+            let mut blocks = vec![explanatory_heading_block(doc, ctx)];
+            blocks.extend(body_blocks(&doc.paragraphs, ctx));
+            let sig = note_signoff_block(doc, ctx, false);
+            let has_sig = sig.is_some();
+            blocks.extend(sig);
+            closing_blocks(doc, ctx, has_sig, &mut blocks);
+            return blocks;
+        }
+        _ => {}
+    }
+
     let mut blocks = vec![heading_block(doc, ctx)];
-    let mut body = paragraph_blocks(doc, ctx);
+    blocks.extend(body_blocks(&doc.paragraphs, ctx));
+
+    let sig = signature_block(
+        doc.authority_line.as_deref(),
+        doc.signature.as_ref(),
+        doc.dual_signature_left.as_ref(),
+        ctx,
+    );
+    let has_sig = sig.is_some();
+    blocks.extend(sig);
+    closing_blocks(doc, ctx, has_sig, &mut blocks);
+
+    // Indorsements: each begins on the 2nd line below the last element of the original
+    // memorandum (or the previous indorsement), AFH 33-337 p. 182.
+    for ind in &doc.indorsements {
+        blocks.extend(indorsement_blocks(doc, ind, ctx));
+    }
+    blocks
+}
+
+/// Body paragraphs, the first one on the 2nd line below the preceding element.
+fn body_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
+    let mut body = paragraph_blocks(paragraphs, ctx);
     if let Some(first) = body.first_mut() {
         first.gap_before = 1;
     }
-    blocks.extend(body);
+    body
+}
 
-    let sig = signature_block(doc, ctx);
-    let has_sig = sig.is_some();
-    blocks.extend(sig);
-
+/// Attachments, `cc:`, `DISTRIBUTION:` and the AFD, spaced per AFH 33-337 pp. 171-173.
+fn closing_blocks(doc: &MfrDocument, ctx: &Ctx, has_sig: bool, blocks: &mut Vec<Block>) {
     let attachments = attachments_block(doc, ctx);
     let has_atch = attachments.is_some();
     blocks.extend(attachments);
@@ -594,6 +652,157 @@ fn build_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
             ctx.flush(ElementKind::FileDesignator, afd),
         ));
     }
+}
+
+/// Explanatory Note MFR header (AFH 33-337 p. 188): `MEMO FOR RECORD` flush left and the
+/// short date (`18 Feb 14`) flush right on the same line. `MR ATTACHED` / `MR ON REVERSE`
+/// (given as the `MEMORANDUM FOR` entry) replace the header text. No `SUBJECT:`.
+fn explanatory_heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
+    let header = doc
+        .memorandum_for
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| {
+            let u = s.to_ascii_uppercase();
+            u == "MR ATTACHED" || u == "MR ON REVERSE"
+        })
+        .unwrap_or("MEMO FOR RECORD");
+    let mut date = ctx.piece(
+        ElementKind::Date,
+        format_date(doc.date, DateFormat::MilitaryShort),
+        0.0,
+    );
+    date.x = ctx.right_edge - date.width;
+    date.align = TextAlign::Right;
+    let mut lines = vec![FlowLine {
+        pieces: vec![ctx.piece(ElementKind::MemorandumFor, header, ctx.left), date],
+    }];
+    lines.extend(reference_lines(doc, ctx));
+    Block::new(BlockKind::Heading, 0, lines)
+}
+
+/// Compact Note MFR (AFH 33-337 p. 188): `MR:  <text>` wrapping flush left, followed by the
+/// writer's last name and the day/month date (`19 Feb`) at 4.5".
+fn compact_note_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
+    let text = doc
+        .paragraphs
+        .iter()
+        .map(|p| p.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ");
+    let label = "MR:  ";
+    let full_width = ctx.right_edge - ctx.left;
+    let text_x = ctx.left + ctx.width(label);
+    let lines = wrap_text(&text, ctx.right_edge - text_x, full_width, ctx.size)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut line = line_of(
+                ctx,
+                ElementKind::ParagraphText,
+                t,
+                if i == 0 { text_x } else { ctx.left },
+            );
+            if i == 0 {
+                line.pieces
+                    .insert(0, ctx.piece(ElementKind::MemorandumFor, "MR:", ctx.left));
+            }
+            line
+        })
+        .collect();
+    let mut blocks = vec![Block::new(BlockKind::Paragraph, 0, lines)];
+    blocks.extend(note_signoff_block(doc, ctx, true));
+    blocks
+}
+
+/// Last-name sign-off of the note MFRs (no signature block, AFH 33-337 p. 188), one blank
+/// line below the text at 4.5"; that blank line is the signing space. Compact notes add the
+/// `DD Mmm` date below the name. A second (junior) signer signs at the left margin.
+fn note_signoff_block(doc: &MfrDocument, ctx: &Ctx, with_date: bool) -> Option<Block> {
+    if doc.signature.is_none() && doc.dual_signature_left.is_none() {
+        return None;
+    }
+    let date = doc.date.format("%-d %b").to_string();
+    let columns: Vec<(SignatureRole, ElementKind, f32, f32, &SignatureBlock)> = [
+        doc.signature.as_ref().map(|s| {
+            (
+                SignatureRole::Primary,
+                ElementKind::SignatureBlock,
+                SIGNATURE_X_PT,
+                ctx.right_edge,
+                s,
+            )
+        }),
+        doc.dual_signature_left.as_ref().map(|s| {
+            (
+                SignatureRole::Junior,
+                ElementKind::JuniorSignatureBlock,
+                ctx.left,
+                SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT,
+                s,
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut lines = vec![blank(), blank()];
+    if with_date {
+        lines.push(blank());
+    }
+    for &(_, kind, x, _, sig) in &columns {
+        if sig.electronic_signed_stamp {
+            lines[0]
+                .pieces
+                .push(ctx.piece(ElementKind::SignedStamp, "//SIGNED//", x));
+        }
+        lines[1].pieces.push(ctx.piece(kind, sig.last_name(), x));
+        if with_date {
+            lines[2].pieces.push(ctx.piece(ElementKind::Date, &date, x));
+        }
+    }
+    let mut block = Block::new(BlockKind::Signature, 0, lines);
+    block.name_line = Some(1);
+    block.signing_space_lines = 1;
+    block.sig_columns = columns
+        .iter()
+        .map(|&(role, _, x, right, _)| (role, x, right - x))
+        .collect();
+    Some(block)
+}
+
+/// One indorsement (AFH 33-337 p. 182): `1st Ind, ORG/SYMBOL` flush left with the date flush
+/// right, `MEMORANDUM FOR` on the 2nd line below, then text and signature block as in the
+/// basic memorandum.
+fn indorsement_blocks(doc: &MfrDocument, ind: &IndorsementBlock, ctx: &Ctx) -> Vec<Block> {
+    let heading = if ind.office_symbol.trim().is_empty() {
+        ind.ordinal_label()
+    } else {
+        format!("{}, {}", ind.ordinal_label(), ind.office_symbol.trim())
+    };
+    let mut date = ctx.piece(ElementKind::Date, format_date(ind.date, doc.date_format), 0.0);
+    date.x = ctx.right_edge - date.width;
+    date.align = TextAlign::Right;
+    let date_w = date.width;
+    let mut lines = ctx.aligned(ElementKind::MemorandumFor, ctx.left, &heading);
+    if ctx.left + ctx.width(&heading) + ctx.width("  ") + date_w <= ctx.right_edge {
+        lines[0].pieces.push(date);
+    } else {
+        lines.insert(1, FlowLine { pieces: vec![date] });
+    }
+    if !ind.memorandum_for.trim().is_empty() {
+        lines.push(blank());
+        lines.extend(ctx.hanging(
+            ElementKind::MemorandumFor,
+            "MEMORANDUM FOR  ",
+            ind.memorandum_for.trim(),
+        ));
+    }
+    let mut blocks = vec![Block::new(BlockKind::Heading, 1, lines)];
+    blocks.extend(body_blocks(&ind.paragraphs, ctx));
+    blocks.extend(signature_block(None, ind.signature.as_ref(), None, ctx));
     blocks
 }
 
@@ -618,11 +827,17 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
     } else {
         doc.memorandum_for.iter().map(String::as_str).collect()
     };
-    lines.extend(ctx.hanging(ElementKind::MemorandumFor, label, recipients[0]));
-    for r in &recipients[1..] {
-        lines.extend(ctx.aligned(ElementKind::MemorandumFor, addr_x, r));
-    }
-    if doc.kind == DocumentKind::InTurnMemo {
+    let mut addr_lines = recipient_lines(ctx, addr_x, &recipients);
+    addr_lines[0]
+        .pieces
+        .insert(0, ctx.piece(ElementKind::MemorandumFor, label, ctx.left));
+    lines.extend(addr_lines);
+    // `IN TURN` goes one line below the last address, aligned with the addresses (p. 165);
+    // never twice when the author already typed it as the last recipient.
+    let typed_in_turn = recipients
+        .last()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("IN TURN"));
+    if doc.kind == DocumentKind::InTurnMemo && !typed_in_turn {
         lines.extend(ctx.aligned(ElementKind::MemorandumFor, addr_x, "IN TURN"));
     }
 
@@ -659,17 +874,84 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
     // SUBJECT:, 2nd line below; continuation lines under the first character of the title.
     lines.push(blank());
     let mut subject = doc.subject.trim().to_string();
+    let upper = subject.to_uppercase();
     if let Some(d) = doc.suspense_date
-        && !subject.to_uppercase().contains("SUSPENSE")
+        && !upper.contains("SUSPENSE")
+        && !upper.contains("SUSP:")
     {
-        subject = format!(
-            "{subject} (SUSPENSE: {})",
-            format_date(d, DateFormat::MilitaryLong)
-        );
+        // Same date style as the rest of the memorandum (p. 164 consistency rule).
+        subject = format!("{subject} (SUSPENSE: {})", format_date(d, doc.date_format));
     }
     lines.extend(ctx.hanging(ElementKind::Subject, "SUBJECT:  ", &subject));
+    lines.extend(reference_lines(doc, ctx));
 
-    // References, 2nd line below SUBJECT:.
+    Block::new(BlockKind::Heading, 0, lines)
+}
+
+/// Splits one `MEMORANDUM FOR` entry into office-symbol columns (tab or 2+ spaces apart).
+fn address_columns(entry: &str) -> Vec<&str> {
+    entry
+        .split('\t')
+        .flat_map(|part| part.split("  "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// `MEMORANDUM FOR` address lines. Each entry is one line aligned under the first address;
+/// an entry holding 2 or 3 short office symbols (separated by a tab or 2+ spaces) is laid out
+/// in columns aligned under the symbols of the first line (AFH 33-337 p. 164-165). Falls back
+/// to single-spaced text when the columns would not fit.
+fn recipient_lines(ctx: &Ctx, addr_x: f32, recipients: &[&str]) -> Vec<FlowLine> {
+    let rows: Vec<Vec<&str>> = recipients.iter().map(|r| address_columns(r)).collect();
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if ncols > 1 {
+        let mut widths = vec![0.0_f32; ncols];
+        for row in &rows {
+            for (k, cell) in row.iter().enumerate() {
+                widths[k] = widths[k].max(ctx.width(cell));
+            }
+        }
+        let gap = ctx.width(ADDRESS_COLUMN_GAP);
+        let mut xs = vec![addr_x; ncols];
+        for k in 1..ncols {
+            xs[k] = xs[k - 1] + widths[k - 1] + gap;
+        }
+        if xs[ncols - 1] + widths[ncols - 1] <= ctx.right_edge + 0.01 {
+            return rows
+                .iter()
+                .map(|row| FlowLine {
+                    pieces: row
+                        .iter()
+                        .zip(&xs)
+                        .map(|(cell, &x)| ctx.piece(ElementKind::MemorandumFor, *cell, x))
+                        .collect(),
+                })
+                .collect();
+        }
+    }
+    let mut lines = Vec::new();
+    for (r, row) in recipients.iter().zip(&rows) {
+        let text = if row.len() > 1 { row.join(" ") } else { r.trim().to_string() };
+        lines.extend(ctx.aligned(ElementKind::MemorandumFor, addr_x, &text));
+    }
+    lines
+}
+
+/// Lowercase letter label for reference `i` (`a`..`z`, then `aa`, `ab`, ...).
+fn reference_letter(i: usize) -> String {
+    let mut n = i + 1;
+    let mut out = String::new();
+    while n > 0 {
+        out.insert(0, (b'a' + ((n - 1) % 26) as u8) as char);
+        n = (n - 1) / 26;
+    }
+    out
+}
+
+/// `Reference:` / `References:` lines (with the leading blank line), 2nd line below SUBJECT:.
+fn reference_lines(doc: &MfrDocument, ctx: &Ctx) -> Vec<FlowLine> {
+    let mut lines = Vec::new();
     if !doc.references.is_empty() {
         lines.push(blank());
         let cite = |r: &mfr_core::ReferenceItem| {
@@ -685,7 +967,7 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
             let label = "References:  ";
             let item_x = ctx.left + ctx.width(label);
             for (i, r) in doc.references.iter().enumerate() {
-                let letter = format!("({}) ", (b'a' + (i % 26) as u8) as char);
+                let letter = format!("({}) ", reference_letter(i));
                 let text_x = item_x + ctx.width(&letter);
                 let mut item = ctx.aligned(ElementKind::References, text_x, &cite(r));
                 item[0]
@@ -700,8 +982,7 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
             }
         }
     }
-
-    Block::new(BlockKind::Heading, 0, lines)
+    lines
 }
 
 /// Nominal labels used to estimate indents when a depth is skipped.
@@ -709,8 +990,8 @@ const NOMINAL_LABELS: [&str; 7] = ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"];
 
 /// One block per body paragraph. The label of depth `d` aligns under the first character of
 /// the depth `d - 1` text; every line after the first wraps flush with the left margin.
-fn paragraph_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
-    let labels = compute_paragraph_labels(&doc.paragraphs);
+fn paragraph_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
+    let labels = compute_paragraph_labels(paragraphs);
     let mut text_starts = [0.0_f32; 7];
     let mut x = ctx.left;
     for (d, nominal) in NOMINAL_LABELS.iter().enumerate() {
@@ -719,7 +1000,7 @@ fn paragraph_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
     }
 
     let full_width = ctx.right_edge - ctx.left;
-    doc.paragraphs
+    paragraphs
         .iter()
         .zip(labels)
         .map(|(p, label)| {
@@ -777,12 +1058,14 @@ fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, ri
     rows
 }
 
-fn signature_block(doc: &MfrDocument, ctx: &Ctx) -> Option<Block> {
-    let authority = doc
-        .authority_line
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
-    if doc.signature.is_none() && doc.dual_signature_left.is_none() {
+fn signature_block(
+    authority: Option<&str>,
+    signature: Option<&SignatureBlock>,
+    dual_signature_left: Option<&SignatureBlock>,
+    ctx: &Ctx,
+) -> Option<Block> {
+    let authority = authority.filter(|s| !s.trim().is_empty());
+    if signature.is_none() && dual_signature_left.is_none() {
         // No signer: an authority line alone sits 2nd line below the text.
         return authority.map(|a| {
             let lines = ctx.aligned(ElementKind::AuthorityLine, SIGNATURE_X_PT, a);
@@ -806,14 +1089,14 @@ fn signature_block(doc: &MfrDocument, ctx: &Ctx) -> Option<Block> {
     let mut columns = Vec::new();
     let mut primary_rows = Vec::new();
     let mut junior_rows = Vec::new();
-    if let Some(sig) = &doc.dual_signature_left {
+    if let Some(sig) = dual_signature_left {
         if sig.electronic_signed_stamp {
             stamp.pieces.push(ctx.piece(ElementKind::SignedStamp, "//SIGNED//", junior_x));
         }
         junior_rows = signature_rows(ctx, ElementKind::JuniorSignatureBlock, sig, junior_x, junior_right);
         columns.push((SignatureRole::Junior, junior_x, junior_right - junior_x));
     }
-    if let Some(sig) = &doc.signature {
+    if let Some(sig) = signature {
         if sig.electronic_signed_stamp {
             stamp
                 .pieces
@@ -851,28 +1134,7 @@ fn attachments_block(doc: &MfrDocument, ctx: &Ctx) -> Option<Block> {
     if n == 0 {
         return None;
     }
-    let describe = |a: &mfr_core::AttachmentItem| {
-        let mut s = String::new();
-        if let Some(c) = a.classification.as_deref().filter(|c| !c.is_empty()) {
-            if c.starts_with('(') {
-                s.push_str(c);
-            } else {
-                s.push_str(&format!("({c})"));
-            }
-            s.push(' ');
-        }
-        s.push_str(&a.description);
-        if let Some(copies) = a.copies.filter(|&c| c > 1) {
-            s.push_str(&format!(" ({copies})"));
-        }
-        if a.notal {
-            s.push_str(" (NOTAL)");
-        }
-        if a.separate_cover {
-            s.push_str(" (sep cover)");
-        }
-        s
-    };
+    let describe = |a: &mfr_core::AttachmentItem| a.formatted_description();
 
     let (heading, alt) = if n == 1 {
         ("Attachment:".to_string(), "Attachment (listed on next page)".to_string())
@@ -929,7 +1191,7 @@ fn paginate(blocks: &mut Vec<Block>, cap_first: usize, cap_cont: usize) -> Pagin
     let mut orphan_detected = false;
     let mut pulled = 0;
     let mut attachments_overflow = false;
-    let mut sig_pull_attempted = false;
+    let mut sig_pull_attempted: Vec<usize> = Vec::new();
     let (mut i, mut start) = (0usize, 0usize);
 
     while i < blocks.len() {
@@ -966,8 +1228,11 @@ fn paginate(blocks: &mut Vec<Block>, cap_first: usize, cap_cont: usize) -> Pagin
         // Hard rule: the signature block never starts a continuation page without at least
         // 2 lines of text. Detect it up front (doesn't fit here, or would land on a
         // continuation page with < 2 text lines) and pull text lines along.
-        if blocks[i].kind == BlockKind::Signature && start == 0 && !sig_pull_attempted {
-            sig_pull_attempted = true;
+        if blocks[i].kind == BlockKind::Signature
+            && start == 0
+            && !sig_pull_attempted.contains(&i)
+        {
+            sig_pull_attempted.push(i);
             let fits = remaining <= avail;
             let text_here = placements
                 .iter()

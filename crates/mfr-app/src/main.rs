@@ -1,5 +1,7 @@
 mod diagnostics;
 mod editor;
+mod landing;
+mod mfr_file;
 mod modals;
 mod preview;
 mod text_input;
@@ -9,16 +11,21 @@ mod workspace;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use gpui::{
-    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
+    App, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions,
+    WeakEntity, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 
 use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
-    DismissOverlay, OpenCommandPalette, OpenPeopleModal, OpenRecentLibrary, OpenTemplateGallery,
-    ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, WorkspaceView,
+    DismissOverlay, GoHome, OpenCommandPalette, OpenMfrFile, OpenPeopleModal, OpenRecentLibrary,
+    OpenSettings, OpenTemplateGallery, SaveMfrFile, SaveMfrFileAs, ToggleDiagnosticsDrawer,
+    TogglePreview, ToggleSidebar, WorkspaceView,
 };
 
 actions!(mfr_app, [Quit]);
@@ -42,9 +49,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("0"), ZoomFit, Some("Workspace")),
         KeyBinding::new(bind!("shift-g"), ToggleGuides, Some("Workspace")),
         KeyBinding::new(bind!("e"), OpenExport, Some("Workspace")),
-        KeyBinding::new(bind!("shift-s"), OpenPeopleModal, Some("Workspace")),
+        KeyBinding::new(bind!(","), OpenSettings, Some("Workspace")),
+        KeyBinding::new(bind!("s"), SaveMfrFile, Some("Workspace")),
+        KeyBinding::new(bind!("shift-s"), SaveMfrFileAs, Some("Workspace")),
+        KeyBinding::new(bind!("o"), OpenMfrFile, Some("Workspace")),
+        KeyBinding::new(bind!("shift-o"), OpenRecentLibrary, Some("Workspace")),
+        KeyBinding::new(bind!("shift-p"), OpenPeopleModal, Some("Workspace")),
         KeyBinding::new(bind!("k"), OpenCommandPalette, Some("Workspace")),
-        KeyBinding::new(bind!("o"), OpenRecentLibrary, Some("Workspace")),
         KeyBinding::new(bind!("n"), OpenTemplateGallery, Some("Workspace")),
         KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
         KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
@@ -54,13 +65,23 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Native menu bar: Quit, File, standard Edit items (routed to the focused text field), View.
+/// Native menu bar: Quit, Settings, File (.mfr Save/Open + Export), Edit, View.
 fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("MFR Studio").items([MenuItem::action("Quit MFR Studio", Quit)]),
+        Menu::new("MFR Studio").items([
+            MenuItem::action("Settings\u{2026}", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit MFR Studio", Quit),
+        ]),
         Menu::new("File").items([
+            MenuItem::action("Home / Landing", GoHome),
+            MenuItem::separator(),
             MenuItem::action("New from Template\u{2026}", OpenTemplateGallery),
+            MenuItem::action("Open .mfr\u{2026}", OpenMfrFile),
             MenuItem::action("Open Recent\u{2026}", OpenRecentLibrary),
+            MenuItem::separator(),
+            MenuItem::action("Save", SaveMfrFile),
+            MenuItem::action("Save As .mfr\u{2026}", SaveMfrFileAs),
             MenuItem::separator(),
             MenuItem::action("Export\u{2026}", OpenExport),
         ]),
@@ -88,8 +109,53 @@ fn set_menus(cx: &mut App) {
     ]);
 }
 
+type ActiveWorkspaceSlot = Rc<RefCell<Option<(WeakEntity<WorkspaceView>, AsyncApp)>>>;
+
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let mut initial_cli_paths = mfr_file::extract_cli_mfr_paths(std::env::args());
+    if initial_cli_paths.is_empty()
+        && let Some(path) = landing::parse_cli_mfr_arg(std::env::args())
+    {
+        initial_cli_paths.push(path);
+    }
+    let pending_open_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(initial_cli_paths));
+    let active_workspace: ActiveWorkspaceSlot = Rc::new(RefCell::new(None));
+
+    let app = gpui_platform::application();
+    {
+        let pending = pending_open_paths.clone();
+        let active = active_workspace.clone();
+        app.on_open_urls(move |urls| {
+            let paths: Vec<PathBuf> = urls
+                .into_iter()
+                .filter_map(|u| mfr_file::parse_open_url(&u))
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            if let Some((weak_ws, async_app)) = active.borrow().clone() {
+                let foreground = async_app.foreground_executor().clone();
+                foreground
+                    .spawn(async move {
+                        async_app.update(|cx| {
+                            if let Some(ws) = weak_ws.upgrade() {
+                                ws.update(cx, |ws, cx| {
+                                    for path in paths {
+                                        ws.open_mfr_file_path(path, cx);
+                                    }
+                                });
+                            }
+                            cx.activate(true);
+                        });
+                    })
+                    .detach();
+            } else {
+                pending.borrow_mut().extend(paths);
+            }
+        });
+    }
+
+    app.run(move |cx: &mut App| {
         bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -104,6 +170,8 @@ fn main() {
         cx.activate(true);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let pending_for_window = pending_open_paths.clone();
+        let active_for_window = active_workspace.clone();
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -116,8 +184,23 @@ fn main() {
                 app_id: Some("mil.mfrstudio.app".into()),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| WorkspaceView::new(window, cx));
+            move |window, cx| {
+                let mut initial_paths: Vec<PathBuf> =
+                    pending_for_window.borrow_mut().drain(..).collect();
+                let first_file = if initial_paths.is_empty() {
+                    None
+                } else {
+                    Some(initial_paths.remove(0))
+                };
+                let view = cx.new(|cx| WorkspaceView::new_with_file(first_file, window, cx));
+                if !initial_paths.is_empty() {
+                    view.update(cx, |ws, cx| {
+                        for path in initial_paths {
+                            ws.open_mfr_file_path(path, cx);
+                        }
+                    });
+                }
+                *active_for_window.borrow_mut() = Some((view.downgrade(), cx.to_async()));
                 let handle = view.focus_handle(cx);
                 window.focus(&handle, cx);
                 view

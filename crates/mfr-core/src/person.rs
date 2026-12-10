@@ -333,12 +333,26 @@ impl PersonRecord {
             DocumentKind::OfficialMemo
             | DocumentKind::InTurnMemo
             | DocumentKind::IndorsementMemo => {
-                let mut name_line = format!(
-                    "{}, {}, {}",
-                    self.uppercase_full_name(),
-                    self.rank.signature_block_display(),
-                    self.branch.as_str()
+                // Civilians sign with grade and "DAF" (AFH 33-337 p. 170): `GS-15, DAF`.
+                let civilian = matches!(self.rank, Rank::Gs(_) | Rank::Ses | Rank::Civilian);
+                let air_force = matches!(
+                    self.branch,
+                    Branch::USAF | Branch::USSF | Branch::USAFR | Branch::ANG | Branch::DAF
                 );
+                let service = if civilian && air_force {
+                    Branch::DAF.as_str()
+                } else {
+                    self.branch.as_str()
+                };
+                let mut name_line = match self.rank {
+                    // An ungraded civilian has no grade to show: `JANE A. DOE, DAF`.
+                    Rank::Civilian => format!("{}, {service}", self.uppercase_full_name()),
+                    rank => format!(
+                        "{}, {}, {service}",
+                        self.uppercase_full_name(),
+                        rank.signature_block_display()
+                    ),
+                };
                 if let Some(cred) = &self.credentials {
                     let trimmed = cred.trim();
                     if !trimmed.is_empty() {
@@ -403,6 +417,25 @@ mod tests {
 
     fn sample_colonel() -> PersonRecord {
         person_with_rank("Margarette", "Lewis", Rank::Col)
+    }
+
+    #[test]
+    fn civilian_signature_uses_grade_and_daf() {
+        // AFH 33-337 p. 171 example: `ELLEN C. CAMPANA, GS-15, DAF`.
+        let mut civ = person_with_rank("Ellen", "Campana", Rank::Gs(15));
+        civ.middle_initial = Some("C".into());
+        let sig = civ.to_signature_block(DocumentKind::OfficialMemo);
+        assert_eq!(sig.name_line, "ELLEN C. CAMPANA, GS-15, DAF");
+
+        civ.rank = Rank::Civilian;
+        let sig = civ.to_signature_block(DocumentKind::OfficialMemo);
+        assert_eq!(sig.name_line, "ELLEN C. CAMPANA, DAF");
+
+        // Other services' civilians keep their own department.
+        civ.rank = Rank::Gs(13);
+        civ.branch = Branch::USA;
+        let sig = civ.to_signature_block(DocumentKind::OfficialMemo);
+        assert_eq!(sig.name_line, "ELLEN C. CAMPANA, GS-13, USA");
     }
 
     #[test]

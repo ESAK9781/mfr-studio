@@ -723,8 +723,8 @@ fn write_authority_and_signatures(
     }
 
     // Standard memos: 5th line below last text / authority line (4 blank lines before name,
-    // or 3 blank lines before //SIGNED//). Explanatory notes: compact 2-line gap.
-    let blank_lines_before_name = if compact_explanatory { 2 } else { 4 };
+    // or 3 blank lines before //SIGNED//). Explanatory notes: one blank line, last name only.
+    let blank_lines_before_name = if compact_explanatory { 1 } else { 4 };
 
     match (dual_left, primary) {
         (Some(left_sig), Some(right_sig)) => {
@@ -756,21 +756,24 @@ fn write_authority_and_signatures(
     true
 }
 
-fn signature_lines(sig: &SignatureBlock, compact_explanatory: bool) -> Vec<&str> {
+fn signature_lines(sig: &SignatureBlock, compact_explanatory: bool) -> Vec<String> {
+    // AFH 33-337 p. 188: explanatory notes are signed with the last name only.
+    if compact_explanatory {
+        let last = extract_last_name(&sig.name_line);
+        return if last.is_empty() { Vec::new() } else { vec![last] };
+    }
     let mut lines = Vec::new();
-    let name = sig.name_line.trim();
-    if !name.is_empty() {
-        lines.push(name);
-    }
-    let title = sig.title_or_office_line.trim();
-    if !title.is_empty() {
-        lines.push(title);
-    }
-    if !compact_explanatory
-        && let Some(org) = sig.organization_line.as_deref().map(str::trim)
-        && !org.is_empty()
+    for line in [
+        Some(sig.name_line.trim()),
+        Some(sig.title_or_office_line.trim()),
+        sig.organization_line.as_deref().map(str::trim),
+    ]
+    .into_iter()
+    .flatten()
     {
-        lines.push(org);
+        if !line.is_empty() {
+            lines.push(line.to_string());
+        }
     }
     lines
 }
@@ -1059,7 +1062,7 @@ fn write_closing_elements(
         }
     }
 
-    // Indorsements (`1st Ind`, `2nd Ind`, ...) for IndorsementMemo or whenever populated.
+    // Indorsements (`1st Ind`, `2d Ind`, ...) for IndorsementMemo or whenever populated.
     for ind in &doc.indorsements {
         write_indorsement(out, ind, doc.date_format, ctx);
     }
@@ -2151,7 +2154,7 @@ mod tests {
 
         // Attachments, cc:, DISTRIBUTION:, AFD
         assert!(xml.contains("2 Attachments:"));
-        assert!(xml.contains("20 FW Readiness Checklist, 10 Oct 26 (U) (2)"));
+        assert!(xml.contains("20 FW Readiness Checklist, 10 Oct 26 (U)(2)"));
         assert!(xml.contains("ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)"));
         assert!(xml.contains(">cc:</w:t>"));
         assert!(xml.contains("HQ ACC/A3 wo/Atch"));
@@ -2342,6 +2345,10 @@ mod tests {
         assert!(expl_xml.contains("15 Oct 26"));
         assert!(!expl_xml.contains("SUBJECT:"));
         assert!(!expl_xml.contains("79th Fighter Squadron"));
+        // AFH 33-337 p. 188: explanatory notes are signed with the last name only.
+        assert!(expl_xml.contains(">VANCE</w:t>"));
+        assert!(!expl_xml.contains("JORDAN K. VANCE"));
+        assert!(!expl_xml.contains(">79 FS/DO</w:t>"));
         assert!(!zip_text(&expl_files, "word/header1.xml").contains("DEPARTMENT OF THE AIR FORCE"));
 
         // Compact Note MFR

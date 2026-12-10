@@ -82,6 +82,19 @@ fn check_orphans(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     if paras.len() < 2 {
         return;
     }
+    // A subdivided memo with a single main paragraph is numbered `1.` with no `2.`, breaking
+    // the cardinal rule of subdivision ("never use a 1 without a 2", p. 181).
+    let mains: Vec<_> = paras.iter().filter(|p| p.depth == 0).collect();
+    if let [only] = mains.as_slice() {
+        out.push(Diagnostic::new(
+            "TNQ-BODY-002",
+            Severity::Warning,
+            "Only one main paragraph is numbered (\"1.\" without a \"2.\"); add a second main paragraph or restructure the subparagraphs.",
+            "AFH 33-337, p. 169 & p. 181",
+            DiagnosticTarget::Paragraph(only.id),
+            None,
+        ));
+    }
     for (idx, p) in paras.iter().enumerate() {
         if p.depth == 0 {
             continue;
@@ -252,6 +265,24 @@ mod tests {
         assert_eq!(count(&multi, "TNQ-BODY-001"), 0);
         assert!(strip_manual_label("1.5 million").is_none());
         assert_eq!(strip_manual_label("(a)").unwrap(), "");
+    }
+
+    #[test]
+    fn body_002_single_numbered_main_paragraph_with_subparagraphs() {
+        // `1.` / `a.` / `b.` with no `2.` violates "never a 1 without a 2".
+        let lone_main = doc_with(vec![
+            Paragraph::new(0, "Only main idea."),
+            Paragraph::new(1, "a."),
+            Paragraph::new(1, "b."),
+        ]);
+        assert_eq!(count(&lone_main, "TNQ-BODY-002"), 1);
+        let fixed = doc_with(vec![
+            Paragraph::new(0, "Main idea."),
+            Paragraph::new(1, "a."),
+            Paragraph::new(1, "b."),
+            Paragraph::new(0, "Second main idea."),
+        ]);
+        assert_eq!(count(&fixed, "TNQ-BODY-002"), 0);
     }
 
     #[test]

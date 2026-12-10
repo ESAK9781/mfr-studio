@@ -1,14 +1,13 @@
 //! Multi-format exporters (PDF, DOCX, Markdown, Plain Text) for AFH 33-337 memorandums.
 
 pub mod docx;
-mod flow;
 pub mod markdown;
 pub mod pdf;
 pub mod plaintext;
 
 pub use docx::DocxExporter;
 pub use markdown::MarkdownExporter;
-pub use pdf::{PdfExportOptions, PdfExporter, layout_for_export, signature_rect_to_pdf_coords};
+pub use pdf::{PdfExportOptions, PdfExporter, signature_rect_to_pdf_coords};
 pub use plaintext::{PlainTextExporter, export_clipboard_text};
 
 use mfr_core::{AttachmentItem, MfrDocument, ReferenceItem, format_date};
@@ -94,54 +93,13 @@ pub(crate) fn format_reference_citation(item: &ReferenceItem) -> String {
 }
 
 pub(crate) fn format_attachment_description(item: &AttachmentItem) -> String {
-    let mut out = item.description.trim().to_string();
-
-    if let Some(cls) = &item.classification {
-        let trimmed = cls.trim();
-        if !trimmed.is_empty() {
-            let tag = if trimmed.starts_with('(') && trimmed.ends_with(')') {
-                trimmed.to_string()
-            } else {
-                format!("({trimmed})")
-            };
-            if !out.contains(&tag) {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(&tag);
-            }
-        }
-    }
-
-    if let Some(copies) = item.copies
-        && copies > 1
-    {
-        let tag = format!("({copies})");
-        if !out.contains(&tag) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(&tag);
-        }
-    }
-
-    if item.separate_cover && !out.to_ascii_lowercase().contains("sep cover") {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str("(sep cover)");
-    }
-
-    if item.notal && !out.to_ascii_uppercase().contains("(NOTAL)") {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str("(NOTAL)");
-    }
-
-    out
+    // Single source of truth shared with `mfr-layout` (PDF / live preview):
+    // `desc (U)(2) (sep cover) (NOTAL)` per AFH 33-337 p. 172.
+    item.formatted_description()
 }
 
+/// Military indorsement ordinals (AFH 33-337 p. 182): `1st`, `2d`, `3d`, `4th` (never `2nd` / `3rd`).
+/// Matches `IndorsementBlock::ordinal_label` in `mfr-core`.
 pub(crate) fn format_ordinal(n: u8) -> String {
     let rem100 = n % 100;
     let suffix = if (11..=13).contains(&rem100) {
@@ -149,8 +107,7 @@ pub(crate) fn format_ordinal(n: u8) -> String {
     } else {
         match n % 10 {
             1 => "st",
-            2 => "nd",
-            3 => "rd",
+            2 | 3 => "d",
             _ => "th",
         }
     };
@@ -508,7 +465,7 @@ mod tests {
             "\n",
             "\n",
             "2 Attachments:\n",
-            "1. 20 FW Readiness Checklist, 10 Oct 26 (U) (2)\n",
+            "1. 20 FW Readiness Checklist, 10 Oct 26 (U)(2)\n",
             "2. ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)\n",
             "\n",
             "cc:\n",
@@ -563,7 +520,7 @@ mod tests {
             "\n",
             "### 2 Attachments\n",
             "\n",
-            "1. 20 FW Readiness Checklist, 10 Oct 26 (U) (2)\n",
+            "1. 20 FW Readiness Checklist, 10 Oct 26 (U)(2)\n",
             "2. ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)\n",
             "\n",
             "**cc:**\n",
@@ -592,9 +549,7 @@ mod tests {
             "Coordinated verbally with 20 FW/JA on 14 Oct 26; legal concurred with no\n",
             "changes to the draft waiver language.\n",
             "\n",
-            "\n",
-            "                                          JORDAN K. VANCE\n",
-            "                                          79 FS/DO\n",
+            "                                          VANCE\n",
         );
         assert_eq!(txt, expected_txt);
         assert!(!txt.contains("SUBJECT:"));
@@ -611,8 +566,7 @@ mod tests {
             "\n",
             "Coordinated verbally with 20 FW/JA on 14 Oct 26; legal concurred with no changes to the draft waiver language.\n",
             "\n",
-            "> **JORDAN K. VANCE**\\\n",
-            "> 79 FS/DO\n",
+            "> **VANCE**\n",
         );
         assert_eq!(md, expected_md);
 
@@ -712,13 +666,13 @@ mod tests {
         ));
         assert!(ind_txt.contains("MEMORANDUM FOR  20 FW/CC"));
         assert!(ind_txt.contains(
-            "2nd Ind, 20 FW/CC                                              17 October 2026"
+            "2d Ind, 20 FW/CC                                               17 October 2026"
         ));
 
         let ind_md =
             String::from_utf8(export_document(&ind_doc, ExportFormat::Markdown).unwrap()).unwrap();
         assert!(ind_md.contains("## 1st Ind, 20 OG/CC"));
-        assert!(ind_md.contains("## 2nd Ind, 20 FW/CC"));
+        assert!(ind_md.contains("## 2d Ind, 20 FW/CC"));
     }
 
     #[test]
@@ -825,8 +779,8 @@ mod tests {
     #[test]
     fn helper_ordinals_and_last_names() {
         assert_eq!(format_ordinal(1), "1st");
-        assert_eq!(format_ordinal(2), "2nd");
-        assert_eq!(format_ordinal(3), "3rd");
+        assert_eq!(format_ordinal(2), "2d");
+        assert_eq!(format_ordinal(3), "3d");
         assert_eq!(format_ordinal(4), "4th");
         assert_eq!(format_ordinal(11), "11th");
         assert_eq!(format_ordinal(12), "12th");
@@ -969,5 +923,88 @@ mod tests {
         let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
         assert!(md.contains("A \\| B"), "{md}");
         assert!(!md.contains("A \\\\| B"), "double-escaped pipe: {md}");
+    }
+
+    // ---- Tasker 23 export-audit regressions: cross-format parity ----------------------
+
+    /// Words the PDF draws (layout elements in reading order, minus letterhead and page numbers).
+    fn pdf_words(doc: &MfrDocument) -> Vec<String> {
+        use mfr_layout::ElementKind;
+        let r = mfr_layout::layout_document(doc);
+        let mut rows: Vec<(usize, i32, f32, String)> = Vec::new();
+        for page in &r.pages {
+            for e in &page.elements {
+                if matches!(
+                    e.kind,
+                    ElementKind::PageNumber
+                        | ElementKind::LetterheadDepartment
+                        | ElementKind::LetterheadOrganization
+                ) {
+                    continue;
+                }
+                rows.push((page.index, (e.y_pt * 10.0).round() as i32, e.x_pt, e.text.clone()));
+            }
+        }
+        rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+        rows.iter()
+            .flat_map(|r| r.3.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn text_words(doc: &MfrDocument) -> Vec<String> {
+        let txt = String::from_utf8(export_document(doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let letterhead = [
+            doc.letterhead.department_line.trim(),
+            doc.letterhead.organization_line.trim(),
+        ];
+        txt.lines()
+            .filter(|l| !letterhead.contains(&l.trim()))
+            .flat_map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn parity_fixtures() -> Vec<(&'static str, MfrDocument)> {
+        let mut indorsed = official_memo_fixture();
+        indorsed.kind = DocumentKind::IndorsementMemo;
+        indorsed.add_indorsement("20 OG/CC", "20 FW/CC").paragraphs =
+            vec![Paragraph::new(0, "Concur. Recommend approval.")];
+        let mut in_turn = official_memo_fixture();
+        in_turn.kind = DocumentKind::InTurnMemo;
+        vec![
+            ("separate-page MFR", separate_page_mfr_fixture()),
+            ("official memo", official_memo_fixture()),
+            ("in turn", in_turn),
+            ("indorsement", indorsed),
+            ("explanatory note", explanatory_note_fixture()),
+            ("compact note", compact_note_fixture()),
+        ]
+    }
+
+    #[test]
+    fn pdf_and_plain_text_carry_the_same_words_in_the_same_order() {
+        for (label, doc) in parity_fixtures() {
+            let mut pdf = pdf_words(&doc);
+            let mut txt = text_words(&doc);
+            if label == "compact note" {
+                // The PDF sets the sign-off on its own lines; text/markdown keep it inline in
+                // parentheses (SPEC "inline"), so compare the words without that punctuation.
+                for w in pdf.iter_mut().chain(txt.iter_mut()) {
+                    *w = w.trim_matches(|c| matches!(c, '(' | ')' | ',')).to_string();
+                }
+            }
+            if doc.dual_signature_left.is_some() {
+                // Side-by-side signature columns interleave row by row in reading order.
+                pdf.sort();
+                txt.sort();
+            }
+            if pdf != txt {
+                let first = pdf.iter().zip(&txt).position(|(a, b)| a != b).unwrap_or(pdf.len().min(txt.len()));
+                panic!(
+                    "{label}: PDF and plain-text word streams diverge at word {first}\n pdf: {:?}\n txt: {:?}",
+                    &pdf[first.saturating_sub(3)..(first + 6).min(pdf.len())],
+                    &txt[first.saturating_sub(3)..(first + 6).min(txt.len())],
+                );
+            }
+        }
     }
 }
