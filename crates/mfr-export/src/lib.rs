@@ -1,6 +1,12 @@
 //! Multi-format exporters (PDF, DOCX, Markdown, Plain Text) for AFH 33-337 memorandums.
 
-use mfr_core::{MfrDocument, compute_paragraph_labels};
+pub mod markdown;
+pub mod plaintext;
+
+pub use markdown::MarkdownExporter;
+pub use plaintext::{PlainTextExporter, export_clipboard_text};
+
+use mfr_core::{AttachmentItem, MfrDocument, ReferenceItem, format_date};
 use mfr_layout::{LayoutMetrics, compute_layout_metrics};
 use thiserror::Error;
 
@@ -27,79 +33,12 @@ pub trait Exporter {
     fn export_bytes(&self, doc: &MfrDocument, metrics: &LayoutMetrics) -> Result<Vec<u8>>;
 }
 
-/// Plain-text exporter preserving AFH 33-337 double-space header rules and paragraph numbering.
-pub struct PlainTextExporter;
-
-impl Exporter for PlainTextExporter {
-    fn format(&self) -> ExportFormat {
-        ExportFormat::PlainText
-    }
-
-    fn export_bytes(&self, doc: &MfrDocument, _metrics: &LayoutMetrics) -> Result<Vec<u8>> {
-        let mut out = String::new();
-        out.push_str(&format!("{:>78}\n\n", doc.formatted_date()));
-
-        if let Some((first, rest)) = doc.memorandum_for.split_first() {
-            out.push_str(&format!("MEMORANDUM FOR  {first}\n"));
-            for addr in rest {
-                out.push_str(&format!("                {addr}\n"));
-            }
-        }
-        if let Some(attn) = &doc.attention {
-            out.push_str(&format!("                ATTENTION: {attn}\n"));
-        }
-        if let Some(from) = &doc.from {
-            out.push_str(&format!("\nFROM:  {}\n", from.org_symbol));
-            if let Some(street) = &from.street_address {
-                out.push_str(&format!("       {street}\n"));
-            }
-            if let Some(csz) = &from.city_state_zip {
-                out.push_str(&format!("       {csz}\n"));
-            }
-        }
-        if !doc.subject.is_empty() {
-            out.push_str(&format!("\nSUBJECT:  {}\n", doc.subject));
-        }
-
-        let labels = compute_paragraph_labels(&doc.paragraphs);
-        for (p, lbl) in doc.paragraphs.iter().zip(labels.iter()) {
-            let indent = "    ".repeat(p.depth as usize);
-            if lbl.text.is_empty() {
-                out.push_str(&format!("\n{indent}{}\n", p.text));
-            } else {
-                out.push_str(&format!("\n{indent}{}  {}\n", lbl.text, p.text));
-            }
-        }
-
-        if let Some(auth) = &doc.authority_line {
-            out.push_str(&format!("\n{:>42}{auth}\n", ""));
-        }
-        if let Some(sig) = &doc.signature {
-            out.push_str("\n\n\n\n");
-            if sig.electronic_signed_stamp {
-                out.push_str(&format!("{:>42}//SIGNED//\n", ""));
-            }
-            out.push_str(&format!("{:>42}{}\n", "", sig.name_line));
-            out.push_str(&format!("{:>42}{}\n", "", sig.title_or_office_line));
-            if let Some(org) = &sig.organization_line {
-                out.push_str(&format!("{:>42}{org}\n", ""));
-            }
-        }
-
-        Ok(out.into_bytes())
-    }
-}
-
 /// Convenience helper for exporting a document in any supported [`ExportFormat`].
 pub fn export_document(doc: &MfrDocument, format: ExportFormat) -> Result<Vec<u8>> {
     let metrics = compute_layout_metrics(doc);
     match format {
         ExportFormat::PlainText => PlainTextExporter.export_bytes(doc, &metrics),
-        ExportFormat::Markdown => {
-            // Stub: full Markdown exporter is assigned in TASKS.md (Task E3)
-            let txt = String::from_utf8_lossy(&PlainTextExporter.export_bytes(doc, &metrics)?).into_owned();
-            Ok(format!("```text\n{txt}```\n").into_bytes())
-        }
+        ExportFormat::Markdown => MarkdownExporter.export_bytes(doc, &metrics),
         ExportFormat::Pdf => Err(ExportError::Failed(
             "PDF exporter implementation assigned to Task E1".into(),
         )),
@@ -109,9 +48,341 @@ pub fn export_document(doc: &MfrDocument, format: ExportFormat) -> Result<Vec<u8
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared AFH 33-337 formatting helpers used by plain-text and Markdown exporters
+// ---------------------------------------------------------------------------
+
+pub(crate) fn format_subject_with_suspense(doc: &MfrDocument) -> String {
+    let mut subject = doc.subject.trim().to_string();
+    if let Some(suspense) = doc.suspense_date {
+        let upper = subject.to_ascii_uppercase();
+        if !upper.contains("SUSPENSE") && !upper.contains("SUSP:") {
+            let formatted = format_date(suspense, doc.date_format);
+            if subject.is_empty() {
+                subject = format!("(SUSPENSE: {formatted})");
+            } else {
+                subject.push_str(&format!(" (SUSPENSE: {formatted})"));
+            }
+        }
+    }
+    subject
+}
+
+pub(crate) fn format_attention_line(attn: &str) -> String {
+    let trimmed = attn.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("ATTENTION:")
+        || upper.starts_with("ATTN:")
+        || upper.starts_with("THROUGH:")
+    {
+        trimmed.to_string()
+    } else {
+        format!("ATTENTION: {trimmed}")
+    }
+}
+
+pub(crate) fn format_reference_citation(item: &ReferenceItem) -> String {
+    let mut out = item.citation.trim().to_string();
+    if item.notal && !out.to_ascii_uppercase().contains("(NOTAL)") {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("(NOTAL)");
+    }
+    out
+}
+
+pub(crate) fn format_attachment_description(item: &AttachmentItem) -> String {
+    let mut out = item.description.trim().to_string();
+
+    if let Some(cls) = &item.classification {
+        let trimmed = cls.trim();
+        if !trimmed.is_empty() {
+            let tag = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+                trimmed.to_string()
+            } else {
+                format!("({trimmed})")
+            };
+            if !out.contains(&tag) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&tag);
+            }
+        }
+    }
+
+    if let Some(copies) = item.copies
+        && copies > 1
+    {
+        let tag = format!("({copies})");
+        if !out.contains(&tag) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&tag);
+        }
+    }
+
+    if item.separate_cover && !out.to_ascii_lowercase().contains("sep cover") {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("(sep cover)");
+    }
+
+    if item.notal && !out.to_ascii_uppercase().contains("(NOTAL)") {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("(NOTAL)");
+    }
+
+    out
+}
+
+pub(crate) fn format_ordinal(n: u8) -> String {
+    let rem100 = n % 100;
+    let suffix = if (11..=13).contains(&rem100) {
+        "th"
+    } else {
+        match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{n}{suffix}")
+}
+
+pub(crate) fn index_to_alpha(n: usize) -> String {
+    if n == 0 {
+        return "a".to_string();
+    }
+    let mut num = n;
+    let mut out = String::new();
+    while num > 0 {
+        let rem = (num - 1) % 26;
+        out.insert(0, (b'a' + rem as u8) as char);
+        num = (num - 1) / 26;
+    }
+    out
+}
+
+pub(crate) fn extract_last_name(name_line: &str) -> String {
+    let base = name_line.split(',').next().unwrap_or("").trim();
+    let mut tokens: Vec<&str> = base.split_whitespace().collect();
+    if tokens.len() >= 2 {
+        let last_upper = tokens
+            .last()
+            .copied()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_uppercase();
+        if matches!(last_upper.as_str(), "JR" | "SR" | "II" | "III" | "IV" | "V") {
+            tokens.pop();
+        }
+    }
+    tokens.last().copied().unwrap_or("").to_string()
+}
+
+pub(crate) fn explanatory_header(doc: &MfrDocument) -> &str {
+    if let Some(first) = doc.memorandum_for.first() {
+        let trimmed = first.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == "MR ATTACHED" || upper == "MR ON REVERSE" {
+            return trimmed;
+        }
+    }
+    "MEMO FOR RECORD"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mfr_core::{
+        AttachmentItem, CourtesyCopyItem, DateFormat, DocumentKind, IndorsementBlock,
+        LetterheadConfig, LetterheadMode, OriginAddress, Paragraph, ReferenceItem, SignatureBlock,
+    };
+
+    fn test_uuid(n: u8) -> String {
+        format!("00000000-0000-0000-0000-0000000000{n:02}")
+    }
+
+    fn separate_page_mfr_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Summary of Flight Safety Coordination");
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.date_format = DateFormat::MilitaryLong;
+        doc.letterhead = LetterheadConfig {
+            mode: LetterheadMode::ComputerGenerated,
+            department_line: "DEPARTMENT OF THE AIR FORCE".into(),
+            organization_line: "20TH FIGHTER WING (ACC)".into(),
+            show_seal: true,
+        };
+        doc.paragraphs = vec![
+            Paragraph::new(
+                0,
+                "On 14 October 2026, representatives from 79 FS/DO and 20 FW/SE met to review updated local flying area separation procedures and confirm compliance with wing safety guidance.",
+            ),
+            Paragraph::new(
+                1,
+                "All aircrew will review the updated departure corridor map prior to local sorties starting 1 November 2026.",
+            ),
+            Paragraph::new(
+                1,
+                "Squadron scheduling will incorporate a five-minute safety brief during weekly mass briefings.",
+            ),
+            Paragraph::new(
+                0,
+                "Direct questions regarding this record to Maj Jordan K. Vance at DSN 555-0142.",
+            ),
+        ];
+        doc.signature = Some(SignatureBlock {
+            name_line: "JORDAN K. VANCE".into(),
+            title_or_office_line: "79 FS/DO".into(),
+            organization_line: None,
+            electronic_signed_stamp: true,
+            person_id: None,
+        });
+        doc.attachments = vec![AttachmentItem {
+            id: test_uuid(1).parse().unwrap(),
+            description: "79 FS Departure Corridor Map, 14 Oct 26".into(),
+            classification: None,
+            copies: None,
+            separate_cover: false,
+            notal: false,
+        }];
+        doc
+    }
+
+    fn official_memo_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Updated Squadron Readiness Reporting Standards");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.date_format = DateFormat::MilitaryLong;
+        doc.letterhead = LetterheadConfig {
+            mode: LetterheadMode::ComputerGenerated,
+            department_line: "DEPARTMENT OF THE AIR FORCE".into(),
+            organization_line: "20TH FIGHTER WING (ACC)".into(),
+            show_seal: true,
+        };
+        doc.memorandum_for = vec!["79 FS/CC".into(), "55 FS/CC".into()];
+        doc.attention = Some("Maj Thomas Moore".into());
+        doc.from = Some(OriginAddress {
+            org_symbol: "20 FW/CC".into(),
+            street_address: Some("524 Stuart St".into()),
+            city_state_zip: Some("Shaw AFB SC  29152-5000".into()),
+        });
+        doc.suspense_date = Some("2026-11-01".parse().unwrap());
+        doc.references = vec![
+            ReferenceItem {
+                id: test_uuid(2).parse().unwrap(),
+                citation: "AFMAN 33-326, 25 November 2011, Preparing Official Communications".into(),
+                notal: false,
+            },
+            ReferenceItem {
+                id: test_uuid(3).parse().unwrap(),
+                citation: "ACC/A3 Memo, 12 August 2026, Wing Readiness Reporting".into(),
+                notal: true,
+            },
+        ];
+        doc.paragraphs = vec![
+            Paragraph::new(
+                0,
+                "This memorandum establishes updated readiness reporting timelines across all operational fighter squadrons.",
+            ),
+            Paragraph::new(
+                0,
+                "If you have any questions, contact Capt Alex Morgan at DSN 555-0199 or alex.morgan@us.af.mil.",
+            ),
+        ];
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        doc.dual_signature_left = Some(SignatureBlock {
+            name_line: "JANE A. DOE, Capt, USAF".into(),
+            title_or_office_line: "Chief, Readiness Plans".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc.signature = Some(SignatureBlock {
+            name_line: "MARGARETTE S. LEWIS, Colonel, USAF".into(),
+            title_or_office_line: "Vice Commander".into(),
+            organization_line: None,
+            electronic_signed_stamp: true,
+            person_id: None,
+        });
+        doc.attachments = vec![
+            AttachmentItem {
+                id: test_uuid(4).parse().unwrap(),
+                description: "20 FW Readiness Checklist, 10 Oct 26".into(),
+                classification: Some("U".into()),
+                copies: Some(2),
+                separate_cover: false,
+                notal: false,
+            },
+            AttachmentItem {
+                id: test_uuid(5).parse().unwrap(),
+                description: "ACC Readiness Supplement, 1 Sep 26".into(),
+                classification: None,
+                copies: None,
+                separate_cover: true,
+                notal: true,
+            },
+        ];
+        doc.courtesy_copies = vec![
+            CourtesyCopyItem {
+                id: test_uuid(6).parse().unwrap(),
+                recipient: "HQ ACC/A3".into(),
+                note: Some("wo/Atch".into()),
+            },
+            CourtesyCopyItem {
+                id: test_uuid(7).parse().unwrap(),
+                recipient: "20 OG/CC".into(),
+                note: None,
+            },
+        ];
+        doc.distribution = vec!["79 FS/DO".into(), "55 FS/DO".into()];
+        doc.automated_file_designator = Some("AFD: 20FW/XP/readiness_2026.mfr".into());
+        doc
+    }
+
+    fn explanatory_note_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("");
+        doc.kind = DocumentKind::MfrExplanatoryNote;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.date_format = DateFormat::MilitaryLong; // Intentionally long; exporter must emit MilitaryShort
+        doc.paragraphs = vec![Paragraph::new(
+            0,
+            "Coordinated verbally with 20 FW/JA on 14 Oct 26; legal concurred with no changes to the draft waiver language.",
+        )];
+        doc.signature = Some(SignatureBlock {
+            name_line: "JORDAN K. VANCE".into(),
+            title_or_office_line: "79 FS/DO".into(),
+            organization_line: Some("79th Fighter Squadron".into()),
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc
+    }
+
+    fn compact_note_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("");
+        doc.kind = DocumentKind::MfrCompactNote;
+        doc.date = "2026-02-19".parse().unwrap();
+        doc.paragraphs = vec![Paragraph::new(
+            0,
+            "Verified schedule change with 79 FS/DO via phone.",
+        )];
+        doc.signature = Some(SignatureBlock {
+            name_line: "MARTEL R. WESTHALLER III, Colonel, USAF".into(),
+            title_or_office_line: "Commander".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc
+    }
 
     #[test]
     fn plain_text_export_formats_mfr_header() {
@@ -120,5 +391,525 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("MEMORANDUM FOR  RECORD"));
         assert!(text.contains("SUBJECT:  Export Smoke Test"));
+    }
+
+    #[test]
+    fn golden_separate_page_mfr_plain_text() {
+        let doc = separate_page_mfr_fixture();
+        let actual = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let expected = concat!(
+            "                         DEPARTMENT OF THE AIR FORCE\n",
+            "                           20TH FIGHTER WING (ACC)\n",
+            "\n",
+            "                                                               15 October 2026\n",
+            "\n",
+            "MEMORANDUM FOR  RECORD\n",
+            "\n",
+            "SUBJECT:  Summary of Flight Safety Coordination\n",
+            "\n",
+            "1.  On 14 October 2026, representatives from 79 FS/DO and 20 FW/SE met to\n",
+            "review updated local flying area separation procedures and confirm compliance\n",
+            "with wing safety guidance.\n",
+            "\n",
+            "    a.  All aircrew will review the updated departure corridor map prior to\n",
+            "local sorties starting 1 November 2026.\n",
+            "\n",
+            "    b.  Squadron scheduling will incorporate a five-minute safety brief during\n",
+            "weekly mass briefings.\n",
+            "\n",
+            "2.  Direct questions regarding this record to Maj Jordan K. Vance at DSN\n",
+            "555-0142.\n",
+            "\n",
+            "\n",
+            "\n",
+            "                                          //SIGNED//\n",
+            "                                          JORDAN K. VANCE\n",
+            "                                          79 FS/DO\n",
+            "\n",
+            "\n",
+            "Attachment:\n",
+            "79 FS Departure Corridor Map, 14 Oct 26\n",
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn golden_separate_page_mfr_markdown() {
+        let doc = separate_page_mfr_fixture();
+        let actual = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        let expected = concat!(
+            "# DEPARTMENT OF THE AIR FORCE\n",
+            "## 20TH FIGHTER WING (ACC)\n",
+            "\n",
+            "- **Date:** 15 October 2026\n",
+            "- **MEMORANDUM FOR:** RECORD\n",
+            "- **SUBJECT:** Summary of Flight Safety Coordination\n",
+            "\n",
+            "---\n",
+            "\n",
+            "1. On 14 October 2026, representatives from 79 FS/DO and 20 FW/SE met to review updated local flying area separation procedures and confirm compliance with wing safety guidance.\n",
+            "   - **a.** All aircrew will review the updated departure corridor map prior to local sorties starting 1 November 2026.\n",
+            "   - **b.** Squadron scheduling will incorporate a five-minute safety brief during weekly mass briefings.\n",
+            "\n",
+            "2. Direct questions regarding this record to Maj Jordan K. Vance at DSN 555-0142.\n",
+            "\n",
+            "---\n",
+            "\n",
+            "> //SIGNED//\\\n",
+            "> **JORDAN K. VANCE**\\\n",
+            "> 79 FS/DO\n",
+            "\n",
+            "### Attachment\n",
+            "\n",
+            "- 79 FS Departure Corridor Map, 14 Oct 26\n",
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn golden_official_memo_plain_text() {
+        let doc = official_memo_fixture();
+        let actual = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let expected = concat!(
+            "                         DEPARTMENT OF THE AIR FORCE\n",
+            "                           20TH FIGHTER WING (ACC)\n",
+            "\n",
+            "                                                               15 October 2026\n",
+            "\n",
+            "MEMORANDUM FOR  79 FS/CC\n",
+            "                55 FS/CC\n",
+            "                ATTENTION: Maj Thomas Moore\n",
+            "\n",
+            "FROM:  20 FW/CC\n",
+            "       524 Stuart St\n",
+            "       Shaw AFB SC  29152-5000\n",
+            "\n",
+            "SUBJECT:  Updated Squadron Readiness Reporting Standards (SUSPENSE: 1 November\n",
+            "          2026)\n",
+            "\n",
+            "References:  (a) AFMAN 33-326, 25 November 2011, Preparing Official\n",
+            "                 Communications\n",
+            "             (b) ACC/A3 Memo, 12 August 2026, Wing Readiness Reporting (NOTAL)\n",
+            "\n",
+            "1.  This memorandum establishes updated readiness reporting timelines across\n",
+            "all operational fighter squadrons.\n",
+            "\n",
+            "2.  If you have any questions, contact Capt Alex Morgan at DSN 555-0199 or\n",
+            "alex.morgan@us.af.mil.\n",
+            "\n",
+            "                                          FOR THE COMMANDER\n",
+            "\n",
+            "\n",
+            "\n",
+            "                                          //SIGNED//\n",
+            "JANE A. DOE, Capt, USAF                   MARGARETTE S. LEWIS, Colonel, USAF\n",
+            "Chief, Readiness Plans                    Vice Commander\n",
+            "\n",
+            "\n",
+            "2 Attachments:\n",
+            "1. 20 FW Readiness Checklist, 10 Oct 26 (U) (2)\n",
+            "2. ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)\n",
+            "\n",
+            "cc:\n",
+            "HQ ACC/A3 wo/Atch\n",
+            "20 OG/CC\n",
+            "\n",
+            "DISTRIBUTION:\n",
+            "79 FS/DO\n",
+            "55 FS/DO\n",
+            "\n",
+            "\n",
+            "AFD: 20FW/XP/readiness_2026.mfr\n",
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn golden_official_memo_markdown() {
+        let doc = official_memo_fixture();
+        let actual = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        let expected = concat!(
+            "# DEPARTMENT OF THE AIR FORCE\n",
+            "## 20TH FIGHTER WING (ACC)\n",
+            "\n",
+            "- **Date:** 15 October 2026\n",
+            "- **MEMORANDUM FOR:**\n",
+            "  - 79 FS/CC\n",
+            "  - 55 FS/CC\n",
+            "- **ATTENTION:** Maj Thomas Moore\n",
+            "- **FROM:**\n",
+            "  - 20 FW/CC\n",
+            "  - 524 Stuart St\n",
+            "  - Shaw AFB SC  29152-5000\n",
+            "- **SUBJECT:** Updated Squadron Readiness Reporting Standards (SUSPENSE: 1 November 2026)\n",
+            "- **References:**\n",
+            "  - (a) AFMAN 33-326, 25 November 2011, Preparing Official Communications\n",
+            "  - (b) ACC/A3 Memo, 12 August 2026, Wing Readiness Reporting (NOTAL)\n",
+            "\n",
+            "---\n",
+            "\n",
+            "1. This memorandum establishes updated readiness reporting timelines across all operational fighter squadrons.\n",
+            "\n",
+            "2. If you have any questions, contact Capt Alex Morgan at DSN 555-0199 or alex.morgan@us.af.mil.\n",
+            "\n",
+            "---\n",
+            "\n",
+            "*FOR THE COMMANDER*\n",
+            "\n",
+            "| | |\n",
+            "|---|---|\n",
+            "| **JANE A. DOE, Capt, USAF**<br>Chief, Readiness Plans | //SIGNED//<br>**MARGARETTE S. LEWIS, Colonel, USAF**<br>Vice Commander |\n",
+            "\n",
+            "### 2 Attachments\n",
+            "\n",
+            "1. 20 FW Readiness Checklist, 10 Oct 26 (U) (2)\n",
+            "2. ACC Readiness Supplement, 1 Sep 26 (sep cover) (NOTAL)\n",
+            "\n",
+            "**cc:**\n",
+            "\n",
+            "- HQ ACC/A3 wo/Atch\n",
+            "- 20 OG/CC\n",
+            "\n",
+            "**DISTRIBUTION:**\n",
+            "\n",
+            "- 79 FS/DO\n",
+            "- 55 FS/DO\n",
+            "\n",
+            "`AFD: 20FW/XP/readiness_2026.mfr`\n",
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn golden_explanatory_note_plain_text_and_markdown() {
+        let doc = explanatory_note_fixture();
+
+        let txt = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let expected_txt = concat!(
+            "MEMO FOR RECORD                                                      15 Oct 26\n",
+            "\n",
+            "Coordinated verbally with 20 FW/JA on 14 Oct 26; legal concurred with no\n",
+            "changes to the draft waiver language.\n",
+            "\n",
+            "\n",
+            "                                          JORDAN K. VANCE\n",
+            "                                          79 FS/DO\n",
+        );
+        assert_eq!(txt, expected_txt);
+        assert!(!txt.contains("SUBJECT:"));
+        assert!(!txt.contains("FROM:"));
+        assert!(!txt.contains("79th Fighter Squadron"));
+
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        let expected_md = concat!(
+            "## MEMO FOR RECORD\n",
+            "\n",
+            "- **Date:** 15 Oct 26\n",
+            "\n",
+            "---\n",
+            "\n",
+            "Coordinated verbally with 20 FW/JA on 14 Oct 26; legal concurred with no changes to the draft waiver language.\n",
+            "\n",
+            "> **JORDAN K. VANCE**\\\n",
+            "> 79 FS/DO\n",
+        );
+        assert_eq!(md, expected_md);
+
+        // Verify MR ON REVERSE variant support
+        let mut reverse_doc = doc.clone();
+        reverse_doc.memorandum_for = vec!["MR ON REVERSE".into()];
+        let rev_txt =
+            String::from_utf8(export_document(&reverse_doc, ExportFormat::PlainText).unwrap())
+                .unwrap();
+        assert!(rev_txt.starts_with("MR ON REVERSE"));
+    }
+
+    #[test]
+    fn golden_compact_note_plain_text_and_markdown() {
+        let doc = compact_note_fixture();
+
+        let txt = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let expected_txt =
+            "MR:  Verified schedule change with 79 FS/DO via phone. (WESTHALLER, 19 Feb)\n";
+        assert_eq!(txt, expected_txt);
+
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        let expected_md =
+            "**MR:** Verified schedule change with 79 FS/DO via phone. — *WESTHALLER, 19 Feb*\n";
+        assert_eq!(md, expected_md);
+    }
+
+    #[test]
+    fn in_turn_and_indorsement_variants_render_cleanly() {
+        // IN TURN memo
+        let mut in_turn = MfrDocument::new_mfr("Quarterly Exercise Routing");
+        in_turn.kind = DocumentKind::InTurnMemo;
+        in_turn.date = "2026-10-15".parse().unwrap();
+        in_turn.letterhead.mode = LetterheadMode::PlainBond;
+        in_turn.memorandum_for = vec!["79 FS/DO".into(), "79 FS/CC".into(), "20 OG/CC".into()];
+        in_turn.from = Some(OriginAddress {
+            org_symbol: "20 FW/XP".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        in_turn.paragraphs = vec![Paragraph::new(0, "Review and initial in sequence.")];
+
+        let in_turn_txt =
+            String::from_utf8(export_document(&in_turn, ExportFormat::PlainText).unwrap()).unwrap();
+        assert!(in_turn_txt.contains(
+            "MEMORANDUM FOR  79 FS/DO\n                79 FS/CC\n                20 OG/CC\n                IN TURN\n"
+        ));
+        assert!(!in_turn_txt.contains("DEPARTMENT OF THE AIR FORCE"));
+
+        let in_turn_md =
+            String::from_utf8(export_document(&in_turn, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(in_turn_md.contains("  - *IN TURN*\n"));
+
+        // Indorsement memo
+        let mut ind_doc = MfrDocument::new_mfr("Training Request");
+        ind_doc.kind = DocumentKind::IndorsementMemo;
+        ind_doc.date = "2026-10-15".parse().unwrap();
+        ind_doc.letterhead.mode = LetterheadMode::PlainBond;
+        ind_doc.memorandum_for = vec!["20 OG/CC".into()];
+        ind_doc.from = Some(OriginAddress {
+            org_symbol: "79 FS/CC".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        ind_doc.paragraphs = vec![Paragraph::new(0, "Request approval for TDY attendance.")];
+        ind_doc.indorsements = vec![
+            IndorsementBlock {
+                id: test_uuid(8).parse().unwrap(),
+                number: 1,
+                office_symbol: "20 OG/CC".into(),
+                date: "2026-10-16".parse().unwrap(),
+                memorandum_for: "20 FW/CC".into(),
+                paragraphs: vec![Paragraph::new(0, "Concur and recommend approval.")],
+                signature: Some(SignatureBlock {
+                    name_line: "SAMUEL T. COLE, Colonel, USAF".into(),
+                    title_or_office_line: "Commander".into(),
+                    organization_line: None,
+                    electronic_signed_stamp: false,
+                    person_id: None,
+                }),
+            },
+            IndorsementBlock {
+                id: test_uuid(9).parse().unwrap(),
+                number: 2,
+                office_symbol: "20 FW/CC".into(),
+                date: "2026-10-17".parse().unwrap(),
+                memorandum_for: "79 FS/CC".into(),
+                paragraphs: vec![Paragraph::new(0, "Approved.")],
+                signature: None,
+            },
+        ];
+
+        let ind_txt =
+            String::from_utf8(export_document(&ind_doc, ExportFormat::PlainText).unwrap()).unwrap();
+        assert!(ind_txt.contains(
+            "1st Ind, 20 OG/CC                                              16 October 2026"
+        ));
+        assert!(ind_txt.contains("MEMORANDUM FOR  20 FW/CC"));
+        assert!(ind_txt.contains(
+            "2nd Ind, 20 FW/CC                                              17 October 2026"
+        ));
+
+        let ind_md =
+            String::from_utf8(export_document(&ind_doc, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(ind_md.contains("## 1st Ind, 20 OG/CC"));
+        assert!(ind_md.contains("## 2nd Ind, 20 FW/CC"));
+    }
+
+    #[test]
+    fn seven_level_hierarchy_wraps_flush_left_within_78_columns() {
+        let mut doc = MfrDocument::new_mfr("Seven Level Hierarchy Test");
+        doc.letterhead.mode = LetterheadMode::PlainBond;
+        doc.date = "2026-10-15".parse().unwrap();
+        let long_tail = "This paragraph contains enough words to guarantee wrapping onto a second line at column zero per AFH 33-337.";
+        doc.paragraphs = (0..=6)
+            .map(|depth| Paragraph::new(depth, format!("Level {depth} text. {long_tail}")))
+            .collect();
+
+        let txt = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+
+        for line in txt.lines() {
+            assert!(
+                line.chars().count() <= plaintext::LINE_WIDTH,
+                "line exceeded 78 columns ({} chars): {:?}",
+                line.chars().count(),
+                line
+            );
+        }
+
+        // Verify all 7 labels appear on their indented first lines
+        assert!(txt.contains("\n1.  Level 0 text."));
+        assert!(txt.contains("\n    a.  Level 1 text."));
+        assert!(txt.contains("\n        (1)  Level 2 text."));
+        assert!(txt.contains("\n             (a)  Level 3 text."));
+        assert!(txt.contains("\n                  1  Level 4 text."));
+        assert!(txt.contains("\n                     a  Level 5 text."));
+        assert!(txt.contains("\n                        [1]  Level 6 text."));
+
+        // Verify continuation lines start flush left (col 0, no leading whitespace)
+        let body_start = txt.find("\n1.  Level 0").unwrap() + 1;
+        for block in txt[body_start..].split("\n\n") {
+            let mut lines = block.lines();
+            let _first = lines.next().unwrap();
+            for cont in lines {
+                assert!(
+                    !cont.starts_with(' '),
+                    "continuation line must wrap flush left, got: {cont:?}"
+                );
+            }
+        }
+
+        // Verify Markdown renders underlined labels for depths 4 and 5
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(md.contains("**<u>1</u>**"));
+        assert!(md.contains("**<u>a</u>**"));
+        assert!(md.contains("**[1]**"));
+    }
+
+    #[test]
+    fn clipboard_formatter_avoids_hard_wraps_and_ascii_padding() {
+        let doc = separate_page_mfr_fixture();
+        let clip = export_clipboard_text(&doc);
+
+        // Date is left-aligned (not padded with 60 spaces)
+        assert!(clip.starts_with("15 October 2026\n\n"));
+        // Long paragraph stays on a single logical line for smooth reflow in email/Word
+        assert!(clip.contains(
+            "1.  On 14 October 2026, representatives from 79 FS/DO and 20 FW/SE met to review updated local flying area separation procedures and confirm compliance with wing safety guidance.\n"
+        ));
+        // Signature block has no 42-space ASCII padding
+        assert!(clip.contains("//SIGNED//\nJORDAN K. VANCE\n79 FS/DO\n"));
+        assert!(!clip.contains("                                          JORDAN"));
+
+        // Compact & Explanatory clipboard outputs
+        let compact_clip = export_clipboard_text(&compact_note_fixture());
+        assert_eq!(
+            compact_clip,
+            "MR:  Verified schedule change with 79 FS/DO via phone.  (WESTHALLER, 19 Feb)\n"
+        );
+
+        let expl_clip = export_clipboard_text(&explanatory_note_fixture());
+        assert!(expl_clip.starts_with("MEMO FOR RECORD — 15 Oct 26\n"));
+    }
+
+    #[test]
+    fn mfr_never_emits_from_line_and_stubs_remain_intact() {
+        let mut doc = MfrDocument::new_mfr("MFR Without From");
+        doc.from = Some(OriginAddress {
+            org_symbol: "20 FW/CC".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+
+        let txt = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        let clip = export_clipboard_text(&doc);
+        assert!(!txt.contains("FROM:"));
+        assert!(!md.contains("**FROM:**"));
+        assert!(!clip.contains("FROM:"));
+
+        // Pdf and Docx stubs must remain intact for Taskers 08 & 09
+        assert!(export_document(&doc, ExportFormat::Pdf).is_err());
+        assert!(export_document(&doc, ExportFormat::Docx).is_err());
+    }
+
+    #[test]
+    fn helper_ordinals_and_last_names() {
+        assert_eq!(format_ordinal(1), "1st");
+        assert_eq!(format_ordinal(2), "2nd");
+        assert_eq!(format_ordinal(3), "3rd");
+        assert_eq!(format_ordinal(4), "4th");
+        assert_eq!(format_ordinal(11), "11th");
+        assert_eq!(format_ordinal(12), "12th");
+        assert_eq!(format_ordinal(13), "13th");
+        assert_eq!(format_ordinal(21), "21st");
+
+        assert_eq!(extract_last_name("MARGARETTE S. LEWIS, Colonel, USAF"), "LEWIS");
+        assert_eq!(extract_last_name("MARTEL R. WESTHALLER III, Col, USAF"), "WESTHALLER");
+        assert_eq!(extract_last_name("SMITH"), "SMITH");
+
+        assert_eq!(format_attention_line("Maj Jones"), "ATTENTION: Maj Jones");
+        assert_eq!(format_attention_line("ATTN: 20 FW/JA"), "ATTN: 20 FW/JA");
+        assert_eq!(format_attention_line("THROUGH: 20 OG/CC"), "THROUGH: 20 OG/CC");
+    }
+
+    #[test]
+    fn single_paragraph_single_reference_and_long_signature_wrap() {
+        let mut doc = MfrDocument::new_mfr("Single Paragraph Check");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.letterhead.mode = LetterheadMode::PlainBond;
+        doc.memorandum_for = vec!["20 FW/DO".into()];
+        doc.attention = Some("THROUGH: 20 OG/CC".into());
+        doc.from = Some(OriginAddress {
+            org_symbol: "79 FS/CC".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        doc.references = vec![ReferenceItem {
+            id: test_uuid(10).parse().unwrap(),
+            citation: "AFH 33-337, 27 May 2015, The Tongue and Quill".into(),
+            notal: true,
+        }];
+        doc.paragraphs = vec![Paragraph::new(
+            0,
+            "A single-paragraph memorandum is never numbered per AFH 33-337.",
+        )];
+        doc.signature = Some(SignatureBlock {
+            name_line: "JOSE V. MUNEZ, CMSgt, USAF".into(),
+            title_or_office_line: "Chief, Computer Systems and Information Technology Customer Service".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+
+        let txt = String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+        assert!(txt.contains("                THROUGH: 20 OG/CC\n"));
+        assert!(txt.contains("Reference:  AFH 33-337, 27 May 2015, The Tongue and Quill (NOTAL)\n"));
+        assert!(txt.contains("\nA single-paragraph memorandum is never numbered per AFH 33-337.\n"));
+        assert!(!txt.contains("\n1.  A single-paragraph"));
+        // Long signature duty title wraps indented under 3rd character (42 + 2 = 44 spaces)
+        assert!(txt.contains("                                          Chief, Computer Systems and\n"));
+        assert!(txt.contains("                                            Information Technology Customer\n"));
+        assert!(txt.contains("                                            Service\n"));
+
+        let md = String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+        assert!(md.contains("- **THROUGH:** 20 OG/CC\n"));
+        assert!(md.contains("- **Reference:** AFH 33-337, 27 May 2015, The Tongue and Quill (NOTAL)\n"));
+        assert!(md.contains("\nA single-paragraph memorandum is never numbered per AFH 33-337.\n"));
+    }
+
+    #[test]
+    fn no_trailing_whitespace_and_empty_document_safety() {
+        let fixtures = vec![
+            separate_page_mfr_fixture(),
+            official_memo_fixture(),
+            explanatory_note_fixture(),
+            compact_note_fixture(),
+            MfrDocument::new_mfr(""),
+        ];
+
+        for doc in fixtures {
+            let txt =
+                String::from_utf8(export_document(&doc, ExportFormat::PlainText).unwrap()).unwrap();
+            let md =
+                String::from_utf8(export_document(&doc, ExportFormat::Markdown).unwrap()).unwrap();
+            let clip = export_clipboard_text(&doc);
+
+            for (label, output) in [("txt", &txt), ("md", &md), ("clip", &clip)] {
+                for line in output.lines() {
+                    assert_eq!(
+                        line,
+                        line.trim_end(),
+                        "{label} output for {:?} had trailing whitespace on line: {line:?}",
+                        doc.kind
+                    );
+                }
+            }
+        }
     }
 }
