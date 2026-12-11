@@ -3260,7 +3260,7 @@ mod tests {
     fn dual_signature_overlays_never_overlap() {
         let mut doc = official();
         doc.signature.as_mut().unwrap().name_line = GENERAL.into();
-        let mut junior = starter_signature();
+        let mut junior = starter_signature(doc.kind);
         junior.name_line = GENERAL.into();
         junior.electronic_signed_stamp = true;
         doc.dual_signature_left = Some(junior);
