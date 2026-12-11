@@ -23,9 +23,6 @@ pub const SIGNATURE_COL: usize = 42;
 /// Maximum width of the junior (left-margin) dual signature block, leaving a 4-space gutter.
 const DUAL_LEFT_WIDTH: usize = SIGNATURE_COL - 4;
 
-/// Maximum width of the primary (right-side) signature block.
-const SIG_RIGHT_WIDTH: usize = LINE_WIDTH - SIGNATURE_COL;
-
 /// Nominal labels used to estimate indents when a depth is skipped (as in `mfr_layout`).
 const NOMINAL_LABELS: [&str; 7] = ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"];
 
@@ -184,18 +181,15 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     // Body paragraphs (flush-left wrap on all continuation lines)
     push_paragraphs(&mut out, &doc.paragraphs);
 
-    // Authority line (2nd line below last line of text, at col 42)
+    // Authority line (2nd line below last line of text, at col 42 - or further left, with the
+    // signature block, when a lone signer's long name line needs the room)
     if let Some(auth) = &doc.authority_line {
         let trimmed = auth.trim();
         if !trimmed.is_empty() {
             out.push('\n');
             let upper = trimmed.to_uppercase();
-            for line in wrap_hanging(
-                &" ".repeat(SIGNATURE_COL),
-                SIGNATURE_COL,
-                &upper,
-                LINE_WIDTH,
-            ) {
+            let col = signature_col(doc.dual_signature_left.as_ref(), doc.signature.as_ref());
+            for line in wrap_hanging(&" ".repeat(col), col, &upper, LINE_WIDTH) {
                 out.push_str(&line);
                 out.push('\n');
             }
@@ -254,26 +248,40 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     out
 }
 
-/// Note-MFR sign-off at column 42 (4.5"): optional `//SIGNED//`, the last name immediately
-/// below the text, then the optional compact-note `DD Mmm` date.
+/// Note-MFR sign-off (AFH 33-337 p. 188): optional `//SIGNED//`, the last name immediately
+/// below the text at column 42 (4.5"), then the optional compact-note `DD Mmm` date. A junior
+/// (dual) signer signs on the same rows at the left margin.
 fn push_note_signoff(out: &mut String, doc: &MfrDocument, date: Option<&str>) {
-    let indent = " ".repeat(SIGNATURE_COL);
-    let mut push = |text: &str| {
-        out.push_str(&indent);
-        out.push_str(text);
-        out.push('\n');
+    let junior = doc.dual_signature_left.as_ref();
+    let primary = doc.signature.as_ref();
+    let stamp = |s: Option<&SignatureBlock>| {
+        if s.is_some_and(|s| s.electronic_signed_stamp) { "//SIGNED//" } else { "" }.to_string()
     };
-    if let Some(sig) = &doc.signature {
-        if sig.electronic_signed_stamp {
-            push("//SIGNED//");
-        }
-        let last_name = extract_last_name(&sig.name_line);
-        if !last_name.is_empty() {
-            push(&last_name);
-        }
+    let name = |s: Option<&SignatureBlock>| s.map(|s| extract_last_name(&s.name_line)).unwrap_or_default();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if junior.is_some_and(|s| s.electronic_signed_stamp) || primary.is_some_and(|s| s.electronic_signed_stamp) {
+        rows.push((stamp(junior), stamp(primary)));
+    }
+    if junior.is_some() || primary.is_some() {
+        rows.push((name(junior), name(primary)));
     }
     if let Some(date) = date {
-        push(date);
+        let for_junior = junior.is_some();
+        let for_primary = primary.is_some() || junior.is_none();
+        rows.push((
+            if for_junior { date.to_string() } else { String::new() },
+            if for_primary { date.to_string() } else { String::new() },
+        ));
+    }
+    for (j, p) in rows {
+        let mut line = j;
+        if !p.is_empty() {
+            let pad = SIGNATURE_COL.saturating_sub(line.chars().count()).max(usize::from(!line.is_empty()) * 2);
+            line.push_str(&" ".repeat(pad));
+            line.push_str(&p);
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
 }
 
@@ -401,8 +409,9 @@ fn push_signature_blocks(
     let left_lines = left
         .map(|s| format_signature_lines(s, DUAL_LEFT_WIDTH, any_stamp))
         .unwrap_or_default();
+    let right_col = signature_col(left, right);
     let right_lines = right
-        .map(|s| format_signature_lines(s, SIG_RIGHT_WIDTH, any_stamp))
+        .map(|s| format_signature_lines(s, LINE_WIDTH - right_col, any_stamp))
         .unwrap_or_default();
 
     let total_rows = left_lines.len().max(right_lines.len());
@@ -412,11 +421,11 @@ fn push_signature_blocks(
         if r.is_empty() {
             out.push_str(l);
         } else if l.is_empty() {
-            out.push_str(&" ".repeat(SIGNATURE_COL));
+            out.push_str(&" ".repeat(right_col));
             out.push_str(r);
         } else {
             out.push_str(l);
-            let pad = SIGNATURE_COL.saturating_sub(l.chars().count()).max(2);
+            let pad = right_col.saturating_sub(l.chars().count()).max(2);
             out.push_str(&" ".repeat(pad));
             out.push_str(r);
         }
@@ -461,7 +470,55 @@ fn format_signature_lines(
 /// Wraps a single signature block line per AFH 33-337 p. 170:
 /// overflow continuation lines indent under the 3rd character (2-space indent).
 fn wrap_signature_line(text: &str, max_width: usize) -> Vec<String> {
-    wrap_hanging("", 2, text, max_width)
+    // Words wider than the column (no break opportunity) are split so nothing ever spills
+    // past the right margin or into the neighboring dual-signature column.
+    let max_width = max_width.max(4);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let push_line = |lines: &mut Vec<String>, cur: &mut String, cur_len: &mut usize| {
+        lines.push(std::mem::take(cur));
+        cur.push_str("  ");
+        *cur_len = 2;
+    };
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let sep = usize::from(cur_len > 0 && !cur.trim().is_empty());
+        if !cur.trim().is_empty() && cur_len + sep + wlen > max_width {
+            push_line(&mut lines, &mut cur, &mut cur_len);
+        }
+        if !cur.trim().is_empty() {
+            cur.push(' ');
+            cur_len += 1;
+        }
+        for c in word.chars() {
+            if cur_len >= max_width {
+                push_line(&mut lines, &mut cur, &mut cur_len);
+            }
+            cur.push(c);
+            cur_len += 1;
+        }
+    }
+    if !cur.trim().is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Column of a lone signature block and its authority line: 42 (4.5"), or further left when
+/// the signer's name line would otherwise wrap before the right margin (AFH 33-337 p. 171).
+fn signature_col(left: Option<&SignatureBlock>, right: Option<&SignatureBlock>) -> usize {
+    match (left, right) {
+        (None, Some(sig)) => {
+            let name_len = sig.name_line.trim().chars().count();
+            if SIGNATURE_COL + name_len > LINE_WIDTH {
+                (LINE_WIDTH.saturating_sub(name_len)).min(SIGNATURE_COL)
+            } else {
+                SIGNATURE_COL
+            }
+        }
+        _ => SIGNATURE_COL,
+    }
 }
 
 /// Attachments, `cc:` and `DISTRIBUTION:`: the first one on the 3rd line below the
@@ -969,4 +1026,111 @@ pub(crate) fn wrap_hanging(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfr_core::Paragraph;
+
+    const GENERAL: &str = "MARTEL R. WESTHALLER III, Brigadier General, USAF, MC";
+    const LONG_TITLE: &str =
+        "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration";
+
+    fn long_sig(name: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: LONG_TITLE.into(),
+            organization_line: Some(
+                "Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia (Det 2)".into(),
+            ),
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    fn memo(name: &str) -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Long Signature");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.paragraphs = vec![Paragraph::new(0, "Body text.")];
+        doc.signature = Some(long_sig(name));
+        doc
+    }
+
+    fn render(doc: &MfrDocument) -> Vec<String> {
+        PlainTextExporter.render(doc).lines().map(str::to_string).collect()
+    }
+
+    fn lead(line: &str) -> usize {
+        line.chars().take_while(|c| *c == ' ').count()
+    }
+
+    #[test]
+    fn long_name_shifts_block_left_and_never_exceeds_78_columns() {
+        let mut doc = memo(GENERAL);
+        doc.authority_line = Some("for the commander".into());
+        let lines = render(&doc);
+        let name = lines.iter().find(|l| l.trim() == GENERAL).expect("name on one line");
+        assert_eq!(lead(name), LINE_WIDTH - GENERAL.chars().count());
+        assert!(lead(name) < SIGNATURE_COL);
+        let auth = lines.iter().find(|l| l.trim() == "FOR THE COMMANDER").unwrap();
+        assert_eq!(lead(auth), lead(name), "authority line moves with the block");
+        let title = lines.iter().position(|l| l.trim().starts_with("Deputy Chief")).unwrap();
+        assert_eq!(lead(&lines[title]), lead(name), "title aligned with the name");
+        assert!(lines.iter().all(|l| l.chars().count() <= LINE_WIDTH), "{lines:#?}");
+        // Continuation lines hang 2 columns (under the 3rd character).
+        assert_eq!(lead(&lines[title + 1]), lead(name) + 2);
+    }
+
+    #[test]
+    fn short_name_stays_at_column_42_and_huge_name_wraps_at_column_0() {
+        let doc = memo("JOHN A. DOE");
+        let lines = render(&doc);
+        assert_eq!(lead(lines.iter().find(|l| l.trim() == "JOHN A. DOE").unwrap()), SIGNATURE_COL);
+        let huge = format!("{} III, Lieutenant General, USAF, MC", "WESTHALLER-MONTGOMERY".repeat(3));
+        let lines = render(&memo(&huge));
+        assert!(lines.iter().all(|l| l.chars().count() <= LINE_WIDTH), "{lines:#?}");
+        let at = lines.iter().position(|l| l.starts_with("WESTHALLER-MONTGOMERY")).unwrap();
+        assert_eq!(lead(&lines[at]), 0);
+        assert_eq!(lead(&lines[at + 1]), 2, "hanging indent under 3rd character");
+    }
+
+    #[test]
+    fn dual_signatures_keep_four_column_gutter_with_long_blocks() {
+        for jname in [GENERAL, "JANE B. ROE", &"X".repeat(90)] {
+            for pname in [GENERAL, "JOHN A. DOE", &"Y".repeat(90)] {
+                let mut doc = memo(pname);
+                doc.dual_signature_left = Some(long_sig(jname));
+                doc.signature.as_mut().unwrap().electronic_signed_stamp = true;
+                let lines = render(&doc);
+                assert!(
+                    lines.iter().all(|l| l.chars().count() <= LINE_WIDTH),
+                    "overflow for {jname:?} / {pname:?}: {lines:#?}"
+                );
+                // Every row's right-hand text starts at column 42 and the left text ends at
+                // least 4 columns earlier.
+                for l in lines.iter().filter(|l| lead(l) == 0 && l.chars().count() > DUAL_LEFT_WIDTH) {
+                    let chars: Vec<char> = l.chars().collect();
+                    assert!(
+                        chars[DUAL_LEFT_WIDTH..SIGNATURE_COL].iter().all(|c| *c == ' '),
+                        "left column reaches the gutter: {l:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_signoffs_use_last_name_for_primary_and_junior() {
+        for kind in [DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+            let mut doc = memo(GENERAL);
+            doc.kind = kind;
+            doc.dual_signature_left = Some(long_sig("JANE B. ROE"));
+            let text = PlainTextExporter.render(&doc);
+            let row = text.lines().find(|l| l.contains("WESTHALLER")).expect("sign-off row");
+            assert!(row.starts_with("ROE"), "{row:?}");
+            assert_eq!(row.find("WESTHALLER"), Some(SIGNATURE_COL));
+            assert!(!text.contains("Brigadier") && !text.contains("Deputy Chief"));
+        }
+    }
 }

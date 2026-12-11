@@ -4,7 +4,7 @@
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
 //! overlay first (comma-separated states combine): `landing`, `doc`, `palette`, `templates`, `people`, `export`,
 //! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
-//! `official`, `light`, `unitseal`, and inline canvas editing of `subject`, `paragraph`, `signature`.
+//! `official`, `light`, `unitseal`, `longsig` / `dualsig` (long single / long dual signature blocks), and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
 //! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.
 //! Runs against an in-memory store, never the user's library.
@@ -74,6 +74,25 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                     "official" => {
                         ws.document
                             .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
+                        ws.recompute();
+                    }
+                    "longsig" | "dualsig" => {
+                        ws.document
+                            .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
+                        let long = |name: &str| mfr_core::SignatureBlock {
+                            name_line: name.into(),
+                            title_or_office_line: "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration".into(),
+                            organization_line: Some("Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia".into()),
+                            electronic_signed_stamp: state == "dualsig",
+                            person_id: None,
+                        };
+                        ws.document.authority_line = Some("FOR THE COMMANDER".into());
+                        ws.document.signature =
+                            Some(long("MARTEL R. WESTHALLER III, Brigadier General, USAF, MC"));
+                        if state == "dualsig" {
+                            ws.document.dual_signature_left =
+                                Some(long("ELLEN C. CAMPANA-MONTGOMERY, Colonel, USAF, BSC"));
+                        }
                         ws.recompute();
                     }
                     "unitseal" => {

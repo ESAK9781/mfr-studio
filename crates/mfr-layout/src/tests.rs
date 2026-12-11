@@ -1166,3 +1166,174 @@ fn closing_elements_without_signer_start_two_lines_below_text() {
     let r = layout_document(&doc);
     assert!(approx(first(&r, ElementKind::Distribution).y_pt, text + 2.0 * lh));
 }
+
+// ---- Long / dual signature stress matrix (AFH 33-337 pp. 170-171) ------------------------
+
+const GENERAL: &str = "MARTEL R. WESTHALLER III, Brigadier General, USAF, MC";
+const LONG_TITLE: &str =
+    "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration";
+const LONG_ORG: &str = "Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia (Detachment 2)";
+
+fn long_sig(name: &str) -> SignatureBlock {
+    SignatureBlock {
+        name_line: name.into(),
+        title_or_office_line: LONG_TITLE.into(),
+        organization_line: Some(LONG_ORG.into()),
+        electronic_signed_stamp: false,
+        person_id: None,
+    }
+}
+
+/// Asserts every signature element stays inside the margins and (for duals) that the junior
+/// column never reaches the primary column.
+fn assert_signature_geometry(r: &RenderedDocument, what: &str) {
+    let m = r.metrics.margins;
+    let (left, right) = (m.left_pt, LETTER_WIDTH_PT - m.right_pt);
+    let sig_kinds = [ElementKind::SignatureBlock, ElementKind::JuniorSignatureBlock];
+    let all: Vec<_> = r
+        .pages
+        .iter()
+        .flat_map(|p| p.elements.iter())
+        .filter(|e| sig_kinds.contains(&e.kind))
+        .collect();
+    assert!(!all.is_empty(), "{what}: no signature printed");
+    for e in &all {
+        assert!(e.x_pt >= left - EPS, "{what}: {:?} left of margin", e.text);
+        assert!(e.x_pt + e.width_pt <= right + EPS, "{what}: {:?} overflows right margin", e.text);
+    }
+    let junior: Vec<_> = all.iter().filter(|e| e.kind == ElementKind::JuniorSignatureBlock).collect();
+    let primary: Vec<_> = all.iter().filter(|e| e.kind == ElementKind::SignatureBlock).collect();
+    for j in &junior {
+        for p in &primary {
+            assert!(
+                j.x_pt + j.width_pt + DUAL_SIGNATURE_GUTTER_PT <= p.x_pt + EPS,
+                "{what}: junior {:?} collides with primary {:?}",
+                j.text,
+                p.text
+            );
+        }
+    }
+    for s in &r.signatures {
+        assert!(s.x_pt >= left - EPS && s.x_pt + s.width_pt <= right + EPS, "{what}: sig rect off page");
+    }
+    if let (Some(j), Some(p)) = (
+        r.signatures.iter().find(|s| s.role == SignatureRole::Junior),
+        r.signatures.iter().find(|s| s.role == SignatureRole::Primary),
+    ) {
+        assert!(j.x_pt + j.width_pt <= p.x_pt + EPS, "{what}: sig rects overlap");
+    }
+}
+
+fn stress_doc(short: bool, kind: DocumentKind) -> MfrDocument {
+    let paras = if short {
+        vec![Paragraph::new(0, "Body text.")]
+    } else {
+        vec![Paragraph::new(0, text_of_lines(14))]
+    };
+    let mut doc = doc_with(paras);
+    doc.kind = kind;
+    doc
+}
+
+#[test]
+fn long_signature_matrix_never_overflows_or_collides() {
+    let names = [
+        "JOHN A. DOE",
+        "MARGARETTE S. LEWIS, Colonel, USAF",
+        GENERAL,
+        "BARTHOLOMEW Q. WESTHALLER-MONTGOMERY III, Lieutenant General, USAF, MC, BSC, CCHT",
+        &"X".repeat(90),
+    ];
+    for short in [true, false] {
+        for authority in [None, Some("FOR THE COMMANDER")] {
+            for stamped in [false, true] {
+                for name in &names {
+                    let mut doc = stress_doc(short, DocumentKind::OfficialMemo);
+                    doc.auto_margins = short; // short => 1.5", long => 1.0"
+                    doc.authority_line = authority.map(Into::into);
+                    let mut sig = long_sig(name);
+                    sig.electronic_signed_stamp = stamped;
+                    doc.signature = Some(sig);
+                    let r = layout_document(&doc);
+                    assert_signature_geometry(&r, &format!("single {name:?} short={short}"));
+
+                    // Dual: long junior + long senior.
+                    for jname in &names {
+                        let mut d = doc.clone();
+                        d.dual_signature_left = Some(long_sig(jname));
+                        let r = layout_document(&d);
+                        assert_signature_geometry(
+                            &r,
+                            &format!("dual {jname:?} + {name:?} short={short} stamp={stamped}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn name_wider_than_printable_width_wraps_with_hanging_indent_at_left_margin() {
+    let mut doc = stress_doc(false, DocumentKind::OfficialMemo);
+    doc.auto_margins = false;
+    doc.authority_line = Some("FOR THE COMMANDER".into());
+    let name = format!("{} {}", "WESTHALLER-MONTGOMERY".repeat(2), "III, Lieutenant General, USAF, MC");
+    doc.signature = Some(long_sig(&name));
+    let r = layout_document(&doc);
+    assert_signature_geometry(&r, "wider-than-page name");
+    let rows = elements(&r, ElementKind::SignatureBlock);
+    assert!(approx(rows[0].1.x_pt, INCH_PT), "block shifts to the left margin");
+    assert!(rows[1].1.x_pt > rows[0].1.x_pt, "wrapped name hangs");
+    assert!(approx(rows[1].1.x_pt, INCH_PT + text_width_pt(&name[..2], 12.0)));
+    assert!(approx(first(&r, ElementKind::AuthorityLine).x_pt, INCH_PT));
+}
+
+#[test]
+fn long_title_and_org_hang_under_third_character_on_both_margins() {
+    for auto in [true, false] {
+        let mut doc = stress_doc(auto, DocumentKind::OfficialMemo);
+        doc.auto_margins = auto;
+        doc.signature = Some(long_sig(GENERAL));
+        let r = layout_document(&doc);
+        let rows = elements(&r, ElementKind::SignatureBlock);
+        let x0 = rows[0].1.x_pt;
+        assert!(x0 <= SIGNATURE_X_PT + EPS);
+        let mut prev: Option<&str> = None;
+        for (_, e) in &rows {
+            if approx(e.x_pt, x0) {
+                prev = Some(&e.text);
+            } else {
+                assert!(prev.is_some());
+                // Continuation lines start exactly 2 characters of the *block's first line* in.
+                let indent = e.x_pt - x0;
+                assert!(indent > 0.0 && indent < 3.0 * 12.0, "hang under 3rd char, got {indent}");
+            }
+        }
+        assert!(rows.len() > 4, "title and org wrapped");
+    }
+}
+
+#[test]
+fn single_signature_x_pt_matches_layout() {
+    let (left, right) = (INCH_PT, LETTER_WIDTH_PT - INCH_PT);
+    assert!(approx(single_signature_x_pt("JOHN A. DOE", left, right, 12.0), SIGNATURE_X_PT));
+    let x = single_signature_x_pt(GENERAL, left, right, 12.0);
+    assert!(x < SIGNATURE_X_PT && x >= left);
+    assert!(approx(x + text_width_pt(GENERAL, 12.0), right));
+    assert!(approx(single_signature_x_pt(&"W".repeat(80), left, right, 12.0), left));
+}
+
+#[test]
+fn notes_sign_off_with_last_name_for_primary_and_junior() {
+    for kind in [DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+        let mut doc = stress_doc(true, kind);
+        doc.signature = Some(long_sig(GENERAL));
+        doc.dual_signature_left = Some(long_sig("JANE B. ROE"));
+        let r = layout_document(&doc);
+        assert_eq!(first(&r, ElementKind::SignatureBlock).text, "WESTHALLER");
+        assert_eq!(first(&r, ElementKind::JuniorSignatureBlock).text, "ROE");
+        assert_signature_geometry(&r, "note sign-off");
+        assert!(elements(&r, ElementKind::SignatureBlock).len() == 1, "no title/org lines on notes");
+    }
+}

@@ -1149,4 +1149,111 @@ mod tests {
             "startxref offset {offset} did not point to xref table"
         );
     }
+
+    // ---- Long / dual signature stress matrix ------------------------------------------
+
+    const GENERAL: &str = "MARTEL R. WESTHALLER III, Brigadier General, USAF, MC";
+
+    fn long_sig(name: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line:
+                "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration"
+                    .into(),
+            organization_line: Some(
+                "Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia".into(),
+            ),
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    /// `(x, text)` of every `Tm` + `Tj` pair on the page content streams.
+    fn placed_text(bytes: &[u8]) -> Vec<(f32, String)> {
+        let mut out = Vec::new();
+        for stream in extract_streams(bytes) {
+            let mut x = 0.0_f32;
+            for line in stream.lines() {
+                let line = line.trim();
+                if let Some(tm) = line.strip_suffix(" Tm") {
+                    x = tm.split_whitespace().nth(4).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                } else if let Some(t) = line.strip_suffix(") Tj").and_then(|l| l.strip_prefix('(')) {
+                    out.push((x, t.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pdf_long_and_dual_signatures_stay_inside_margins_without_collision() {
+        use mfr_layout::{ElementKind, text_width_pt};
+        for (auto, paras) in [(true, 1usize), (false, 40)] {
+            for (jname, pname) in [
+                (GENERAL, GENERAL),
+                ("JANE B. ROE", GENERAL),
+                (GENERAL, "JOHN A. DOE"),
+            ] {
+                let mut doc = MfrDocument::new_mfr("Long Signatures");
+                doc.kind = DocumentKind::OfficialMemo;
+                doc.auto_margins = auto;
+                doc.authority_line = Some("FOR THE COMMANDER".into());
+                doc.paragraphs = (0..paras).map(|i| Paragraph::new(0, format!("Body line {i}."))).collect();
+                doc.signature = Some(long_sig(pname));
+                doc.dual_signature_left = Some(long_sig(jname));
+                let rendered = layout_document(&doc);
+                let m = rendered.metrics.margins;
+                let right = LETTER_WIDTH_PT - m.right_pt;
+                let bytes = PdfExporter::new().render(&doc).unwrap();
+                let placed = placed_text(&bytes);
+
+                let mut seen = 0;
+                for e in rendered.pages.iter().flat_map(|p| &p.elements) {
+                    let is_junior = e.kind == ElementKind::JuniorSignatureBlock;
+                    if !is_junior && e.kind != ElementKind::SignatureBlock {
+                        continue;
+                    }
+                    let (x, _) = placed
+                        .iter()
+                        .find(|(x, t)| t == &e.text && (x - e.x_pt).abs() < 0.01)
+                        .unwrap_or_else(|| panic!("{:?} missing/misplaced in the PDF", e.text));
+                    let w = text_width_pt(&e.text, e.font_size_pt);
+                    assert!(x + w <= right + 0.01, "{:?} overflows the right margin", e.text);
+                    if is_junior {
+                        assert!(
+                            x + w + mfr_layout::DUAL_SIGNATURE_GUTTER_PT <= 4.5 * INCH_PT + 0.01,
+                            "junior {:?} collides with the senior column",
+                            e.text
+                        );
+                    } else {
+                        assert!(*x >= 4.5 * INCH_PT - 0.01, "senior {:?} starts left of 4.5\"", e.text);
+                    }
+                    seen += 1;
+                }
+                assert!(seen >= 6, "signature lines printed ({seen})");
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_single_long_name_moves_block_left_and_signature_widget_follows() {
+        let mut doc = MfrDocument::new_mfr("Long Name");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_margins = false;
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        doc.paragraphs = vec![Paragraph::new(0, "Body text.")];
+        doc.signature = Some(long_sig(GENERAL));
+        let rendered = layout_document(&doc);
+        let bytes = PdfExporter::new().reserve_signature_field(true).render_layout(&doc, &rendered).unwrap();
+        let placed = placed_text(&bytes);
+        let (name_x, _) = placed.iter().find(|(_, t)| t == GENERAL).expect("name on one line");
+        assert!(*name_x < 4.5 * INCH_PT);
+        assert!((name_x + mfr_layout::text_width_pt(GENERAL, 12.0) - (LETTER_WIDTH_PT - INCH_PT)).abs() < 0.01);
+        let (auth_x, _) = placed.iter().find(|(_, t)| t == "FOR THE COMMANDER").unwrap();
+        assert!((auth_x - name_x).abs() < 0.01);
+        let primary = rendered.signatures.iter().find(|s| s.role == SignatureRole::Primary).unwrap();
+        let [llx, _, urx, _] = signature_rect_to_pdf_coords(primary, LETTER_HEIGHT_PT);
+        assert!((llx - name_x).abs() < 0.01 && urx <= LETTER_WIDTH_PT - INCH_PT + 0.01);
+    }
 }
+

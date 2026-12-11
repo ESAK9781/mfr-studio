@@ -1451,7 +1451,8 @@ impl WorkspaceView {
             }
             PaletteAction::SetDocumentKind(kind) => {
                 let author = self.default_author().cloned();
-                self.document.set_document_kind(kind, author.as_ref());
+                self.document
+                    .set_document_kind_with_roster(kind, author.as_ref(), &self.cached_people);
             }
             PaletteAction::SetLetterheadMode(mode) => {
                 self.document.letterhead.mode = mode;
@@ -1979,7 +1980,11 @@ impl WorkspaceView {
                             .when(active, |el| el.child("\u{2713}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let author = this.default_author().cloned();
-                                this.document.set_document_kind(kind, author.as_ref());
+                                this.document.set_document_kind_with_roster(
+                                    kind,
+                                    author.as_ref(),
+                                    &this.cached_people,
+                                );
                                 this.document.updated_at = Utc::now();
                                 this.kind_menu_open = false;
                                 this.recompute();

@@ -29,8 +29,9 @@ use mfr_core::{
     PersonRecord, ReferenceItem, SignatureBlock,
 };
 use mfr_layout::{
-    ElementKind, FontFace, LETTER_HEIGHT_PT, LETTER_WIDTH_PT, RenderedDocument, RenderedElement,
-    SIGNATURE_X_PT, line_height_pt, text_width_pt,
+    DUAL_SIGNATURE_GUTTER_PT, ElementKind, FontFace, LETTER_HEIGHT_PT, LETTER_WIDTH_PT,
+    RenderedDocument, RenderedElement, SIGNATURE_X_PT, line_height_pt, single_signature_x_pt,
+    text_width_pt,
 };
 use mfr_lint::{Diagnostic, DiagnosticTarget, Severity, apply_fix};
 use uuid::Uuid;
@@ -369,7 +370,13 @@ pub fn block_for_element(el: &RenderedElement, paragraph: usize, doc: &MfrDocume
             Block::Paragraph(doc.paragraphs.get(paragraph)?.id)
         }
         ElementKind::AuthorityLine => Block::Authority,
-        ElementKind::SignedStamp if el.x_pt < SIGNATURE_X_PT - 1.0 => Block::JuniorSignature,
+        // A lone signer's block may sit left of 4.5" (long name), so only a dual layout tells
+        // the junior stamp from the primary one.
+        ElementKind::SignedStamp
+            if doc.dual_signature_left.is_some() && el.x_pt < SIGNATURE_X_PT - 1.0 =>
+        {
+            Block::JuniorSignature
+        }
         ElementKind::SignedStamp | ElementKind::SignatureBlock => Block::Signature,
         ElementKind::JuniorSignatureBlock => Block::JuniorSignature,
         ElementKind::Attachments => Block::Attachments,
@@ -602,12 +609,18 @@ pub fn overlay_rows(
                 copperplate: None,
             }]
         }
-        Block::Authority => vec![OverlayRow::input(f(Field::Authority), SIGNATURE_X_PT, right_edge)],
+        Block::Authority => {
+            let x = signature_column_x(doc, left, right_edge, size);
+            vec![OverlayRow::input(f(Field::Authority), x, right_edge)]
+        }
         Block::Signature | Block::JuniorSignature => {
+            // Exactly the columns the layout prints: the primary one runs from its (possibly
+            // shifted) x to the right margin, the junior one from the left margin to the
+            // gutter before 4.5", so editing never overflows the paper or the other signer.
             let (x, right) = if block == Block::Signature {
-                (SIGNATURE_X_PT, right_edge)
+                (signature_column_x(doc, left, right_edge, size), right_edge)
             } else {
-                (left, SIGNATURE_X_PT - 18.0)
+                (left, SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT)
             };
             block.fields().iter().map(|&fd| OverlayRow::input(f(fd), x, right)).collect()
         }
@@ -627,6 +640,20 @@ pub fn overlay_rows(
             OverlayRow::heading("DISTRIBUTION:", left),
             OverlayRow::input(f(Field::Distribution), left, right_edge),
         ],
+    }
+}
+
+/// Left edge of the primary signature column / authority line, mirroring the layout engine: 4.5",
+/// or left of it when a lone signer's long name line needs the room (AFH 33-337 p. 171).
+/// Notes sign with the last name only and always at 4.5".
+fn signature_column_x(doc: &MfrDocument, left: f32, right_edge: f32, size: f32) -> f32 {
+    let note = matches!(
+        doc.kind,
+        mfr_core::DocumentKind::MfrExplanatoryNote | mfr_core::DocumentKind::MfrCompactNote
+    );
+    match (&doc.signature, &doc.dual_signature_left) {
+        (Some(sig), None) if !note => single_signature_x_pt(&sig.name_line, left, right_edge, size),
+        _ => SIGNATURE_X_PT,
     }
 }
 
@@ -2433,6 +2460,60 @@ mod tests {
         let from = overlay_rows(Block::From, &doc, &[], m.left_pt, right, size);
         assert_eq!(from.len(), 3);
         assert_eq!(from[1].input_x, from[0].input_x, "address lines align under the org symbol");
+    }
+
+    const GENERAL: &str = "MARTEL R. WESTHALLER III, Brigadier General, USAF, MC";
+
+    #[test]
+    fn long_single_signature_overlay_follows_the_shifted_block_and_stays_on_paper() {
+        let mut doc = official();
+        doc.authority_line = Some("FOR THE COMMANDER".into());
+        doc.signature.as_mut().unwrap().name_line = GENERAL.into();
+        doc.signature.as_mut().unwrap().electronic_signed_stamp = true;
+        let r = layout_document(&doc);
+        let map = element_blocks(&r, &doc);
+        let m = r.metrics.margins;
+        let size = r.metrics.font_size_pt;
+        let right = LETTER_WIDTH_PT - m.right_pt;
+        let printed = els_for(&r, &map, Block::Signature);
+        let name_el = printed.iter().find(|e| e.text == GENERAL).expect("name printed on one line");
+        assert!(name_el.x_pt < SIGNATURE_X_PT);
+        // The stamp of a shifted lone signer is not mistaken for the junior's.
+        assert!(printed.iter().any(|e| e.kind == ElementKind::SignedStamp));
+        assert!(els_for(&r, &map, Block::JuniorSignature).is_empty());
+
+        let rows = overlay_rows(Block::Signature, &doc, &printed, m.left_pt, right, size);
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!((row.input_x - name_el.x_pt).abs() < 1e-3, "inputs start where the name prints");
+            assert!(row.right <= right + 1e-3 && row.right > row.input_x);
+        }
+        assert!((rows[0].right - rows[0].input_x - text_width_pt(GENERAL, size)).abs() < 1.0);
+        let auth = overlay_rows(Block::Authority, &doc, &[], m.left_pt, right, size);
+        assert!((auth[0].input_x - name_el.x_pt).abs() < 1e-3, "authority line moves with the block");
+    }
+
+    #[test]
+    fn dual_signature_overlays_never_overlap() {
+        let mut doc = official();
+        doc.signature.as_mut().unwrap().name_line = GENERAL.into();
+        let mut junior = starter_signature();
+        junior.name_line = GENERAL.into();
+        junior.electronic_signed_stamp = true;
+        doc.dual_signature_left = Some(junior);
+        let r = layout_document(&doc);
+        let map = element_blocks(&r, &doc);
+        let m = r.metrics.margins;
+        let size = r.metrics.font_size_pt;
+        let right = LETTER_WIDTH_PT - m.right_pt;
+        let primary = overlay_rows(Block::Signature, &doc, &els_for(&r, &map, Block::Signature), m.left_pt, right, size);
+        let junior = overlay_rows(Block::JuniorSignature, &doc, &els_for(&r, &map, Block::JuniorSignature), m.left_pt, right, size);
+        assert!(primary.iter().all(|r| (r.input_x - SIGNATURE_X_PT).abs() < 1e-3 && r.right <= right + 1e-3));
+        assert!(junior.iter().all(|r| (r.input_x - m.left_pt).abs() < 1e-3));
+        let junior_right = junior.iter().map(|r| r.right).fold(0.0, f32::max);
+        assert!(junior_right + 18.0 <= SIGNATURE_X_PT + 1e-3, "0.25\" gutter before 4.5\"");
+        // The stamp left of 4.5" in a dual layout still belongs to the junior signer.
+        assert!(els_for(&r, &map, Block::JuniorSignature).iter().any(|e| e.kind == ElementKind::SignedStamp));
     }
 
     #[test]

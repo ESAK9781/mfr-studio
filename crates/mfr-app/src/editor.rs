@@ -875,7 +875,7 @@ impl EditorPane {
                 move |this, _, _, cx| {
                     this.update_workspace(cx, |ws| {
                         let author = ws.cached_people.iter().find(|p| p.is_default_author).cloned();
-                        ws.document.set_document_kind(kind, author.as_ref());
+                        ws.document.set_document_kind_with_roster(kind, author.as_ref(), &ws.cached_people);
                     });
                     this.force_sync_fields(cx);
                 },

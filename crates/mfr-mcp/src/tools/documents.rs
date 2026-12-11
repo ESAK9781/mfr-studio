@@ -316,7 +316,20 @@ pub(super) fn apply_document_fields(
         let kind = parse_document_kind(kind)?;
         if kind != doc.kind {
             let author = signer_or_default_author(server, doc)?;
-            doc.set_document_kind(kind, author.as_ref());
+            // Every signer (primary, junior, indorsements) is rebuilt from their own record.
+            let mut roster = Vec::new();
+            for pid in doc
+                .signature
+                .iter()
+                .chain(doc.dual_signature_left.iter())
+                .chain(doc.indorsements.iter().filter_map(|i| i.signature.as_ref()))
+                .filter_map(|s| s.person_id)
+            {
+                if let Some(p) = server.store().get_person(pid)? {
+                    roster.push(p);
+                }
+            }
+            doc.set_document_kind_with_roster(kind, author.as_ref(), &roster);
         }
         changed.push("kind");
     }

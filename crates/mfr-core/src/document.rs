@@ -157,6 +157,49 @@ impl SignatureBlock {
     }
 }
 
+/// Brings one signature block in line with `new_kind` (AFH 33-337 pp. 170 & 188):
+/// MFR kinds use `NAME` / `ORG/SYMBOL`; official memos use `NAME, Rank, Service` / duty title /
+/// optional organization. The signer's own record, when known, rebuilds the block (keeping the
+/// `//SIGNED//` stamp); otherwise the existing text is reformatted as far as it can be.
+fn reformat_signature(
+    sig: &mut SignatureBlock,
+    old_kind: DocumentKind,
+    new_kind: DocumentKind,
+    person: Option<&PersonRecord>,
+    fallback_office: Option<&str>,
+) {
+    let to_mfr = new_kind.omits_from_line();
+    let style_changed = old_kind.omits_from_line() != to_mfr;
+    if let Some(person) = person
+        && style_changed
+    {
+        let stamp = sig.electronic_signed_stamp;
+        *sig = person.to_signature_block(new_kind);
+        sig.electronic_signed_stamp = stamp;
+        return;
+    }
+    if !to_mfr {
+        // Rank and service cannot be invented without the signer's record.
+        return;
+    }
+    // MFR kinds never carry `, Rank, Service` or an organization line.
+    sig.name_line = sig
+        .name_line
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    sig.organization_line = None;
+    if style_changed {
+        let office = fallback_office
+            .map(str::trim)
+            .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("ORG/SYMBOL"))
+            .unwrap_or(sig.title_or_office_line.trim());
+        sig.title_or_office_line = office.to_uppercase();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentItem {
     pub id: Uuid,
@@ -475,16 +518,27 @@ impl MfrDocument {
     /// - Adjusts `memorandum_for` between `["RECORD"]` and recipient placeholders (preserving existing custom recipients).
     /// - Reformats the signature block between 2-line MFR and 2/3-line Official Memo formats.
     pub fn set_document_kind(&mut self, new_kind: DocumentKind, author: Option<&PersonRecord>) {
+        self.set_document_kind_with_roster(new_kind, author, &[]);
+    }
+
+    /// [`Self::set_document_kind`] that can also resolve the existing signers (primary, junior,
+    /// and indorsement signers) in `roster`, so their blocks are rebuilt for `new_kind` from
+    /// their own record (`NAME` / `ORG/SYMBOL` for MFRs, `NAME, Rank, Service` / duty title /
+    /// organization for official memos) instead of being replaced by the default author.
+    /// Signers that cannot be resolved keep their text, reformatted as far as possible
+    /// (`, Rank, Service` and the organization line are dropped on MFRs).
+    pub fn set_document_kind_with_roster(
+        &mut self,
+        new_kind: DocumentKind,
+        author: Option<&PersonRecord>,
+        roster: &[PersonRecord],
+    ) {
         let old_kind = self.kind;
         let old_from_org = self.from.as_ref().map(|f| f.org_symbol.clone());
         let old_sig_office = self
             .signature
             .as_ref()
             .map(|s| s.title_or_office_line.clone());
-        let had_signed_stamp = self
-            .signature
-            .as_ref()
-            .is_some_and(|s| s.electronic_signed_stamp);
 
         self.kind = new_kind;
 
@@ -523,27 +577,30 @@ impl MfrDocument {
             }
         }
 
-        if let Some(person) = author {
-            let mut sig = person.to_signature_block(new_kind);
-            sig.electronic_signed_stamp = had_signed_stamp;
-            self.signature = Some(sig);
-        } else if let Some(sig) = &mut self.signature
-            && !old_kind.omits_from_line()
-            && new_kind.omits_from_line()
-        {
-            sig.name_line = sig
-                .name_line
-                .split(',')
-                .next()
-                .unwrap_or(&sig.name_line)
-                .trim()
-                .to_uppercase();
-            sig.organization_line = None;
-            if let Some(org) = old_from_org {
-                let trimmed = org.trim();
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ORG/SYMBOL") {
-                    sig.title_or_office_line = trimmed.to_uppercase();
-                }
+        let find_signer = |sig: &SignatureBlock| -> Option<&PersonRecord> {
+            let name = sig.name_line.split(',').next().unwrap_or("").trim().to_uppercase();
+            let known = || roster.iter().chain(author);
+            sig.person_id
+                .and_then(|id| known().find(|p| p.id == id))
+                .or_else(|| {
+                    (!name.is_empty())
+                        .then(|| known().find(|p| p.uppercase_full_name() == name))
+                        .flatten()
+                })
+        };
+
+        if let Some(sig) = &mut self.signature {
+            let office = old_from_org.as_deref();
+            reformat_signature(sig, old_kind, new_kind, find_signer(sig), office);
+        } else if let Some(person) = author {
+            self.signature = Some(person.to_signature_block(new_kind));
+        }
+        if let Some(sig) = &mut self.dual_signature_left {
+            reformat_signature(sig, old_kind, new_kind, find_signer(sig), None);
+        }
+        for ind in &mut self.indorsements {
+            if let Some(sig) = &mut ind.signature {
+                reformat_signature(sig, old_kind, new_kind, find_signer(sig), None);
             }
         }
 
@@ -770,6 +827,90 @@ mod tests {
         doc.set_document_kind(DocumentKind::OfficialMemo, None);
         assert_eq!(doc.from.as_ref().unwrap().org_symbol, "20 FW/CC");
         assert_eq!(doc.memorandum_for, vec!["ORG/SYMBOL"]);
+    }
+
+    fn other_person() -> PersonRecord {
+        let mut p = sample_author();
+        p.id = Uuid::new_v4();
+        p.first_name = "Jordan".into();
+        p.middle_initial = Some("K".into());
+        p.last_name = "Vance".into();
+        p.rank = Rank::Capt;
+        p.duty_title = "Chief, Readiness Plans".into();
+        p.org_symbol = "20 FW/XP".into();
+        p.org_name = Some("20th Operations Support Squadron".into());
+        p.is_default_author = false;
+        p
+    }
+
+    #[test]
+    fn kind_switch_rebuilds_each_signer_from_their_own_record_without_stale_lines() {
+        let author = sample_author();
+        let junior = other_person();
+        let roster = vec![author.clone(), junior.clone()];
+        let mut doc = MfrDocument::new_mfr("Dual Switch");
+        // The primary signer is NOT the default author.
+        doc.signature = Some(junior.to_signature_block(DocumentKind::MfrSeparatePage));
+        doc.dual_signature_left = Some(junior.to_signature_block(DocumentKind::MfrSeparatePage));
+        doc.signature.as_mut().unwrap().electronic_signed_stamp = true;
+
+        doc.set_document_kind_with_roster(DocumentKind::OfficialMemo, Some(&author), &roster);
+        for sig in [doc.signature.as_ref().unwrap(), doc.dual_signature_left.as_ref().unwrap()] {
+            assert_eq!(sig.name_line, "JORDAN K. VANCE, Capt, USAF", "{sig:?}");
+            assert_eq!(sig.title_or_office_line, "Chief, Readiness Plans");
+            assert_eq!(sig.organization_line.as_deref(), Some("20th Operations Support Squadron"));
+        }
+        assert!(doc.signature.as_ref().unwrap().electronic_signed_stamp);
+
+        // Official -> Official keeps hand edits to the duty title.
+        doc.signature.as_mut().unwrap().title_or_office_line = "Acting Chief".into();
+        doc.set_document_kind_with_roster(DocumentKind::InTurnMemo, Some(&author), &roster);
+        assert_eq!(doc.signature.as_ref().unwrap().title_or_office_line, "Acting Chief");
+
+        // Official -> every MFR kind: two-line block, no leftover rank/service or org line.
+        for kind in [DocumentKind::MfrSeparatePage, DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+            doc.set_document_kind_with_roster(DocumentKind::OfficialMemo, Some(&author), &roster);
+            doc.set_document_kind_with_roster(kind, Some(&author), &roster);
+            for sig in [doc.signature.as_ref().unwrap(), doc.dual_signature_left.as_ref().unwrap()] {
+                assert_eq!(sig.name_line, "JORDAN K. VANCE");
+                assert_eq!(sig.title_or_office_line, "20 FW/XP");
+                assert!(sig.organization_line.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn kind_switch_without_records_strips_rank_org_and_keeps_text_consistent() {
+        let mut doc = MfrDocument::new_mfr("Unknown Signers");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.from = Some(OriginAddress { org_symbol: "20 fw/xp".into(), street_address: None, city_state_zip: None });
+        let typed = |name: &str| SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: "Chief of Plans".into(),
+            organization_line: Some("Some Squadron".into()),
+            electronic_signed_stamp: true,
+            person_id: None,
+        };
+        doc.signature = Some(typed("pat q. morgan, Colonel, USAF"));
+        doc.dual_signature_left = Some(typed("Sam R. Lee, Capt, USAF"));
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.signature = Some(typed("Lee Q. Ng, Maj, USAF"));
+
+        doc.set_document_kind(DocumentKind::MfrSeparatePage, None);
+        let sig = doc.signature.as_ref().unwrap();
+        assert_eq!(sig.name_line, "PAT Q. MORGAN");
+        assert_eq!(sig.title_or_office_line, "20 FW/XP", "office symbol replaces the duty title");
+        assert!(sig.organization_line.is_none());
+        assert!(sig.electronic_signed_stamp);
+        let left = doc.dual_signature_left.as_ref().unwrap();
+        assert_eq!(left.name_line, "SAM R. LEE");
+        assert!(left.organization_line.is_none());
+        assert_eq!(doc.indorsements[0].signature.as_ref().unwrap().name_line, "LEE Q. NG");
+
+        // Back to an official memo: text cannot gain a rank it never had, but nothing stale
+        // from the MFR form (such as an organization line) is invented either.
+        doc.set_document_kind(DocumentKind::OfficialMemo, None);
+        assert_eq!(doc.signature.as_ref().unwrap().name_line, "PAT Q. MORGAN");
     }
 
     #[test]
