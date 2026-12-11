@@ -1,4 +1,7 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gpui::{Context, Entity, FontWeight, SharedString, Subscription, div, prelude::*, px};
 use mfr_core::{
     MfrDocument, PersonRecord, TemplateSpec, builtin_templates, expand_template_variables,
     instantiate_template,
@@ -7,6 +10,7 @@ use mfr_store::CustomTemplate;
 use uuid::Uuid;
 
 use crate::modals::palette::fuzzy_score;
+use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Which sub-mode of the Template Gallery is active.
@@ -72,12 +76,22 @@ pub enum TemplateGalleryAction {
     DeleteCustom(Uuid),
     SaveCurrent { name: String, description: String },
     SwitchMode(TemplateGalleryMode),
+    #[allow(dead_code)]
     FocusSaveField(SaveField),
     Dismiss,
 }
 
+/// Lazily initialized GPUI [`TextInput`] handles owned by [`TemplateGalleryState`]
+/// so `Cmd+V` paste, `Cmd+A` select-all, and native caret editing work inside the modal
+/// without requiring callers to change their view signature.
+struct GalleryInputs {
+    search: Entity<TextInput>,
+    save_name: Entity<TextInput>,
+    save_description: Entity<TextInput>,
+    _subs: Vec<Subscription>,
+}
+
 /// Interactive state for the `Cmd/Ctrl+N` Template Gallery modal.
-#[derive(Debug, Default, Clone)]
 pub struct TemplateGalleryState {
     pub mode: TemplateGalleryMode,
     pub query: String,
@@ -86,6 +100,58 @@ pub struct TemplateGalleryState {
     pub save_description: String,
     pub save_field: SaveField,
     pub status_message: Option<String>,
+    inputs: RefCell<Option<GalleryInputs>>,
+    live_query: Rc<RefCell<String>>,
+    live_selected: Rc<Cell<usize>>,
+    live_save_name: Rc<RefCell<String>>,
+    live_save_desc: Rc<RefCell<String>>,
+    total_entries: Rc<Cell<usize>>,
+    selected_action: Rc<RefCell<Option<TemplateGalleryAction>>>,
+    sync_inputs: Cell<bool>,
+}
+
+impl Default for TemplateGalleryState {
+    fn default() -> Self {
+        Self {
+            mode: TemplateGalleryMode::default(),
+            query: String::new(),
+            selected_index: 0,
+            save_name: String::new(),
+            save_description: String::new(),
+            save_field: SaveField::default(),
+            status_message: None,
+            inputs: RefCell::new(None),
+            live_query: Rc::new(RefCell::new(String::new())),
+            live_selected: Rc::new(Cell::new(0)),
+            live_save_name: Rc::new(RefCell::new(String::new())),
+            live_save_desc: Rc::new(RefCell::new(String::new())),
+            total_entries: Rc::new(Cell::new(0)),
+            selected_action: Rc::new(RefCell::new(None)),
+            sync_inputs: Cell::new(true),
+        }
+    }
+}
+
+impl Clone for TemplateGalleryState {
+    fn clone(&self) -> Self {
+        Self {
+            mode: self.mode,
+            query: self.query.clone(),
+            selected_index: self.selected_index,
+            save_name: self.save_name.clone(),
+            save_description: self.save_description.clone(),
+            save_field: self.save_field,
+            status_message: self.status_message.clone(),
+            inputs: RefCell::new(None),
+            live_query: Rc::new(RefCell::new(self.live_query.borrow().clone())),
+            live_selected: Rc::new(Cell::new(self.live_selected.get())),
+            live_save_name: Rc::new(RefCell::new(self.live_save_name.borrow().clone())),
+            live_save_desc: Rc::new(RefCell::new(self.live_save_desc.borrow().clone())),
+            total_entries: Rc::new(Cell::new(self.total_entries.get())),
+            selected_action: Rc::new(RefCell::new(self.selected_action.borrow().clone())),
+            sync_inputs: Cell::new(true),
+        }
+    }
 }
 
 impl TemplateGalleryState {
@@ -94,6 +160,9 @@ impl TemplateGalleryState {
         self.query.clear();
         self.selected_index = 0;
         self.status_message = None;
+        self.live_query.borrow_mut().clear();
+        self.live_selected.set(0);
+        self.sync_inputs.set(true);
     }
 
     pub fn open_save(&mut self, suggested_name: &str) {
@@ -106,6 +175,9 @@ impl TemplateGalleryState {
         self.save_description.clear();
         self.save_field = SaveField::Name;
         self.status_message = None;
+        *self.live_save_name.borrow_mut() = self.save_name.clone();
+        self.live_save_desc.borrow_mut().clear();
+        self.sync_inputs.set(true);
     }
 
     pub fn push_str(&mut self, text: &str) {
@@ -118,12 +190,21 @@ impl TemplateGalleryState {
             TemplateGalleryMode::Browse => {
                 self.query.push_str(&filtered);
                 self.selected_index = 0;
+                *self.live_query.borrow_mut() = self.query.clone();
+                self.live_selected.set(0);
             }
             TemplateGalleryMode::SaveCurrent => match self.save_field {
-                SaveField::Name => self.save_name.push_str(&filtered),
-                SaveField::Description => self.save_description.push_str(&filtered),
+                SaveField::Name => {
+                    self.save_name.push_str(&filtered);
+                    *self.live_save_name.borrow_mut() = self.save_name.clone();
+                }
+                SaveField::Description => {
+                    self.save_description.push_str(&filtered);
+                    *self.live_save_desc.borrow_mut() = self.save_description.clone();
+                }
             },
         }
+        self.sync_inputs.set(true);
     }
 
     pub fn backspace(&mut self) {
@@ -132,16 +213,21 @@ impl TemplateGalleryState {
             TemplateGalleryMode::Browse => {
                 self.query.pop();
                 self.selected_index = 0;
+                *self.live_query.borrow_mut() = self.query.clone();
+                self.live_selected.set(0);
             }
             TemplateGalleryMode::SaveCurrent => match self.save_field {
                 SaveField::Name => {
                     self.save_name.pop();
+                    *self.live_save_name.borrow_mut() = self.save_name.clone();
                 }
                 SaveField::Description => {
                     self.save_description.pop();
+                    *self.live_save_desc.borrow_mut() = self.save_description.clone();
                 }
             },
         }
+        self.sync_inputs.set(true);
     }
 
     pub fn toggle_save_field(&mut self) {
@@ -154,14 +240,23 @@ impl TemplateGalleryState {
     pub fn move_selection(&mut self, delta: isize, total: usize) {
         if total == 0 {
             self.selected_index = 0;
+            self.live_selected.set(0);
             return;
         }
-        let current = self.selected_index.min(total - 1) as isize;
-        self.selected_index = (current + delta).rem_euclid(total as isize) as usize;
+        let current = self.live_selected.get().min(total - 1) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.selected_index = next;
+        self.live_selected.set(next);
     }
 
     pub fn filtered_entries(&self, custom_templates: &[CustomTemplate]) -> Vec<TemplateEntry> {
-        filter_templates(&self.query, custom_templates)
+        let q = self.live_query.borrow();
+        let query = if q.is_empty() && !self.query.is_empty() {
+            self.query.as_str()
+        } else {
+            q.as_str()
+        };
+        filter_templates(query, custom_templates)
     }
 
     pub fn selected_instantiate_action(
@@ -169,13 +264,174 @@ impl TemplateGalleryState {
         custom_templates: &[CustomTemplate],
     ) -> Option<TemplateGalleryAction> {
         let entries = self.filtered_entries(custom_templates);
-        let entry = entries.get(self.selected_index.min(entries.len().saturating_sub(1)))?;
+        let idx = self
+            .live_selected
+            .get()
+            .min(entries.len().saturating_sub(1));
+        let entry = entries.get(idx)?;
         Some(match entry {
             TemplateEntry::Builtin(spec) => {
                 TemplateGalleryAction::InstantiateBuiltin(spec.id.clone())
             }
             TemplateEntry::Custom { id, .. } => TemplateGalleryAction::InstantiateCustom(*id),
         })
+    }
+
+    fn ensure_inputs<V: 'static>(
+        &self,
+        theme: Theme,
+        on_action: &(impl Fn(&mut V, TemplateGalleryAction, &mut Context<V>) + Clone + 'static),
+        cx: &mut Context<V>,
+    ) -> (Entity<TextInput>, Entity<TextInput>, Entity<TextInput>) {
+        let colors = InputColors {
+            placeholder: theme.text_muted.opacity(0.65),
+            cursor: theme.accent,
+            selection: theme.accent.opacity(0.28),
+        };
+
+        let mut slot = self.inputs.borrow_mut();
+        if slot.is_none() {
+            let initial_query = self.live_query.borrow().clone();
+            let initial_name = self.live_save_name.borrow().clone();
+            let initial_desc = self.live_save_desc.borrow().clone();
+
+            let search = cx.new(|cx| {
+                let mut inp = TextInput::new(initial_query, cx)
+                    .placeholder("Filter templates by name, type, or purpose...");
+                inp.set_colors(colors, cx);
+                inp
+            });
+            let save_name = cx.new(|cx| {
+                let mut inp = TextInput::new(initial_name, cx)
+                    .placeholder("Enter template name...");
+                inp.set_colors(colors, cx);
+                inp
+            });
+            let save_description = cx.new(|cx| {
+                let mut inp = TextInput::new(initial_desc, cx)
+                    .placeholder("Brief summary of when to use this template...");
+                inp.set_colors(colors, cx);
+                inp
+            });
+
+            let live_query = self.live_query.clone();
+            let live_selected = self.live_selected.clone();
+            let total_entries = self.total_entries.clone();
+            let selected_action = self.selected_action.clone();
+            let on_enter = on_action.clone();
+            let sub_search = cx.subscribe(&search, move |this, input, event: &TextInputEvent, cx| {
+                match event {
+                    TextInputEvent::Changed => {
+                        *live_query.borrow_mut() = input.read(cx).text().to_string();
+                        live_selected.set(0);
+                        cx.notify();
+                    }
+                    TextInputEvent::NavigateUp => {
+                        let total = total_entries.get();
+                        if total > 0 {
+                            let cur = live_selected.get().min(total - 1) as isize;
+                            live_selected.set((cur - 1).rem_euclid(total as isize) as usize);
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::NavigateDown => {
+                        let total = total_entries.get();
+                        if total > 0 {
+                            let cur = live_selected.get().min(total - 1) as isize;
+                            live_selected.set((cur + 1).rem_euclid(total as isize) as usize);
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Enter => {
+                        if let Some(action) = selected_action.borrow().clone() {
+                            on_enter(this, action, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+
+            let live_save_name = self.live_save_name.clone();
+            let live_save_desc_for_name = self.live_save_desc.clone();
+            let on_save_from_name = on_action.clone();
+            let sub_name = cx.subscribe(
+                &save_name,
+                move |this, input, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => {
+                        *live_save_name.borrow_mut() = input.read(cx).text().to_string();
+                        cx.notify();
+                    }
+                    TextInputEvent::Enter => {
+                        let name = input.read(cx).text().to_string();
+                        let description = live_save_desc_for_name.borrow().clone();
+                        on_save_from_name(
+                            this,
+                            TemplateGalleryAction::SaveCurrent { name, description },
+                            cx,
+                        );
+                    }
+                    _ => {}
+                },
+            );
+
+            let live_save_desc = self.live_save_desc.clone();
+            let live_save_name_for_desc = self.live_save_name.clone();
+            let on_save_from_desc = on_action.clone();
+            let sub_desc = cx.subscribe(
+                &save_description,
+                move |this, input, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => {
+                        *live_save_desc.borrow_mut() = input.read(cx).text().to_string();
+                        cx.notify();
+                    }
+                    TextInputEvent::Enter => {
+                        let name = live_save_name_for_desc.borrow().clone();
+                        let description = input.read(cx).text().to_string();
+                        on_save_from_desc(
+                            this,
+                            TemplateGalleryAction::SaveCurrent { name, description },
+                            cx,
+                        );
+                    }
+                    _ => {}
+                },
+            );
+
+            *slot = Some(GalleryInputs {
+                search,
+                save_name,
+                save_description,
+                _subs: vec![sub_search, sub_name, sub_desc],
+            });
+            self.sync_inputs.set(false);
+        }
+
+        let inputs = slot.as_ref().expect("gallery inputs initialized");
+        let search = inputs.search.clone();
+        let save_name = inputs.save_name.clone();
+        let save_description = inputs.save_description.clone();
+        drop(slot);
+
+        search.update(cx, |inp, cx| inp.set_colors(colors, cx));
+        save_name.update(cx, |inp, cx| inp.set_colors(colors, cx));
+        save_description.update(cx, |inp, cx| inp.set_colors(colors, cx));
+
+        if self.sync_inputs.replace(false) {
+            let q = self.live_query.borrow().clone();
+            let n = self.live_save_name.borrow().clone();
+            let d = self.live_save_desc.borrow().clone();
+            if search.read(cx).text() != q {
+                search.update(cx, |inp, cx| inp.set_text(q, cx));
+            }
+            if save_name.read(cx).text() != n {
+                save_name.update(cx, |inp, cx| inp.set_text(n, cx));
+            }
+            if save_description.read(cx).text() != d {
+                save_description.update(cx, |inp, cx| inp.set_text(d, cx));
+            }
+        }
+
+        (search, save_name, save_description)
     }
 }
 
@@ -266,8 +522,19 @@ pub fn render_template_gallery<V: 'static>(
     on_action: impl Fn(&mut V, TemplateGalleryAction, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
+    let (search_input, save_name_input, save_desc_input) =
+        state.ensure_inputs(theme, &on_action, cx);
     let entries = state.filtered_entries(custom_templates);
-    let selected = state.selected_index.min(entries.len().saturating_sub(1));
+    let selected = state
+        .live_selected
+        .get()
+        .min(entries.len().saturating_sub(1));
+    state.total_entries.set(entries.len());
+    *state.selected_action.borrow_mut() = entries.get(selected).map(|entry| match entry {
+        TemplateEntry::Builtin(spec) => TemplateGalleryAction::InstantiateBuiltin(spec.id.clone()),
+        TemplateEntry::Custom { id, .. } => TemplateGalleryAction::InstantiateCustom(*id),
+    });
+
     let is_browse = state.mode == TemplateGalleryMode::Browse;
     let dismiss_cb = on_action.clone();
     let dismiss_esc = on_action.clone();
@@ -278,11 +545,11 @@ pub fn render_template_gallery<V: 'static>(
         .id("template-gallery-backdrop")
         .absolute()
         .inset_0()
+        .p(px(20.0))
         .bg(theme.backdrop())
         .flex()
         .justify_center()
-        .items_start()
-        .pt(px(56.0))
+        .items_center()
         .on_click(cx.listener(move |this, _, _, cx| {
             dismiss_cb(this, TemplateGalleryAction::Dismiss, cx);
         }))
@@ -290,7 +557,9 @@ pub fn render_template_gallery<V: 'static>(
             div()
                 .id("template-gallery-dialog")
                 .w(px(640.0))
-                .max_h(px(548.0))
+                .max_w_full()
+                .when(is_browse, |el| el.h(px(520.0)))
+                .max_h_full()
                 .bg(theme.bg_elevated)
                 .border_1()
                 .border_color(theme.border_strong())
@@ -420,17 +689,11 @@ pub fn render_template_gallery<V: 'static>(
                 )
                 // Body: either Browse list or Save Current form
                 .when(is_browse, |el| {
-                    let query_empty = state.query.is_empty();
-                    let query_text = if query_empty {
-                        "Filter templates by name, type, or purpose...".to_string()
-                    } else {
-                        format!("{}│", state.query)
-                    };
                     let custom_count = custom_templates.len();
                     el.child(
                         div()
                             .px_4()
-                            .py(px(9.0))
+                            .py(px(8.0))
                             .border_b_1()
                             .border_color(theme.border_subtle())
                             .flex()
@@ -443,6 +706,7 @@ pub fn render_template_gallery<V: 'static>(
                                     .items_center()
                                     .gap_2()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
@@ -452,17 +716,16 @@ pub fn render_template_gallery<V: 'static>(
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
-                                            .text_color(if query_empty {
-                                                theme.text_muted
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .child(query_text),
+                                            .text_color(theme.text_primary)
+                                            .child(search_input.clone()),
                                     ),
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(px(11.0))
                                     .text_color(theme.text_faint())
                                     .child(format!(
@@ -475,7 +738,7 @@ pub fn render_template_gallery<V: 'static>(
                         div()
                             .id("template-gallery-list")
                             .flex_1()
-                            .max_h(px(376.0))
+                            .min_h_0()
                             .overflow_y_scroll()
                             .p(px(6.0))
                             .flex()
@@ -623,18 +886,16 @@ pub fn render_template_gallery<V: 'static>(
                     )
                 })
                 .when(!is_browse, |el| {
-                    let focus_name = on_action.clone();
-                    let focus_desc = on_action.clone();
                     let submit_cb = on_action.clone();
-                    let name_val = state.save_name.clone();
-                    let desc_val = state.save_description.clone();
-                    let name_focused = state.save_field == SaveField::Name;
-                    let desc_focused = state.save_field == SaveField::Description;
-                    let submit_name = name_val.clone();
-                    let submit_desc = desc_val.clone();
+                    let submit_name = state.live_save_name.clone();
+                    let submit_desc = state.live_save_desc.clone();
 
                     el.child(
                         div()
+                            .id("template-gallery-save-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .p_4()
                             .flex()
                             .flex_col()
@@ -648,49 +909,21 @@ pub fn render_template_gallery<V: 'static>(
                                         div()
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if name_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.text_muted
-                                            })
+                                            .text_color(theme.text_muted)
                                             .child("TEMPLATE NAME"),
                                     )
                                     .child(
                                         div()
                                             .id("tpl-save-name-field")
                                             .px_3()
-                                            .py_2()
+                                            .py(px(6.0))
                                             .rounded_md()
                                             .bg(theme.bg_input)
                                             .border_1()
-                                            .border_color(if name_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.border
-                                            })
+                                            .border_color(theme.border)
                                             .text_xs()
-                                            .text_color(if name_val.is_empty() {
-                                                theme.text_muted
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .cursor_text()
-                                            .child(if name_val.is_empty() {
-                                                "Enter template name...".to_string()
-                                            } else if name_focused {
-                                                format!("{name_val}│")
-                                            } else {
-                                                name_val
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                focus_name(
-                                                    this,
-                                                    TemplateGalleryAction::FocusSaveField(
-                                                        SaveField::Name,
-                                                    ),
-                                                    cx,
-                                                );
-                                            })),
+                                            .text_color(theme.text_primary)
+                                            .child(save_name_input.clone()),
                                     ),
                             )
                             .child(
@@ -702,50 +935,21 @@ pub fn render_template_gallery<V: 'static>(
                                         div()
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if desc_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.text_muted
-                                            })
+                                            .text_color(theme.text_muted)
                                             .child("DESCRIPTION (OPTIONAL)"),
                                     )
                                     .child(
                                         div()
                                             .id("tpl-save-desc-field")
                                             .px_3()
-                                            .py_2()
+                                            .py(px(6.0))
                                             .rounded_md()
                                             .bg(theme.bg_input)
                                             .border_1()
-                                            .border_color(if desc_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.border
-                                            })
+                                            .border_color(theme.border)
                                             .text_xs()
-                                            .text_color(if desc_val.is_empty() {
-                                                theme.text_muted
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .cursor_text()
-                                            .child(if desc_val.is_empty() {
-                                                "Brief summary of when to use this template..."
-                                                    .to_string()
-                                            } else if desc_focused {
-                                                format!("{desc_val}│")
-                                            } else {
-                                                desc_val
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                focus_desc(
-                                                    this,
-                                                    TemplateGalleryAction::FocusSaveField(
-                                                        SaveField::Description,
-                                                    ),
-                                                    cx,
-                                                );
-                                            })),
+                                            .text_color(theme.text_primary)
+                                            .child(save_desc_input.clone()),
                                     ),
                             )
                             .child(
@@ -786,11 +990,13 @@ pub fn render_template_gallery<V: 'static>(
                                             .cursor_pointer()
                                             .child("Save Template")
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                let name = submit_name.borrow().clone();
+                                                let description = submit_desc.borrow().clone();
                                                 submit_cb(
                                                     this,
                                                     TemplateGalleryAction::SaveCurrent {
-                                                        name: submit_name.clone(),
-                                                        description: submit_desc.clone(),
+                                                        name,
+                                                        description,
                                                     },
                                                     cx,
                                                 );
