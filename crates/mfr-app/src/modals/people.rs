@@ -1,17 +1,18 @@
 //! Personnel Cache Manager & Quick Signature Picker Modal (AFH 33-337 §4, §5.3).
 //!
-//! Keyboard-first modal (`Cmd/Ctrl+Shift+S`) for:
+//! Keyboard-first modal (`Cmd/Ctrl+Shift+P`) for:
 //! - Frecency-sorted fuzzy search across cached personnel (<3 keystrokes to insert).
 //! - One-keystroke insertion into Signature, Dual Signature (auto junior-left / senior-right),
-//!   `MEMORANDUM FOR`, `ATTENTION:`, `FROM:`, `cc:`, or Contact Paragraph.
+//!   Indorsement Signature, Decision Signature, `MEMORANDUM FOR`, `ATTENTION:`, `FROM:`, `cc:`,
+//!   or Contact Paragraph.
 //! - Inline Add / Edit / Delete person, "Set as Default Author", "Import from CAC"
 //!   (via `mfr_sign::default_provider` + `parse_dod_cn`), and "Save to People" from an
 //!   unsaved document signature block.
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px,
+    Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use mfr_core::{
     Branch, CourtesyCopyItem, MfrDocument, OriginAddress, Paragraph, PersonRecord, Rank,
@@ -21,13 +22,17 @@ use mfr_sign::{SigningCertificate, default_provider, parse_dod_cn};
 use mfr_store::frecency_score;
 use uuid::Uuid;
 
+use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Where in the active [`MfrDocument`] a selected person will be inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum InsertTarget {
     Signature,
     DualSignature,
+    IndorsementSignature(usize),
+    DecisionSignature(Uuid),
     MemorandumFor,
     Attention,
     From,
@@ -50,6 +55,8 @@ impl InsertTarget {
         match self {
             Self::Signature => "Signature",
             Self::DualSignature => "Dual Sig",
+            Self::IndorsementSignature(_) => "Indorsement Sig",
+            Self::DecisionSignature(_) => "Decision Sig",
             Self::MemorandumFor => "MEMO FOR",
             Self::Attention => "ATTENTION:",
             Self::From => "FROM:",
@@ -58,14 +65,43 @@ impl InsertTarget {
         }
     }
 
+    pub fn display_label(self) -> String {
+        match self {
+            Self::IndorsementSignature(idx) => {
+                let n = idx + 1;
+                let suffix = match n % 100 {
+                    11..=13 => "th",
+                    _ => match n % 10 {
+                        1 => "st",
+                        2 | 3 => "d",
+                        _ => "th",
+                    },
+                };
+                format!("{n}{suffix} Ind Sig")
+            }
+            other => other.label().to_string(),
+        }
+    }
+
+    pub fn is_slot_specific(self) -> bool {
+        matches!(
+            self,
+            Self::IndorsementSignature(_) | Self::DecisionSignature(_)
+        )
+    }
+
     pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+        match Self::ALL.iter().position(|&t| t == self) {
+            Some(idx) => Self::ALL[(idx + 1) % Self::ALL.len()],
+            None => Self::ALL[0],
+        }
     }
 
     pub fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+        match Self::ALL.iter().position(|&t| t == self) {
+            Some(idx) => Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()],
+            None => Self::ALL[Self::ALL.len() - 1],
+        }
     }
 }
 
@@ -571,6 +607,44 @@ pub fn apply_person_to_document(
                 )
             }
         }
+        InsertTarget::IndorsementSignature(idx) => {
+            if let Some(ind) = doc.indorsements.get_mut(idx) {
+                let had_stamp = ind
+                    .signature
+                    .as_ref()
+                    .is_some_and(|s| s.electronic_signed_stamp);
+                let mut sig = person.to_signature_block(doc.kind);
+                sig.electronic_signed_stamp = had_stamp;
+                ind.signature = Some(sig);
+                format!(
+                    "Inserted {} into {} Signature",
+                    person.display_rank_and_name(),
+                    ind.ordinal_label()
+                )
+            } else {
+                format!("Indorsement #{} not found", idx + 1)
+            }
+        }
+        InsertTarget::DecisionSignature(id) => {
+            if let Some(ind) = doc.indorsements.iter_mut().find(|ind| ind.id == id) {
+                let had_stamp = ind
+                    .signature
+                    .as_ref()
+                    .is_some_and(|s| s.electronic_signed_stamp);
+                let mut sig = person.to_signature_block(doc.kind);
+                sig.electronic_signed_stamp = had_stamp;
+                ind.signature = Some(sig);
+                format!(
+                    "Inserted {} into {} Signature",
+                    person.display_rank_and_name(),
+                    ind.ordinal_label()
+                )
+            } else {
+                format!(
+                    "No decision signature slot matching {id} in document"
+                )
+            }
+        }
         InsertTarget::MemorandumFor => {
             let recipient = if !person.org_symbol.trim().is_empty() {
                 person.org_symbol.trim().to_uppercase()
@@ -695,12 +769,18 @@ pub fn format_contact_paragraph(person: &PersonRecord) -> String {
     }
 }
 
-/// Returns `true` when the document has a non-empty signature block that is not yet saved
-/// in `cached_people` — driving the subtle `"Save to People"` pill.
-pub fn has_unsaved_signature_person(doc: &MfrDocument, cached_people: &[PersonRecord]) -> bool {
-    let Some(sig) = &doc.signature else {
+/// Swaps the primary (right-side, 4.5") and junior (left-margin) signature blocks.
+///
+/// Returns `true` if at least one signature block was present and the slots were swapped.
+pub fn swap_dual_signatures(doc: &mut MfrDocument) -> bool {
+    if doc.signature.is_none() && doc.dual_signature_left.is_none() {
         return false;
-    };
+    }
+    std::mem::swap(&mut doc.signature, &mut doc.dual_signature_left);
+    true
+}
+
+fn is_unsaved_signature(sig: &SignatureBlock, cached_people: &[PersonRecord]) -> bool {
     let name_part = sig
         .name_line
         .split(',')
@@ -719,6 +799,31 @@ pub fn has_unsaved_signature_person(doc: &MfrDocument, cached_people: &[PersonRe
     !cached_people
         .iter()
         .any(|p| p.uppercase_full_name() == name_part)
+}
+
+/// Returns `true` when any signature block in the document (primary, dual-left, or
+/// indorsements) has a non-empty signer that is not yet saved in `cached_people` —
+/// driving the subtle `"Save to People"` pill.
+pub fn has_unsaved_signature_person(doc: &MfrDocument, cached_people: &[PersonRecord]) -> bool {
+    if doc
+        .signature
+        .as_ref()
+        .is_some_and(|sig| is_unsaved_signature(sig, cached_people))
+    {
+        return true;
+    }
+    if doc
+        .dual_signature_left
+        .as_ref()
+        .is_some_and(|sig| is_unsaved_signature(sig, cached_people))
+    {
+        return true;
+    }
+    doc.indorsements.iter().any(|ind| {
+        ind.signature
+            .as_ref()
+            .is_some_and(|sig| is_unsaved_signature(sig, cached_people))
+    })
 }
 
 /// Extracts a [`PersonDraft`] from a document's [`SignatureBlock`] (and optional `FROM:` address)
@@ -871,6 +976,10 @@ pub struct PeopleModal {
     people: Vec<PersonRecord>,
     mode: ModalMode,
     query: String,
+    search_input: Entity<TextInput>,
+    _search_sub: Subscription,
+    last_synced_dark: bool,
+    pending_focus_search: bool,
     target: InsertTarget,
     selected_index: usize,
     active_field: FormField,
@@ -883,8 +992,11 @@ pub struct PeopleModal {
 impl EventEmitter<PeopleModalEvent> for PeopleModal {}
 
 impl Focusable for PeopleModal {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        match self.mode {
+            ModalMode::Picker => self.search_input.focus_handle(cx),
+            ModalMode::EditForm(_) => self.focus_handle.clone(),
+        }
     }
 }
 
@@ -896,11 +1008,65 @@ impl PeopleModal {
         unsaved_sig_draft: Option<PersonDraft>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let colors = Self::input_colors(theme);
+        let search_input = cx.new(|cx| {
+            let mut input = TextInput::new("", cx)
+                .placeholder("Type name, rank, or office symbol (e.g. \"blu\", \"col\", \"79 fs\")...")
+                .capture_tab(true);
+            input.set_colors(colors, cx);
+            input
+        });
+        let search_sub = cx.subscribe(
+            &search_input,
+            |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    this.query = input.read(cx).text().to_string();
+                    this.selected_index = 0;
+                    cx.notify();
+                }
+                TextInputEvent::NavigateUp => {
+                    if this.selected_index > 0 {
+                        this.selected_index -= 1;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::NavigateDown => {
+                    let count = this.filtered_people().len();
+                    if count > 0 && this.selected_index + 1 < count {
+                        this.selected_index += 1;
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Tab => {
+                    this.target = this.target.next();
+                    cx.notify();
+                }
+                TextInputEvent::ShiftTab => {
+                    this.target = this.target.prev();
+                    cx.notify();
+                }
+                TextInputEvent::Enter => {
+                    let filtered = this.filtered_people();
+                    if let Some(person) = filtered.get(this.selected_index).cloned() {
+                        cx.emit(PeopleModalEvent::InsertPerson {
+                            person,
+                            target: this.target,
+                        });
+                    }
+                }
+                _ => {}
+            },
+        );
+
         Self {
             theme,
             people,
             mode: ModalMode::Picker,
             query: String::new(),
+            search_input,
+            _search_sub: search_sub,
+            last_synced_dark: theme.is_dark,
+            pending_focus_search: false,
             target: initial_target,
             selected_index: 0,
             active_field: FormField::FirstName,
@@ -909,6 +1075,24 @@ impl PeopleModal {
             unsaved_sig_draft,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    fn input_colors(theme: Theme) -> InputColors {
+        InputColors {
+            placeholder: theme.text_muted.opacity(0.65),
+            cursor: theme.accent,
+            selection: theme.accent.opacity(0.28),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.last_synced_dark = theme.is_dark;
+        let colors = Self::input_colors(theme);
+        self.search_input
+            .update(cx, |inp, cx| inp.set_colors(colors, cx));
+        cx.notify();
     }
 
     pub fn open_with_draft(
@@ -978,6 +1162,7 @@ impl PeopleModal {
                 let name = person.display_rank_and_name();
                 cx.emit(PeopleModalEvent::SavePerson { person });
                 self.mode = ModalMode::Picker;
+                self.pending_focus_search = true;
                 self.unsaved_sig_draft = None;
                 self.status = Some((format!("Saved {name} to People."), StatusKind::Success));
                 cx.notify();
@@ -1044,7 +1229,7 @@ impl PeopleModal {
         .detach();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
@@ -1083,37 +1268,14 @@ impl PeopleModal {
                         });
                     }
                 }
-                "backspace" => {
-                    if !self.query.is_empty() {
-                        self.query.pop();
-                        self.selected_index = 0;
-                        cx.notify();
-                    }
-                }
-                "v" if mods.platform || mods.control => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.query.push_str(text.trim());
-                        self.selected_index = 0;
-                        cx.notify();
-                    }
-                }
-                _ => {
-                    if !mods.platform
-                        && !mods.control
-                        && !mods.alt
-                        && let Some(ch) = &event.keystroke.key_char
-                        && !ch.chars().any(char::is_control)
-                    {
-                        self.query.push_str(ch);
-                        self.selected_index = 0;
-                        cx.notify();
-                    }
-                }
+                _ => {}
             },
             ModalMode::EditForm(draft) => match key {
                 "escape" => {
                     self.mode = ModalMode::Picker;
                     self.status = None;
+                    let focus = self.search_input.focus_handle(cx);
+                    window.focus(&focus, cx);
                     cx.notify();
                 }
                 "tab" => {
@@ -1323,6 +1485,7 @@ impl PeopleModal {
 
         div()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1339,7 +1502,7 @@ impl PeopleModal {
                     .child(
                         div()
                             .px_3()
-                            .py(px(8.0))
+                            .py(px(7.0))
                             .rounded_md()
                             .bg(t.bg_input)
                             .border_1()
@@ -1354,6 +1517,7 @@ impl PeopleModal {
                                     .items_center()
                                     .gap_2()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
@@ -1361,17 +1525,14 @@ impl PeopleModal {
                                             .text_color(t.accent)
                                             .child("›"),
                                     )
-                                    .child(if self.query.is_empty() {
+                                    .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(t.text_muted)
-                                            .child("Type name, rank, or office symbol (e.g. \"blu\", \"col\", \"79 fs\")...")
-                                    } else {
-                                        div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_sm()
                                             .text_color(t.text_primary)
-                                            .child(format!("{}│", self.query))
-                                    }),
+                                            .child(self.search_input.clone()),
+                                    ),
                             )
                             .when(!self.query.is_empty(), |el| {
                                 el.child(
@@ -1385,9 +1546,13 @@ impl PeopleModal {
                                         .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                                         .cursor_pointer()
                                         .child("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_input
+                                                .update(cx, |inp, cx| inp.set_text("", cx));
                                             this.query.clear();
                                             this.selected_index = 0;
+                                            let focus = this.search_input.focus_handle(cx);
+                                            window.focus(&focus, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -1407,6 +1572,23 @@ impl PeopleModal {
                                     .pr_1()
                                     .child("Insert into"),
                             )
+                            .when(self.target.is_slot_specific(), |el| {
+                                let slot_target = self.target;
+                                el.child(
+                                    div()
+                                        .id("target-slot-specific")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(t.accent_border())
+                                        .bg(t.accent_soft())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .child(slot_target.display_label()),
+                                )
+                            })
                             .children(InsertTarget::ALL.iter().copied().map(|target| {
                                 let is_active = self.target == target;
                                 div()
@@ -1453,6 +1635,7 @@ impl PeopleModal {
                 div()
                     .id("people-picker-list")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p(px(6.0))
                     .flex()
@@ -1514,14 +1697,21 @@ impl PeopleModal {
                     )
                     .child(
                         div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded_sm()
-                            .bg(t.accent_soft())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                            .child(format!("Target: {}", self.target.label())),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded_sm()
+                                    .bg(t.accent_soft())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent)
+                                    .child(format!("Target: {}", self.target.display_label())),
+                            )
+                            .child(render_keycap(format_shortcut("Cmd/Ctrl+Shift+P"), t)),
                     ),
             )
     }
@@ -1711,6 +1901,7 @@ impl PeopleModal {
 
         div()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1718,6 +1909,7 @@ impl PeopleModal {
                 div()
                     .id("people-form-scroll")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .p_4()
                     .flex()
@@ -1976,9 +2168,11 @@ impl PeopleModal {
                                     .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                                     .cursor_pointer()
                                     .child("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.mode = ModalMode::Picker;
                                         this.status = None;
+                                        let focus = this.search_input.focus_handle(cx);
+                                        window.focus(&focus, cx);
                                         cx.notify();
                                     })),
                             )
@@ -2056,7 +2250,19 @@ impl PeopleModal {
 }
 
 impl Render for PeopleModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.last_synced_dark != self.theme.is_dark {
+            self.last_synced_dark = self.theme.is_dark;
+            let colors = Self::input_colors(self.theme);
+            self.search_input
+                .update(cx, |inp, cx| inp.set_colors(colors, cx));
+        }
+        if self.pending_focus_search && matches!(self.mode, ModalMode::Picker) {
+            self.pending_focus_search = false;
+            let focus = self.search_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+
         let t = self.theme;
         let body = match &self.mode {
             ModalMode::Picker => self.render_picker_body(cx).into_any_element(),
@@ -2069,6 +2275,7 @@ impl Render for PeopleModal {
             .on_key_down(cx.listener(Self::handle_key_down))
             .absolute()
             .inset_0()
+            .p(px(20.0))
             .bg(t.backdrop())
             .flex()
             .items_center()
@@ -2082,7 +2289,9 @@ impl Render for PeopleModal {
             .child(
                 div()
                     .w(px(680.0))
+                    .max_w_full()
                     .h(px(544.0))
+                    .max_h_full()
                     .bg(t.bg_elevated)
                     .border_1()
                     .border_color(t.border_strong())
@@ -2324,5 +2533,92 @@ mod tests {
         assert_eq!(draft.middle_initial, "D");
         assert_eq!(draft.last_name, "Blue");
         assert_eq!(draft.email, "bestin.blue@us.af.mil");
+    }
+
+    #[test]
+    fn indorsement_and_decision_targets_and_dual_swap() {
+        let now = Utc::now();
+        let capt = sample_person("Bestin", "Blue", Rank::Capt, "79 FS/DO", true, 2, Some(now));
+        let col = sample_person("Margarette", "Lewis", Rank::Col, "20 FW/CC", false, 1, Some(now));
+        let cached = vec![capt.clone(), col.clone()];
+
+        let mut doc = MfrDocument::new_mfr("Multi-Sig Test");
+        assert!(!swap_dual_signatures(&mut doc));
+
+        apply_person_to_document(&mut doc, &col, InsertTarget::Signature, &cached);
+        apply_person_to_document(&mut doc, &capt, InsertTarget::DualSignature, &cached);
+        assert_eq!(doc.dual_signature_left.as_ref().unwrap().name_line, "BESTIN D. BLUE");
+        assert_eq!(doc.signature.as_ref().unwrap().name_line, "MARGARETTE D. LEWIS");
+
+        assert!(swap_dual_signatures(&mut doc));
+        assert_eq!(doc.dual_signature_left.as_ref().unwrap().name_line, "MARGARETTE D. LEWIS");
+        assert_eq!(doc.signature.as_ref().unwrap().name_line, "BESTIN D. BLUE");
+
+        // Indorsement signature targeting
+        let ind_id = Uuid::new_v4();
+        doc.indorsements.push(mfr_core::IndorsementBlock {
+            id: ind_id,
+            number: 1,
+            office_symbol: "20 FW/CC".into(),
+            date: doc.date,
+            memorandum_for: "9 AF/CC".into(),
+            paragraphs: vec![Paragraph::new(0, "Concur.")],
+            signature: None,
+        });
+        assert_eq!(InsertTarget::IndorsementSignature(0).display_label(), "1st Ind Sig");
+        assert_eq!(InsertTarget::IndorsementSignature(1).display_label(), "2d Ind Sig");
+
+        let msg = apply_person_to_document(&mut doc, &col, InsertTarget::IndorsementSignature(0), &cached);
+        assert!(msg.contains("1st Ind"));
+        assert_eq!(
+            doc.indorsements[0].signature.as_ref().unwrap().name_line,
+            "MARGARETTE D. LEWIS"
+        );
+
+        // DecisionSignature(id) targets matching slot gracefully
+        let msg2 = apply_person_to_document(&mut doc, &capt, InsertTarget::DecisionSignature(ind_id), &cached);
+        assert!(msg2.contains("1st Ind"));
+        assert_eq!(
+            doc.indorsements[0].signature.as_ref().unwrap().name_line,
+            "BESTIN D. BLUE"
+        );
+    }
+
+    #[test]
+    fn has_unsaved_signature_person_checks_dual_and_indorsements() {
+        let now = Utc::now();
+        let cached = vec![sample_person("Bestin", "Blue", Rank::Capt, "79 FS/DO", true, 1, Some(now))];
+        let mut doc = MfrDocument::new_mfr("Unsaved Multi-Sig");
+        doc.signature = Some(cached[0].to_signature_block(doc.kind));
+        assert!(!has_unsaved_signature_person(&doc, &cached));
+
+        // Unsaved dual_signature_left triggers true
+        doc.dual_signature_left = Some(SignatureBlock {
+            name_line: "ALEX R. MERCER".into(),
+            title_or_office_line: "79 FS/CC".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        assert!(has_unsaved_signature_person(&doc, &cached));
+
+        // Clear dual_signature_left; unsaved indorsement signature triggers true
+        doc.dual_signature_left = None;
+        doc.indorsements.push(mfr_core::IndorsementBlock {
+            id: Uuid::new_v4(),
+            number: 1,
+            office_symbol: "20 OG/CC".into(),
+            date: doc.date,
+            memorandum_for: "20 FW/CC".into(),
+            paragraphs: vec![Paragraph::new(0, "Forwarded.")],
+            signature: Some(SignatureBlock {
+                name_line: "PATRICK J. STONE".into(),
+                title_or_office_line: "20 OG/CC".into(),
+                organization_line: None,
+                electronic_signed_stamp: false,
+                person_id: None,
+            }),
+        });
+        assert!(has_unsaved_signature_person(&doc, &cached));
     }
 }
