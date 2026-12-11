@@ -10,7 +10,7 @@ use gpui::{
 };
 use mfr_core::{
     Branch, DocumentKind, LetterheadMode, MfrDocument, MfrFileEnvelope, PersonRecord, Rank,
-    builtin_templates,
+    builtin_templates, to_title_case,
 };
 use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
@@ -44,6 +44,7 @@ use crate::modals::templates::{
 };
 use crate::canvas::{Block, DocumentCanvas, next_letterhead_mode};
 use crate::preview::{self, PreviewState, ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
+use crate::text_input::{InputColors, TextInput, TextInputEvent};
 use crate::theme::Theme;
 
 actions!(
@@ -324,6 +325,9 @@ pub struct WorkspaceView {
     pub editor: Entity<EditorPane>,
     /// Paper-first WYSIWYG document canvas (Tasker 21).
     pub canvas: Entity<DocumentCanvas>,
+    /// Google Docs-style inline document title (`SUBJECT:`) in the top bar.
+    pub title_input: Entity<TextInput>,
+    _title_subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceView {
@@ -443,6 +447,20 @@ impl WorkspaceView {
         let workspace = cx.weak_entity();
         let editor = cx.new(|cx| EditorPane::new(workspace.clone(), window, cx));
         let canvas = cx.new(|cx| DocumentCanvas::new(workspace, window, cx));
+        let title_input = cx.new(|cx| {
+            TextInput::new(document.subject.clone(), cx).placeholder("Untitled MFR \u{2014} name this memo")
+        });
+        let title_focus = title_input.read(cx).focus_handle(cx);
+        let title_subscriptions = vec![
+            cx.subscribe_in(&title_input, window, |this, _, ev, window, cx| {
+                if *ev == TextInputEvent::Enter {
+                    this.commit_title(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+            }),
+            // Clicking away commits, like renaming a Google Doc.
+            cx.on_blur(&title_focus, window, |this, _, cx| this.commit_title(cx)),
+        ];
         let landing = LandingState::new(cx);
 
         // Live MCP sync: poll SQLite `PRAGMA data_version` every 1.5s in the background
@@ -488,6 +506,8 @@ impl WorkspaceView {
             diagnostics,
             editor,
             canvas,
+            title_input,
+            _title_subscriptions: title_subscriptions,
             diagnostics_state: DiagnosticsDrawerState::default(),
             highlighted_target: None,
             active_modal: None,
@@ -513,6 +533,63 @@ impl WorkspaceView {
             last_data_version,
             save_status: Some("Saved".into()),
         }
+    }
+
+    /// Applies the top-bar title to `document.subject` (AFH 33-337 Title Case, single-spaced)
+    /// and persists immediately. No-op when nothing changed.
+    pub fn commit_title(&mut self, cx: &mut Context<Self>) {
+        let raw = self.title_input.read(cx).text().to_string();
+        // Untouched (focus in, focus out): leave the saved subject exactly as it is.
+        let title = if raw.trim() == self.document.subject.trim() {
+            self.document.subject.clone()
+        } else {
+            normalize_title(&raw)
+        };
+        if title != self.document.subject {
+            self.document.subject = title.clone();
+            self.document.updated_at = Utc::now();
+            self.recompute();
+            self.flush_save_now();
+        }
+        self.title_input.update(cx, |i, cx| i.set_text(title, cx));
+        cx.notify();
+    }
+
+    /// `Esc` while renaming: restore the saved title and leave the field.
+    fn cancel_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let subject = self.document.subject.clone();
+        self.title_input.update(cx, |i, cx| i.set_text(subject, cx));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Inline-editable document title shown after the kind pill.
+    fn render_title(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let focused = self.title_input.read(cx).focus_handle(cx).is_focused(window);
+        let len = self.title_input.read(cx).text().chars().count().max(22) as f32;
+        let max_w = if self.window_w < COMPACT_TOOLBAR_PX { 150.0 } else { 360.0 };
+        div()
+            .id("doc-title")
+            .flex_shrink(1.0)
+            .min_w(px(60.0))
+            .w(px((len * 6.6 + 18.0).min(max_w)))
+            .h(px(24.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(if focused { t.accent } else { gpui::transparent_black() })
+            .when(focused, |el| el.bg(t.bg_input))
+            .hover(move |s| s.border_color(if focused { t.accent } else { t.border }))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .cursor_text()
+            .line_height(px(18.0))
+            .child(div().w_full().h(px(18.0)).overflow_hidden().child(self.title_input.clone()))
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -1652,7 +1729,7 @@ impl WorkspaceView {
 
     /// Ultra-thin (36px) document toolbar: navigation + kind, structure inserts, view toggles,
     /// save, zoom, the AFH 33-337 compliance pill, export/sign, settings, and theme.
-    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let compact = self.window_w < COMPACT_TOOLBAR_PX;
         let summary = lint_summary(&self.diagnostics);
@@ -1713,6 +1790,7 @@ impl WorkspaceView {
                         cx.notify();
                     })),
             )
+            .child(self.render_title(window, cx))
             .child(div().mx(px(3.0)).child(divider(t)))
             .child({
                 let canvas = self.canvas.clone();
@@ -2576,6 +2654,12 @@ const DOCUMENT_KINDS: [DocumentKind; 6] = [
     DocumentKind::IndorsementMemo,
 ];
 
+/// Top-bar title → `SUBJECT:` text: collapses whitespace and applies AFH 33-337 Title Case.
+pub fn normalize_title(raw: &str) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() { normalized } else { to_title_case(&normalized) }
+}
+
 fn kind_short_label(kind: DocumentKind, compact: bool) -> &'static str {
     match (kind, compact) {
         (DocumentKind::MfrSeparatePage, _) => "MFR",
@@ -2650,6 +2734,21 @@ impl Render for WorkspaceView {
         self.window_w = f32::from(window.viewport_size().width);
         self.canvas_w = self.compute_canvas_width(self.window_w);
 
+        // Keep the top-bar title in step with SUBJECT: edits on the paper, templates, MCP sync.
+        let title_focused = self.title_input.read(cx).focus_handle(cx).is_focused(window);
+        let subject = (!title_focused).then(|| self.document.subject.clone());
+        let title_colors = InputColors {
+            placeholder: t.text_muted.opacity(0.7),
+            cursor: t.accent,
+            selection: t.accent.opacity(0.28),
+        };
+        self.title_input.update(cx, |i, cx| {
+            i.set_colors(title_colors, cx);
+            if let Some(subject) = subject {
+                i.set_text(subject, cx);
+            }
+        });
+
         div()
             .id("workspace-root")
             .relative()
@@ -2719,6 +2818,10 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.title_input.read(cx).focus_handle(cx).is_focused(window) {
+                    this.cancel_title(window, cx);
+                    return;
+                }
                 let nothing_open = !this.kind_menu_open
                     && this.active_modal.is_none()
                     && !this.show_diagnostics;
@@ -2746,7 +2849,7 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_topbar(cx))
+                    .child(self.render_topbar(window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -2959,6 +3062,12 @@ mod tests {
         store.save_autosave(&recovered).unwrap();
         let from_autosave = startup_document(Some(&store), Some(&author));
         assert_eq!(from_autosave.subject, "Quarterly Training Plan (Recovered)");
+    }
+
+    #[test]
+    fn top_bar_title_normalizes_to_title_case() {
+        assert_eq!(normalize_title("  request   for leave approval "), "Request for Leave Approval");
+        assert_eq!(normalize_title("   "), "");
     }
 
     #[test]

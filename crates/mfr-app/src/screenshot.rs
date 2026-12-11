@@ -150,8 +150,10 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                 };
                 let _ = cx.update_window(handle.into(), move |_, window, cx| {
                     window.dispatch_keystroke(ks, cx);
+                    window.refresh();
                 });
-                cx.background_executor().timer(Duration::from_millis(30)).await;
+                // Give the window a frame so focus moves (Enter / arrows) land before the next key.
+                cx.background_executor().timer(Duration::from_millis(90)).await;
             }
         }
         cx.background_executor().timer(Duration::from_millis(700)).await;

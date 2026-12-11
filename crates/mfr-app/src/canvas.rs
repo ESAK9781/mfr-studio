@@ -467,6 +467,33 @@ pub fn block_geoms(
     out
 }
 
+/// Resolves a click on blank paper (between or below printed blocks) to the block that should
+/// start editing, Word / Google Docs style: inside a block's box edits it; in a gap the nearer
+/// neighbour wins; below the final paragraph (nearer to it than to any closing block) lands
+/// the caret at the end of that last paragraph so the user can just click and write.
+/// Returns the block and whether the caret goes to the end of its text.
+pub fn blank_click_block(geoms: &[BlockGeom], page: usize, y_pt: f32, doc: &MfrDocument) -> Option<(Block, bool)> {
+    let on_page = || geoms.iter().filter(move |g| g.page == page);
+    if let Some(g) = on_page().find(|g| g.y0 <= y_pt && y_pt <= g.y1) {
+        return Some((g.block, false));
+    }
+    let above = on_page().filter(|g| g.y1 < y_pt).max_by(|a, b| a.y1.total_cmp(&b.y1));
+    let below = on_page().filter(|g| g.y0 > y_pt).min_by(|a, b| a.y0.total_cmp(&b.y0));
+    let last_para = doc.paragraphs.last().map(|p| Block::Paragraph(p.id));
+    let at_end = |g: &BlockGeom| (g.block, matches!(g.block, Block::Paragraph(_)));
+    match (above, below) {
+        // Below the final paragraph with nothing printed underneath (or nearer to it than
+        // to the closing block): caret at the end of the body, ready to keep writing.
+        (Some(a), b) if Some(a.block) == last_para && b.is_none_or(|b| y_pt - a.y1 <= b.y0 - y_pt) => {
+            Some((a.block, true))
+        }
+        (Some(a), Some(b)) => Some(if y_pt - a.y1 <= b.y0 - y_pt { at_end(a) } else { (b.block, false) }),
+        (Some(a), None) => Some(at_end(a)),
+        (None, Some(b)) => Some((b.block, false)),
+        (None, None) => last_para.map(|b| (b, true)),
+    }
+}
+
 /// One row of the inline editing overlay (points, relative to the sheet).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayRow {
@@ -1049,6 +1076,61 @@ impl DocumentCanvas {
         self.activate(block, target, false, window, cx);
     }
 
+    /// Click on blank paper (between, beside, or below printed blocks): starts editing the
+    /// block a word processor would put the caret in. `reflow` is the active editor's
+    /// `(bottom_pt, shift_px)` on this page, so clicks below a live, taller editor map back
+    /// to laid-out coordinates. Clicks in the grey gutters end inline editing instead.
+    #[allow(clippy::too_many_arguments)]
+    fn click_paper(
+        &mut self,
+        page: usize,
+        position: Point<Pixels>,
+        s: f32,
+        reflow: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(origin) = self.sheet_origins.borrow().get(page).copied() else { return };
+        let x_pt = (f32::from(position.x - origin.x) - GUTTER_PX) / s;
+        if !(0.0..=LETTER_WIDTH_PT).contains(&x_pt) {
+            self.deactivate_and_blur(window, cx);
+            return;
+        }
+        let mut y_px = f32::from(position.y - origin.y);
+        if let Some((bottom_pt, shift_px)) = reflow
+            && y_px >= bottom_pt * s + shift_px
+        {
+            y_px -= shift_px;
+        }
+        let y_pt = y_px / s;
+        let Some(ws) = self.workspace.upgrade() else { return };
+        let (doc, rendered) = {
+            let ws = ws.read(cx);
+            (ws.document.clone(), ws.rendered.clone())
+        };
+        let map = element_blocks(&rendered, &doc);
+        let geoms = block_geoms(&rendered, &map, &doc);
+        let Some((block, at_end)) = blank_click_block(&geoms, page, y_pt, &doc) else { return };
+        let target = if at_end {
+            block.inputs().last().map(|&i| (i, input_text(i, &doc).len()))
+        } else {
+            let els: Vec<&RenderedElement> = rendered
+                .pages
+                .get(page)
+                .map(|pg| {
+                    pg.elements
+                        .iter()
+                        .zip(&map[page])
+                        .filter(|(_, b)| **b == Some(block))
+                        .map(|(e, _)| e)
+                        .collect()
+                })
+                .unwrap_or_default();
+            click_target(block, &doc, &els, x_pt, y_pt)
+        };
+        self.activate(block, target, false, window, cx);
+    }
+
     // ----- input events -----
 
     fn on_field_event(
@@ -1078,20 +1160,37 @@ impl DocumentCanvas {
                     self.update_doc(cx, |d| field.write(d, &text));
                 }
             }
+            // Word-style: Enter in SUBJECT: drops straight into the body (paragraph 1).
+            TextInputEvent::Enter if field == Field::Subject => self.focus_body_start(window, cx),
             TextInputEvent::Enter | TextInputEvent::Tab => {
                 self.step_focus(InputRef::Field(field), true, window, cx);
             }
             TextInputEvent::ShiftTab => self.step_focus(InputRef::Field(field), false, window, cx),
-            TextInputEvent::NavigateDown if !field.multiline() => {
+            // The input only emits these on its first / last visual row, so multi-line lists
+            // (MEMORANDUM FOR, references, attachments, ...) flow on to their neighbours too.
+            TextInputEvent::NavigateDown => {
                 self.step_focus(InputRef::Field(field), true, window, cx);
             }
-            TextInputEvent::NavigateUp if !field.multiline() => {
+            TextInputEvent::NavigateUp => {
                 self.step_focus(InputRef::Field(field), false, window, cx);
             }
             TextInputEvent::MoveUp | TextInputEvent::MoveDown if is_reorderable_list(field) => {
                 self.move_item(field, ev == TextInputEvent::MoveUp, window, cx);
             }
             _ => {}
+        }
+    }
+
+    /// Puts the caret at the start of paragraph 1 (creating it when the body is empty).
+    fn focus_body_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.document(cx) else { return };
+        if doc.paragraphs.is_empty() {
+            self.structural(window, cx, |d| {
+                d.paragraphs.push(mfr_core::Paragraph::new(0, ""));
+                Some(FocusTarget { index: 0, offset: 0 })
+            });
+        } else {
+            self.focus_paragraph(FocusTarget { index: 0, offset: 0 }, window, cx);
         }
     }
 
@@ -1236,10 +1335,10 @@ impl DocumentCanvas {
             TextInputEvent::MoveUp => Some(editor::move_up),
             TextInputEvent::MoveDown => Some(editor::move_down),
             TextInputEvent::BackspaceAtStart => {
-                if idx == 0 {
+                if idx == 0 && doc.paragraphs[0].depth == 0 {
                     self.step_focus(InputRef::Paragraph(id), false, window, cx);
                 } else {
-                    self.structural(window, cx, |d| editor::backspace_at_start(d, idx));
+                    self.structural(window, cx, |d| editor::backspace_paragraph(d, idx));
                 }
                 None
             }
@@ -1547,13 +1646,66 @@ impl DocumentCanvas {
                 .map(|d| diag_color(d.severity));
             paper = paper.child(printed_element(el, s, shift_for(el.y_pt), t.paper_ink, underline));
         }
+        // Faint in-place prompts for empty SUBJECT: / paragraphs so blank spots read as
+        // "click and type here" (canvas only; never exported).
+        let margins = f.rendered.metrics.margins;
+        let size = f.rendered.metrics.font_size_pt;
+        for &(_, g) in geoms.iter().filter(|(_, g)| g.page == page_idx) {
+            if Some(g.block) == active {
+                continue;
+            }
+            let (x_pt, text) = match g.block {
+                Block::Subject if f.doc.subject.trim().is_empty() => {
+                    (margins.left_pt + text_width_pt("SUBJECT:  ", size), "Title Case Subject")
+                }
+                Block::Paragraph(id)
+                    if f.doc.paragraphs.iter().any(|p| p.id == id && p.text.trim().is_empty()) =>
+                {
+                    let label = page
+                        .elements
+                        .iter()
+                        .zip(map)
+                        .find(|(e, b)| **b == Some(g.block) && e.kind == ElementKind::ParagraphLabel)
+                        .map(|(e, _)| e.x_pt + e.width_pt + text_width_pt("  ", size));
+                    (label.unwrap_or(g.x0), "Type paragraph text\u{2026}")
+                }
+                _ => continue,
+            };
+            paper = paper.child(
+                div()
+                    .absolute()
+                    .left(px(x_pt * s))
+                    .top(px(g.y0 * s + shift_for(g.y0)))
+                    .h(px(lh_px))
+                    .font_family("Times New Roman")
+                    .text_size(px(size * s))
+                    .line_height(px(lh_px))
+                    .italic()
+                    .whitespace_nowrap()
+                    .text_color(t.paper_ink.opacity(0.32))
+                    .child(text),
+            );
+        }
         if f.guides {
             paper = paper.children(preview::render_guides(&t, &f.rendered, page, s));
         }
 
+        let sheet_group: SharedString = format!("sheet-{page_idx}").into();
+        let reflow = placement
+            .filter(|p| p.page == page_idx)
+            .map(|p| (p.bottom_pt, p.shift_px));
         let mut frame = div()
             .id(("sheet", page_idx))
+            .group(sheet_group.clone())
             .relative()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.click_paper(page_idx, ev.position, s, reflow, window, cx);
+                }),
+            )
             .flex_none()
             .w(px(frame_w))
             .h(px(paper_h + placement.filter(|p| p.page == page_idx).map_or(0.0, |p| p.shift_px)))
@@ -1594,8 +1746,12 @@ impl DocumentCanvas {
                         .w(px((g.x1 - g.x0) * s + 10.0))
                         .h_full()
                         .rounded(px(3.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .when(flagged, |el| el.bg(t.warning.opacity(0.14)))
-                        .group_hover(group.clone(), |st| st.bg(t.accent.opacity(0.07))),
+                        .group_hover(group.clone(), |st| {
+                            st.bg(t.accent.opacity(0.06)).border_color(t.accent.opacity(0.32))
+                        }),
                 );
             if let Some(controls) = self.gutter_controls(block, &f.doc, false, t, cx) {
                 hit = hit.child(
@@ -1608,6 +1764,39 @@ impl DocumentCanvas {
                 );
             }
             frame = frame.child(hit);
+        }
+
+        // --- inline "+ Add ..." ghost prompts in natural AFH 33-337 positions ---
+        for (block, x_pt, y_pt) in ghost_prompts(f, page_idx, geoms) {
+            let shift = shift_for(y_pt);
+            let label = match block {
+                Block::References => "+ Add Reference",
+                Block::Signature => "+ Add Signature Block",
+                Block::Attachments => "+ Add Attachment",
+                Block::CourtesyCopies => "+ Add cc:",
+                b => b.label(),
+            };
+            let gh = lh_px.min(18.0);
+            frame = frame.child(
+                div()
+                    .id(SharedString::from(format!("ghost-{block:?}-{page_idx}")))
+                    .absolute()
+                    .left(px(GUTTER_PX + x_pt * s - 4.0))
+                    .top(px(y_pt * s + shift + (lh_px - gh) / 2.0))
+                    .h(px(gh))
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .text_size(px((9.5 * s).clamp(10.0, 13.0)))
+                    .whitespace_nowrap()
+                    .text_color(t.accent.opacity(0.45))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(t.accent.opacity(0.08)).text_color(t.accent))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| this.insert_block(block, window, cx)))
+                    .child(label),
+            );
         }
 
         // --- inline lint badges in the right gutter (first occurrence of each block) ---
@@ -1946,6 +2135,37 @@ impl DocumentCanvas {
     }
 }
 
+/// Where the inline "+ Add ..." prompts go on `page` (block, x, y in points): `+ Add Reference`
+/// in the blank line under SUBJECT:, and the missing closing elements (signature block at
+/// 4.5", attachments, cc:) stacked below the last printed content of the final page.
+fn ghost_prompts(f: &Frame, page: usize, geoms: &[(usize, BlockGeom)]) -> Vec<(Block, f32, f32)> {
+    let mut out = Vec::new();
+    let doc = &f.doc;
+    let m = f.rendered.metrics.margins;
+    let lh = f.rendered.line_height_pt;
+    let on_page = || geoms.iter().map(|(_, g)| g).filter(|g| g.page == page);
+    if Block::References.insertable(doc)
+        && let Some(subject) = on_page().find(|g| g.block == Block::Subject)
+    {
+        out.push((Block::References, m.left_pt, subject.y1));
+    }
+    if page + 1 == f.rendered.pages.len() {
+        let mut y = on_page().map(|g| g.y1).fold(m.top_to_date_pt, f32::max) + lh;
+        let limit = LETTER_HEIGHT_PT - m.bottom_pt.min(54.0) - lh;
+        for (block, x) in [
+            (Block::Signature, SIGNATURE_X_PT),
+            (Block::Attachments, m.left_pt),
+            (Block::CourtesyCopies, m.left_pt),
+        ] {
+            if block.insertable(doc) && y <= limit {
+                out.push((block, x, y));
+                y += lh * 1.5;
+            }
+        }
+    }
+    out
+}
+
 /// One printed run of text, absolutely positioned on the sheet.
 fn printed_element(el: &RenderedElement, s: f32, shift: f32, ink: Hsla, squiggle: Option<Hsla>) -> Div {
     let lh = line_height_pt(el.font_size_pt) * s;
@@ -2262,6 +2482,37 @@ mod tests {
         let id = doc.paragraphs[0].id;
         assert_eq!(Block::for_target(&DiagnosticTarget::Paragraph(id), &doc), Some(Block::Paragraph(id)));
         assert_eq!(Block::for_target(&DiagnosticTarget::Document, &doc), None);
+    }
+
+    #[test]
+    fn blank_paper_clicks_resolve_like_a_word_processor() {
+        let doc = official();
+        let r = layout_document(&doc);
+        let map = element_blocks(&r, &doc);
+        let geoms = block_geoms(&r, &map, &doc);
+        let find = |b: Block| *geoms.iter().find(|g| g.block == b).unwrap();
+        let subject = find(Block::Subject);
+        // Inside the subject line.
+        let mid = (subject.y0 + subject.y1) / 2.0;
+        assert_eq!(blank_click_block(&geoms, 0, mid, &doc), Some((Block::Subject, false)));
+        // Just under the subject (blank line before paragraph 1) stays on the subject.
+        assert_eq!(blank_click_block(&geoms, 0, subject.y1 + 1.0, &doc).unwrap().0, Block::Subject);
+        // Just below the last paragraph lands at its end.
+        let last = Block::Paragraph(doc.paragraphs.last().unwrap().id);
+        let lg = geoms.iter().rfind(|g| g.block == last).copied().unwrap();
+        assert_eq!(blank_click_block(&geoms, lg.page, lg.y1 + 2.0, &doc), Some((last, true)));
+        // Just above the next closing block goes to that block instead.
+        if let Some(next) = geoms
+            .iter()
+            .filter(|g| g.page == lg.page && g.y0 > lg.y1)
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+        {
+            assert_eq!(blank_click_block(&geoms, lg.page, next.y0 - 1.0, &doc), Some((next.block, false)));
+        }
+        // Far below everything on the last page goes to the nearest block above.
+        let last_page = r.pages.len() - 1;
+        let (block, _) = blank_click_block(&geoms, last_page, LETTER_HEIGHT_PT - 10.0, &doc).unwrap();
+        assert!(block.present(&doc));
     }
 
     #[test]
