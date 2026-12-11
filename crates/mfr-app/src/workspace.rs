@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{
@@ -14,7 +14,8 @@ use mfr_core::{
 };
 use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
-    Diagnostic, DiagnosticTarget, apply_all_safe_fixes, apply_fix, lint_document, lint_summary,
+    Diagnostic, DiagnosticTarget, FixAction, apply_all_safe_fixes, apply_fix, lint_document,
+    lint_summary,
 };
 use mfr_store::{AppSettings, CustomTemplate, LocalStore};
 use uuid::Uuid;
@@ -45,7 +46,7 @@ use crate::modals::templates::{
 use crate::canvas::{Block, DocumentCanvas, next_letterhead_mode};
 use crate::preview::{self, PreviewState, ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 actions!(
     mfr_workspace,
@@ -62,6 +63,8 @@ actions!(
         ToggleDiagnosticsDrawer,
         ToggleSidebar,
         TogglePreview,
+        UndoDocument,
+        RedoDocument,
         DismissOverlay,
     ]
 );
@@ -84,8 +87,138 @@ const MCP_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const SIDEBAR_W_PX: f32 = 232.0;
 /// Width of the on-demand structured field panel.
 const FIELD_PANEL_W_PX: f32 = 440.0;
-/// Below this window width the toolbar switches to compact labels.
-const COMPACT_TOOLBAR_PX: f32 = 1180.0;
+/// Height of the reworked document top navbar.
+const TOPBAR_H_PX: f32 = 38.0;
+/// Maximum number of document-wide undo/redo snapshots retained in memory.
+const MAX_UNDO_STATES: usize = 50;
+/// Rapid non-structural typing within this window coalesces into one undo step.
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(800);
+
+/// Popover menu currently open in the document top navbar (besides `kind_menu_open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMenu {
+    Insert,
+    Format,
+    More,
+}
+
+/// Lightweight snapshot-based document undo/redo stack (bounded to `MAX_UNDO_STATES`).
+pub struct DocumentHistory {
+    undo_stack: Vec<MfrDocument>,
+    redo_stack: Vec<MfrDocument>,
+    baseline: MfrDocument,
+    last_record_at: Option<Instant>,
+}
+
+impl DocumentHistory {
+    pub fn new(initial: &MfrDocument) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            baseline: initial.clone(),
+            last_record_at: None,
+        }
+    }
+
+    pub fn reset(&mut self, doc: &MfrDocument) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.baseline = doc.clone();
+        self.last_record_at = None;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Records a transition from the previous `baseline` to `current`.
+    /// Structural changes always push a fresh snapshot; rapid typing within
+    /// `UNDO_COALESCE_WINDOW` coalesces so `Cmd+Z` undoes whole editing bursts.
+    pub fn record(&mut self, current: &MfrDocument) {
+        self.record_at(current, Instant::now());
+    }
+
+    pub fn record_at(&mut self, current: &MfrDocument, now: Instant) {
+        if doc_content_eq(&self.baseline, current) {
+            return;
+        }
+        let structural = is_structural_change(&self.baseline, current);
+        let timed_out = self
+            .last_record_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= UNDO_COALESCE_WINDOW);
+
+        if self.undo_stack.is_empty() || structural || timed_out {
+            if self.undo_stack.len() >= MAX_UNDO_STATES {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.baseline.clone());
+        }
+        self.redo_stack.clear();
+        self.baseline = current.clone();
+        self.last_record_at = Some(now);
+    }
+
+    pub fn undo(&mut self, current: &MfrDocument) -> Option<MfrDocument> {
+        let prev = self.undo_stack.pop()?;
+        if self.redo_stack.len() >= MAX_UNDO_STATES {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(current.clone());
+        self.baseline = prev.clone();
+        self.last_record_at = None;
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: &MfrDocument) -> Option<MfrDocument> {
+        let next = self.redo_stack.pop()?;
+        if self.undo_stack.len() >= MAX_UNDO_STATES {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(current.clone());
+        self.baseline = next.clone();
+        self.last_record_at = None;
+        Some(next)
+    }
+}
+
+/// Compares two documents for content equality, ignoring `updated_at` timestamps.
+fn doc_content_eq(a: &MfrDocument, b: &MfrDocument) -> bool {
+    let mut a_norm = a.clone();
+    let b_norm = b.clone();
+    a_norm.updated_at = b_norm.updated_at;
+    a_norm == b_norm
+}
+
+/// Returns true when the edit changes document structure or formatting settings
+/// (kind, paragraph topology, optional blocks, letterhead/layout flags, etc.).
+fn is_structural_change(prev: &MfrDocument, next: &MfrDocument) -> bool {
+    prev.kind != next.kind
+        || prev.paragraphs.len() != next.paragraphs.len()
+        || prev
+            .paragraphs
+            .iter()
+            .zip(next.paragraphs.iter())
+            .any(|(a, b)| a.id != b.id || a.depth != b.depth)
+        || prev.attention.is_some() != next.attention.is_some()
+        || prev.from.is_some() != next.from.is_some()
+        || prev.authority_line.is_some() != next.authority_line.is_some()
+        || prev.signature.is_some() != next.signature.is_some()
+        || prev.dual_signature_left.is_some() != next.dual_signature_left.is_some()
+        || prev.references.len() != next.references.len()
+        || prev.attachments.len() != next.attachments.len()
+        || prev.courtesy_copies.len() != next.courtesy_copies.len()
+        || prev.distribution.len() != next.distribution.len()
+        || prev.indorsements.len() != next.indorsements.len()
+        || prev.letterhead != next.letterhead
+        || prev.date_format != next.date_format
+        || prev.auto_margins != next.auto_margins
+        || prev.auto_fit_font != next.auto_fit_font
+        || prev.show_page_numbers_on_two_page != next.show_page_numbers_on_two_page
+}
 
 /// Currently active modal overlay in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,8 +417,11 @@ pub struct WorkspaceView {
     pub show_fields: bool,
     /// DocumentKind selector popover in the toolbar.
     pub kind_menu_open: bool,
+    /// Active top-bar popover menu (`Insert`, `Format`, or `More`).
+    pub open_menu: Option<ToolbarMenu>,
     pub show_diagnostics: bool,
     pub document: MfrDocument,
+    pub history: DocumentHistory,
     pub recent_documents: Vec<MfrDocument>,
     pub app_settings: AppSettings,
     pub cached_people: Vec<PersonRecord>,
@@ -484,6 +620,8 @@ impl WorkspaceView {
             }
         }));
 
+        let history = DocumentHistory::new(&document);
+
         Self {
             screen,
             landing,
@@ -494,8 +632,10 @@ impl WorkspaceView {
             canvas_w: f32::from(window.viewport_size().width),
             show_fields: false,
             kind_menu_open: false,
+            open_menu: None,
             show_diagnostics: false,
             document,
+            history,
             recent_documents,
             app_settings,
             cached_people,
@@ -567,29 +707,51 @@ impl WorkspaceView {
     fn render_title(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let focused = self.title_input.read(cx).focus_handle(cx).is_focused(window);
-        let len = self.title_input.read(cx).text().chars().count().max(22) as f32;
-        let max_w = if self.window_w < COMPACT_TOOLBAR_PX { 150.0 } else { 360.0 };
         div()
             .id("doc-title")
-            .flex_shrink(1.0)
-            .min_w(px(60.0))
-            .w(px((len * 6.6 + 18.0).min(max_w)))
-            .h(px(24.0))
-            .px(px(7.0))
+            .flex_1()
+            .min_w(px(140.0))
+            .max_w(px(420.0))
+            .h(px(26.0))
+            .px(px(8.0))
             .flex()
             .items_center()
             .overflow_hidden()
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .border_1()
-            .border_color(if focused { t.accent } else { gpui::transparent_black() })
+            .border_color(if focused {
+                t.accent
+            } else {
+                gpui::transparent_black()
+            })
             .when(focused, |el| el.bg(t.bg_input))
-            .hover(move |s| s.border_color(if focused { t.accent } else { t.border }))
+            .hover(move |s| {
+                s.border_color(if focused { t.accent } else { t.border })
+                    .bg(if focused { t.bg_input } else { t.bg_hover.opacity(0.45) })
+            })
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.text_primary)
             .cursor_text()
             .line_height(px(18.0))
-            .child(div().w_full().h(px(18.0)).overflow_hidden().child(self.title_input.clone()))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(18.0))
+                    .overflow_hidden()
+                    .child(self.title_input.clone()),
+            )
+    }
+
+    fn close_all_menus(&mut self) {
+        self.kind_menu_open = false;
+        self.open_menu = None;
+    }
+
+    fn deactivate_canvas_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
+        window.focus(&self.focus_handle, cx);
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -618,6 +780,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
         self.active_modal = None;
         let unsaved_draft = if has_unsaved_signature_person(&self.document, &self.cached_people) {
             self.document
@@ -645,6 +809,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
         let Some(sig) = self.document.signature.as_ref() else {
             self.open_people_modal(InsertTarget::Signature, window, cx);
             return;
@@ -768,10 +934,55 @@ impl WorkspaceView {
     }
 
     pub fn recompute(&mut self) {
+        self.history.record(&self.document);
+        self.recompute_without_history();
+    }
+
+    /// Recomputes layout & lint and schedules debounced autosave without recording a new
+    /// history snapshot (used during Undo/Redo). Keeps `save_status` calm without flickering
+    /// `"Saving..."` on every keystroke.
+    fn recompute_without_history(&mut self) {
         self.recompute_clean();
         self.doc_dirty = true;
         self.local_edit_seq = self.local_edit_seq.wrapping_add(1);
-        self.save_status = Some("Saving...".into());
+    }
+
+    /// Undoes the last document-wide snapshot (`Cmd/Ctrl+Z` in `"Workspace"` context).
+    pub fn undo_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != WorkspaceScreen::Document || self.active_modal.is_some() {
+            return;
+        }
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
+        if let Some(prev) = self.history.undo(&self.document) {
+            self.document = prev;
+            self.document.updated_at = Utc::now();
+            self.recompute_without_history();
+            let subject = self.document.subject.clone();
+            self.title_input.update(cx, |i, cx| i.set_text(subject, cx));
+            self.save_status = Some("Undid change".into());
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    /// Redoes the last undone document-wide snapshot (`Cmd/Ctrl+Shift+Z` in `"Workspace"` context).
+    pub fn redo_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != WorkspaceScreen::Document || self.active_modal.is_some() {
+            return;
+        }
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
+        if let Some(next) = self.history.redo(&self.document) {
+            self.document = next;
+            self.document.updated_at = Utc::now();
+            self.recompute_without_history();
+            let subject = self.document.subject.clone();
+            self.title_input.update(cx, |i, cx| i.set_text(subject, cx));
+            self.save_status = Some("Redid change".into());
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
     }
 
     /// Recomputes layout & lint without marking the active document dirty (used after
@@ -864,6 +1075,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
         self.active_modal = None;
         let theme = self.theme;
         let settings = self.app_settings.clone();
@@ -1099,6 +1312,7 @@ impl WorkspaceView {
                 }
                 self.document_file_paths.insert(doc.id, path.clone());
                 self.document = doc;
+                self.history.reset(&self.document);
                 self.screen = WorkspaceScreen::Document;
                 self.highlighted_target = None;
                 self.active_modal = None;
@@ -1136,6 +1350,7 @@ impl WorkspaceView {
         match outcome {
             ExternalSyncOutcome::Unchanged => {}
             ExternalSyncOutcome::UpdatedActiveDocument => {
+                self.history.reset(&self.document);
                 self.recompute_clean();
                 self.save_status = Some("Synced from MCP".into());
                 self.sync_people_modal(cx);
@@ -1157,7 +1372,7 @@ impl WorkspaceView {
     /// Navigates back to the Landing Page, flushing any pending unsaved edits first.
     pub fn go_to_landing(&mut self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |c, cx| c.deactivate(cx));
-        self.kind_menu_open = false;
+        self.close_all_menus();
         if self.doc_dirty {
             self.flush_save_now();
         }
@@ -1173,6 +1388,8 @@ impl WorkspaceView {
     /// Clean hook used by Landing Page actions, `.mfr` file open, and sibling Wave 5 views.
     pub fn open_document_in_workspace(&mut self, doc: MfrDocument) {
         self.document = doc;
+        self.history.reset(&self.document);
+        self.close_all_menus();
         self.highlighted_target = None;
         self.doc_dirty = false;
         self.autosave_task = None;
@@ -1272,6 +1489,7 @@ impl WorkspaceView {
                 self.refresh_recent_documents();
             }
             self.highlighted_target = None;
+            self.history.reset(&self.document);
             self.scheduled_edit_seq = self.local_edit_seq;
             self.save_status = Some("Deleted".into());
             self.recompute_clean();
@@ -1299,7 +1517,13 @@ impl WorkspaceView {
         }
         self.refresh_recent_documents();
         self.library_state.reset();
+        self.close_all_menus();
         self.active_modal = Some(ActiveModal::RecentLibrary);
+    }
+
+    pub fn open_recent_library_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate_canvas_and_focus(window, cx);
+        self.open_recent_library();
     }
 
     fn copy_mcp_config(&mut self, cx: &mut Context<Self>) {
@@ -1336,9 +1560,11 @@ impl WorkspaceView {
         let mut doc = instantiate_builtin_with_author(template_id, author.as_ref());
         self.apply_default_settings(&mut doc);
         self.document = doc;
+        self.history.reset(&self.document);
+        self.close_all_menus();
         self.highlighted_target = None;
         self.screen = WorkspaceScreen::Document;
-        self.recompute();
+        self.recompute_clean();
         self.flush_save_now();
     }
 
@@ -1353,9 +1579,11 @@ impl WorkspaceView {
         let mut doc = instantiate_custom_with_author(&tpl, author.as_ref());
         self.apply_default_settings(&mut doc);
         self.document = doc;
+        self.history.reset(&self.document);
+        self.close_all_menus();
         self.highlighted_target = None;
         self.screen = WorkspaceScreen::Document;
-        self.recompute();
+        self.recompute_clean();
         self.flush_save_now();
     }
 
@@ -1368,26 +1596,44 @@ impl WorkspaceView {
     }
 
     pub fn open_command_palette(&mut self) {
+        self.close_all_menus();
         self.palette_state.reset();
         self.active_modal = Some(ActiveModal::CommandPalette);
     }
 
+    pub fn open_command_palette_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate_canvas_and_focus(window, cx);
+        self.open_command_palette();
+    }
+
     pub fn open_template_gallery(&mut self) {
+        self.close_all_menus();
         self.refresh_custom_templates();
         self.template_gallery_state.open_browse();
         self.active_modal = Some(ActiveModal::TemplateGallery);
     }
 
+    pub fn open_template_gallery_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate_canvas_and_focus(window, cx);
+        self.open_template_gallery();
+    }
+
     pub fn open_save_as_template(&mut self) {
+        self.close_all_menus();
         self.refresh_custom_templates();
         let suggested = self.document.subject.clone();
         self.template_gallery_state.open_save(&suggested);
         self.active_modal = Some(ActiveModal::TemplateGallery);
     }
 
+    pub fn open_save_as_template_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate_canvas_and_focus(window, cx);
+        self.open_save_as_template();
+    }
+
     pub fn dismiss_overlay(&mut self) {
-        if self.kind_menu_open {
-            self.kind_menu_open = false;
+        if self.kind_menu_open || self.open_menu.is_some() {
+            self.close_all_menus();
         } else if self.active_modal.is_some() {
             self.active_modal = None;
         } else if self.show_diagnostics {
@@ -1400,6 +1646,8 @@ impl WorkspaceView {
         if self.export_modal.is_some() {
             return;
         }
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
         self.active_modal = None;
         let document = self.document.clone();
         let theme = self.theme;
@@ -1426,19 +1674,48 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn execute_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_modal = None;
         match action {
+            PaletteAction::OpenMfrFile => {
+                self.open_mfr_file_dialog(window, cx);
+                return;
+            }
+            PaletteAction::SaveMfrFile => {
+                self.save_mfr_file(cx);
+                return;
+            }
+            PaletteAction::SaveMfrFileAs => {
+                self.save_mfr_file_as(cx);
+                return;
+            }
+            PaletteAction::OpenPeopleModal => {
+                self.open_people_modal(InsertTarget::Signature, window, cx);
+                return;
+            }
+            PaletteAction::UndoDocument => {
+                self.undo_document(window, cx);
+                return;
+            }
+            PaletteAction::RedoDocument => {
+                self.redo_document(window, cx);
+                return;
+            }
             PaletteAction::OpenRecentLibrary => {
-                self.open_recent_library();
+                self.open_recent_library_in(window, cx);
                 return;
             }
             PaletteAction::OpenTemplateGallery => {
-                self.open_template_gallery();
+                self.open_template_gallery_in(window, cx);
                 return;
             }
             PaletteAction::SaveAsTemplate => {
-                self.open_save_as_template();
+                self.open_save_as_template_in(window, cx);
                 return;
             }
             PaletteAction::LoadBuiltinTemplate(id) => {
@@ -1455,6 +1732,10 @@ impl WorkspaceView {
             }
             PaletteAction::SetLetterheadMode(mode) => {
                 self.document.letterhead.mode = mode;
+            }
+            PaletteAction::CycleLetterheadMode => {
+                self.document.letterhead.mode =
+                    next_letterhead_mode(&self.document.letterhead.mode);
             }
             PaletteAction::ToggleSeal => {
                 self.document.letterhead.show_seal = !self.document.letterhead.show_seal;
@@ -1599,7 +1880,12 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_modal_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_modal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(modal) = self.active_modal else {
             return;
         };
@@ -1662,7 +1948,7 @@ impl WorkspaceView {
                 match modal {
                     ActiveModal::CommandPalette => {
                         if let Some(action) = self.palette_state.selected_action() {
-                            self.execute_palette_action(action, cx);
+                            self.execute_palette_action(action, window, cx);
                         }
                     }
                     ActiveModal::RecentLibrary => {
@@ -1727,205 +2013,217 @@ impl WorkspaceView {
         }
     }
 
-    /// Ultra-thin (36px) document toolbar: navigation + kind, structure inserts, view toggles,
-    /// save, zoom, the AFH 33-337 compliance pill, export/sign, settings, and theme.
+    /// Sleek 38px document top navbar with 7 focused, high-utility controls:
+    /// Home, DocumentKind pill, Editable Title, + Insert menu, Format menu,
+    /// AFH 33-337 compliance pill, Export / Sign CTA + Settings + Utility menu.
     fn render_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let compact = self.window_w < COMPACT_TOOLBAR_PX;
         let summary = lint_summary(&self.diagnostics);
         let lint_color = if summary.errors > 0 {
             t.error
         } else if summary.warnings > 0 {
             t.warning
+        } else if summary.infos > 0 {
+            t.accent
         } else {
             t.success
         };
-        let pill_text = match (summary.is_clean(), compact) {
-            (true, false) => "AFH 33-337 \u{2713}".to_string(),
-            (true, true) => "\u{2713}".to_string(),
-            (false, false) => format!("AFH 33-337 \u{00b7} {}", summary.errors + summary.warnings + summary.infos),
-            (false, true) => format!("{}", summary.errors + summary.warnings + summary.infos),
+        let issue_total = summary.errors + summary.warnings + summary.infos;
+        let pill_text = if issue_total == 0 {
+            "AFH 33-337 \u{2713}".to_string()
+        } else {
+            format!("AFH 33-337 \u{00b7} {issue_total}")
         };
-        let pct = self.preview.effective_percent(self.canvas_w);
-        let fit = self.preview.zoom == preview::Zoom::Fit;
-        let label = |full: &'static str, short: &'static str| if compact { short } else { full };
+        let insert_open = self.open_menu == Some(ToolbarMenu::Insert);
+        let format_open = self.open_menu == Some(ToolbarMenu::Format);
+        let more_open = self.open_menu == Some(ToolbarMenu::More);
 
         div()
             .flex_none()
-            .h(px(30.0))
+            .h(px(TOPBAR_H_PX))
             .w_full()
-            .px(px(4.0))
+            .px(px(10.0))
             .bg(t.bg_panel)
             .border_b_1()
             .border_color(t.border)
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(6.0))
+            // 1. Home icon button (28x28px)
             .child(
-                ghost_button("go-home", label("\u{2190} Home", "\u{2190}"), false, t)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                topbar_icon_button("go-home", "\u{2190}", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.go_to_landing(cx);
                         cx.notify();
-                    })),
+                    },
+                )),
             )
+            // 2. DocumentKind pill selector
             .child(
                 div()
                     .id("kind-pill")
                     .flex_none()
-                    .h(px(28.0))
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .text_color(t.text_primary)
-                    .cursor_pointer()
-                    .hover(move |s| s.text_color(t.accent))
-                    .child(kind_short_label(self.document.kind, compact))
-                    .child(div().text_color(t.text_muted).child("\u{25be}"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.kind_menu_open = !this.kind_menu_open;
-                        cx.notify();
-                    })),
-            )
-            .child(self.render_title(window, cx))
-            .child(div().mx(px(3.0)).child(divider(t)))
-            .child({
-                let canvas = self.canvas.clone();
-                ghost_button("add-paragraph", label("+ Paragraph", "+ Para"), false, t).on_click(
-                    move |_, window, cx| {
-                        canvas.update(cx, |c, cx| c.add_paragraph(false, window, cx));
-                    },
-                )
-            })
-            .child({
-                let canvas = self.canvas.clone();
-                ghost_button("add-subparagraph", label("+ Subparagraph", "+ Sub"), false, t)
-                    .on_click(move |_, window, cx| {
-                        canvas.update(cx, |c, cx| c.add_paragraph(true, window, cx));
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(if self.kind_menu_open {
+                        t.accent_soft()
+                    } else {
+                        t.bg_elevated
                     })
-            })
-            .child({
-                let canvas = self.canvas.clone();
-                ghost_button("signature", label("Signature", "Sig"), false, t).on_click(
-                    move |_, window, cx| {
-                        canvas.update(cx, |c, cx| c.signature_action(window, cx));
-                    },
-                )
-            })
-            .child(
-                ghost_button(
-                    "letterhead",
-                    label("Letterhead", "Head"),
-                    self.document.letterhead.mode == LetterheadMode::ComputerGenerated,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.document.letterhead.mode = next_letterhead_mode(&this.document.letterhead.mode);
-                    this.document.updated_at = Utc::now();
-                    this.recompute();
-                    cx.notify();
-                })),
-            )
-            .child(
-                ghost_button("toggle-guides", "Guides", self.preview.show_guides, t).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.preview.show_guides = !this.preview.show_guides;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(div().flex_1().min_w(px(4.0)))
-            .child(
-                ghost_button("save", "Save", false, t).on_click(cx.listener(|this, _, _, cx| {
-                    this.save_mfr_file(cx);
-                    cx.notify();
-                })),
-            )
-            .child(div().mx(px(2.0)).child(divider(t)))
-            .child(
-                ghost_button("zoom-out", "\u{2212}", false, t).on_click(cx.listener(|this, _, _, cx| {
-                    this.preview.zoom_out(this.canvas_w);
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .id("zoom-fit")
-                    .flex_none()
-                    .h(px(28.0))
-                    .w(px(38.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(t.text_muted)
-                    .hover(move |s| s.text_color(t.text_primary))
-                    .cursor_pointer()
-                    .child(if fit { "Fit".to_string() } else { format!("{pct}%") })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.preview.zoom = preview::Zoom::Fit;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ghost_button("zoom-in", "+", false, t).on_click(cx.listener(|this, _, _, cx| {
-                    this.preview.zoom_in(this.canvas_w);
-                    cx.notify();
-                })),
-            )
-            .child(div().mx(px(2.0)).child(divider(t)))
-            .child(
-                div()
-                    .id("compliance-pill")
-                    .flex_none()
-                    .h(px(28.0))
-                    .px(px(7.0))
+                    .border_1()
+                    .border_color(if self.kind_menu_open {
+                        t.accent_border()
+                    } else {
+                        t.border
+                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
                     .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .whitespace_nowrap()
-                    .text_color(if self.show_diagnostics { lint_color } else { t.text_muted })
+                    .text_color(if self.kind_menu_open {
+                        t.accent
+                    } else {
+                        t.text_primary
+                    })
                     .cursor_pointer()
-                    .hover(move |s| s.text_color(lint_color))
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(lint_color))
+                    .hover(move |s| {
+                        s.bg(t.bg_hover)
+                            .border_color(t.border_strong())
+                            .text_color(t.text_primary)
+                    })
+                    .child(kind_short_label(self.document.kind))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child("\u{25be}"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = !this.kind_menu_open;
+                        this.deactivate_canvas_and_focus(window, cx);
+                        this.kind_menu_open = next;
+                        cx.notify();
+                    })),
+            )
+            // 3. Editable Document Title (flex_1, 140..420px)
+            .child(self.render_title(window, cx))
+            .child(div().flex_1().min_w(px(6.0)))
+            // 4. [+ Insert ▾] popover trigger
+            .child(
+                topbar_menu_button("insert-menu-btn", "+ Insert", insert_open, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let next = if this.open_menu == Some(ToolbarMenu::Insert) {
+                            None
+                        } else {
+                            Some(ToolbarMenu::Insert)
+                        };
+                        this.deactivate_canvas_and_focus(window, cx);
+                        this.open_menu = next;
+                        cx.notify();
+                    }),
+                ),
+            )
+            // 5. [Format ▾] popover trigger
+            .child(
+                topbar_menu_button("format-menu-btn", "Format", format_open, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let next = if this.open_menu == Some(ToolbarMenu::Format) {
+                            None
+                        } else {
+                            Some(ToolbarMenu::Format)
+                        };
+                        this.deactivate_canvas_and_focus(window, cx);
+                        this.open_menu = next;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().mx(px(2.0)).child(divider(t)))
+            // 6. [● AFH 33-337 ✓] compliance pill
+            .child(
+                div()
+                    .id("compliance-pill")
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(if self.show_diagnostics {
+                        lint_color.opacity(0.18)
+                    } else {
+                        lint_color.opacity(0.10)
+                    })
+                    .border_1()
+                    .border_color(if self.show_diagnostics {
+                        lint_color.opacity(0.55)
+                    } else {
+                        lint_color.opacity(0.26)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .text_color(if self.show_diagnostics || issue_total > 0 {
+                        lint_color
+                    } else {
+                        t.text_primary
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(lint_color.opacity(0.18))
+                            .border_color(lint_color.opacity(0.50))
+                            .text_color(lint_color)
+                    })
+                    .child(div().flex_none().size(px(6.5)).rounded_full().bg(lint_color))
                     .child(pill_text)
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_all_menus();
                         this.show_diagnostics = !this.show_diagnostics;
                         cx.notify();
                     })),
             )
+            // 7. Prominent [Export / Sign] accent pill CTA + [⚙] Settings + [•••] Utility menu
             .child(
                 div()
                     .id("open-export")
                     .flex_none()
-                    .h(px(28.0))
-                    .px(px(7.0))
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .bg(t.accent)
                     .flex()
                     .items_center()
                     .text_size(px(12.0))
                     .whitespace_nowrap()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.accent)
-                    .hover(|s| s.opacity(0.75))
+                    .text_color(t.on_accent)
+                    .hover(|s| s.opacity(0.88))
                     .cursor_pointer()
-                    .child(label("Export / Sign", "Export"))
+                    .child("Export / Sign")
                     .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
             )
             .child(
-                ghost_button("open-settings", "\u{2699}", false, t).on_click(cx.listener(
+                topbar_icon_button("open-settings", "\u{2699}", false, t).on_click(cx.listener(
                     |this, _, window, cx| this.open_settings(window, cx),
                 )),
             )
             .child(
-                ghost_button("toggle-theme", if t.is_dark { "\u{2600}" } else { "\u{263e}" }, false, t)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_theme();
+                topbar_icon_button("more-menu-btn", "\u{22ef}", more_open, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        let next = if this.open_menu == Some(ToolbarMenu::More) {
+                            None
+                        } else {
+                            Some(ToolbarMenu::More)
+                        };
+                        this.deactivate_canvas_and_focus(window, cx);
+                        this.open_menu = next;
                         cx.notify();
-                    })),
+                    }),
+                ),
             )
     }
 
@@ -1933,64 +2231,565 @@ impl WorkspaceView {
     fn render_kind_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let current = self.document.kind;
-        div()
-            .id("kind-menu-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.kind_menu_open = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("kind-menu")
-                    .absolute()
-                    .top(px(31.0))
-                    .left(px(self.kind_menu_left()))
-                    .w(px(250.0))
-                    .p(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(DOCUMENT_KINDS.iter().enumerate().map(|(i, &kind)| {
-                        let active = kind == current;
-                        div()
-                            .id(("kind-option", i))
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(3.0))
-                            .text_xs()
-                            .text_color(if active { t.accent } else { t.text_primary })
-                            .when(active, |el| el.bg(t.accent.opacity(0.1)))
-                            .hover(move |s| s.bg(t.bg_hover))
-                            .cursor_pointer()
-                            .child(kind.display_name())
-                            .when(active, |el| el.child("\u{2713}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let author = this.default_author().cloned();
-                                this.document.set_document_kind(kind, author.as_ref());
-                                this.document.updated_at = Utc::now();
-                                this.kind_menu_open = false;
-                                this.recompute();
-                                cx.notify();
-                            }))
-                    })),
-            )
+        popover_backdrop(
+            "kind-menu-backdrop",
+            cx,
+            div()
+                .id("kind-menu")
+                .absolute()
+                .top(px(TOPBAR_H_PX + 2.0))
+                .left(px(44.0))
+                .w(px(248.0))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(popover_section_label("DOCUMENT TYPE", t))
+                .children(DOCUMENT_KINDS.iter().enumerate().map(|(i, &kind)| {
+                    let active = kind == current;
+                    popover_check_row(
+                        SharedString::from(format!("kind-option-{i}")),
+                        kind.display_name(),
+                        active,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let author = this.default_author().cloned();
+                        this.document.set_document_kind(kind, author.as_ref());
+                        this.document.updated_at = Utc::now();
+                        this.kind_menu_open = false;
+                        this.recompute();
+                        cx.notify();
+                    }))
+                })),
+        )
     }
 
-    fn kind_menu_left(&self) -> f32 {
-        if self.window_w < COMPACT_TOOLBAR_PX { 26.0 } else { 62.0 }
+    /// `[+ Insert ▾]` popover menu for body elements and optional AFH 33-337 sections.
+    fn render_insert_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let doc = &self.document;
+        let canvas = self.canvas.clone();
+        let right_offset = 342.0;
+
+        let next_ind_label = match doc.indorsements.len() + 1 {
+            1 => "Indorsement (1st Ind)".to_string(),
+            2 => "Indorsement (2nd Ind)".to_string(),
+            3 => "Indorsement (3rd Ind)".to_string(),
+            n => format!("Indorsement ({n}th Ind)"),
+        };
+
+        let block_row = |id: &'static str,
+                         label: &'static str,
+                         block: Block,
+                         hint: Option<&'static str>,
+                         enabled: bool| {
+            let present = block.present(doc);
+            let canvas_for_click = canvas.clone();
+            let row = popover_item_row(id, label, present, hint.map(SharedString::from), enabled, t);
+            if enabled {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_all_menus();
+                    if block.present(&this.document) {
+                        this.focus_editor_field(block, cx);
+                    } else {
+                        canvas_for_click.update(cx, |c, cx| c.insert_block(block, window, cx));
+                    }
+                    cx.notify();
+                }))
+            } else {
+                row
+            }
+        };
+
+        let is_official = !doc.kind.omits_from_line();
+
+        popover_backdrop(
+            "insert-menu-backdrop",
+            cx,
+            div()
+                .id("insert-menu")
+                .absolute()
+                .top(px(TOPBAR_H_PX + 2.0))
+                .right(px(right_offset))
+                .w(px(244.0))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(popover_section_label("BODY", t))
+                .child({
+                    let c = canvas.clone();
+                    popover_item_row("ins-para", "Paragraph", false, None, true, t).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_all_menus();
+                            c.update(cx, |canvas, cx| canvas.add_paragraph(false, window, cx));
+                            cx.notify();
+                        }),
+                    )
+                })
+                .child({
+                    let c = canvas.clone();
+                    popover_item_row("ins-subpara", "Subparagraph", false, Some("Tab".into()), true, t)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_all_menus();
+                            c.update(cx, |canvas, cx| canvas.add_paragraph(true, window, cx));
+                            cx.notify();
+                        }))
+                })
+                .child(
+                    popover_item_row("ins-contact", "Contact Paragraph", false, None, true, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_all_menus();
+                            apply_fix(&mut this.document, &FixAction::InsertContactTemplate);
+                            this.document.updated_at = Utc::now();
+                            this.recompute();
+                            cx.notify();
+                        })),
+                )
+                .child(popover_divider(t))
+                .child(popover_section_label("HEADING & CLOSING", t))
+                .child(block_row("ins-attn", "ATTENTION:", Block::Attention, None, true))
+                .child(block_row(
+                    "ins-from",
+                    "FROM: (Official)",
+                    Block::From,
+                    if is_official { None } else { Some("Official") },
+                    is_official,
+                ))
+                .child(block_row("ins-refs", "References", Block::References, None, true))
+                .child(block_row(
+                    "ins-auth",
+                    "Authority Line",
+                    Block::Authority,
+                    if is_official { None } else { Some("Official") },
+                    is_official,
+                ))
+                .child({
+                    let c = canvas.clone();
+                    popover_item_row(
+                        "ins-sig",
+                        "Signature Block",
+                        doc.signature.is_some(),
+                        None,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_all_menus();
+                        c.update(cx, |canvas, cx| canvas.signature_action(window, cx));
+                        cx.notify();
+                    }))
+                })
+                .child(block_row(
+                    "ins-dual-sig",
+                    "Dual Signature",
+                    Block::JuniorSignature,
+                    None,
+                    doc.signature.is_some(),
+                ))
+                .child(
+                    popover_item_row(
+                        "ins-indorsement",
+                        next_ind_label,
+                        !doc.indorsements.is_empty(),
+                        None,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_all_menus();
+                        let office = this
+                            .default_author()
+                            .map(|a| a.org_symbol.clone())
+                            .unwrap_or_else(|| "ORG/SYMBOL".to_string());
+                        let recipient = this
+                            .document
+                            .memorandum_for
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "NEXT OFFICE/SYMBOL".to_string());
+                        this.document.add_indorsement(office, recipient);
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(block_row("ins-atch", "Attachments", Block::Attachments, None, true))
+                .child(block_row("ins-cc", "cc:", Block::CourtesyCopies, None, true))
+                .child(block_row(
+                    "ins-dist",
+                    "DISTRIBUTION:",
+                    Block::Distribution,
+                    None,
+                    true,
+                )),
+        )
+    }
+
+    /// `[Format ▾]` popover menu: Letterhead radio + DAF Seal, Layout toggles, Panels.
+    fn render_format_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let mode = &self.document.letterhead.mode;
+        let right_offset = 264.0;
+
+        popover_backdrop(
+            "format-menu-backdrop",
+            cx,
+            div()
+                .id("format-menu")
+                .absolute()
+                .top(px(TOPBAR_H_PX + 2.0))
+                .right(px(right_offset))
+                .w(px(252.0))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(popover_section_label("LETTERHEAD", t))
+                .child(
+                    popover_check_row(
+                        "fmt-lh-computer".into(),
+                        "Computer-Generated",
+                        *mode == LetterheadMode::ComputerGenerated,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.letterhead.mode = LetterheadMode::ComputerGenerated;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-lh-preprinted".into(),
+                        "Pre-Printed Reserve",
+                        *mode == LetterheadMode::PrePrintedReserve,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.letterhead.mode = LetterheadMode::PrePrintedReserve;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-lh-plain".into(),
+                        "Plain Bond",
+                        *mode == LetterheadMode::PlainBond,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.letterhead.mode = LetterheadMode::PlainBond;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-daf-seal".into(),
+                        "DAF Seal",
+                        self.document.letterhead.show_seal,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.letterhead.show_seal = !this.document.letterhead.show_seal;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(popover_divider(t))
+                .child(popover_section_label("LAYOUT", t))
+                .child(
+                    popover_check_row(
+                        "fmt-guides".into(),
+                        "Margin Guides",
+                        self.preview.show_guides,
+                        Some(format_shortcut("Cmd/Ctrl+Shift+G")),
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview.show_guides = !this.preview.show_guides;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-auto-margins".into(),
+                        "Auto Margins",
+                        self.document.auto_margins,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.auto_margins = !this.document.auto_margins;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-auto-fit".into(),
+                        "Auto-Fit Font",
+                        self.document.auto_fit_font,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.auto_fit_font = !this.document.auto_fit_font;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-two-page".into(),
+                        "2-Page Numbers",
+                        self.document.show_page_numbers_on_two_page,
+                        None,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.document.show_page_numbers_on_two_page =
+                            !this.document.show_page_numbers_on_two_page;
+                        this.document.updated_at = Utc::now();
+                        this.recompute();
+                        cx.notify();
+                    })),
+                )
+                .child(popover_divider(t))
+                .child(popover_section_label("PANELS", t))
+                .child(
+                    popover_check_row(
+                        "fmt-rail".into(),
+                        "Library Rail",
+                        self.show_sidebar,
+                        Some(format_shortcut("Cmd/Ctrl+B")),
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sidebar();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_check_row(
+                        "fmt-fields".into(),
+                        "Field Panel",
+                        self.show_fields,
+                        Some(format_shortcut("Cmd/Ctrl+\\")),
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_fields = !this.show_fields;
+                        cx.notify();
+                    })),
+                ),
+        )
+    }
+
+    /// `[•••]` utility menu anchored at the top-right: Undo/Redo, Save/Open, People, Theme, Settings.
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let can_undo = self.history.can_undo();
+        let can_redo = self.history.can_redo();
+        let theme_label = if t.is_dark {
+            "Switch to Light Theme"
+        } else {
+            "Switch to Dark Theme"
+        };
+
+        popover_backdrop(
+            "more-menu-backdrop",
+            cx,
+            div()
+                .id("more-menu")
+                .absolute()
+                .top(px(TOPBAR_H_PX + 2.0))
+                .right(px(10.0))
+                .w(px(236.0))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_strong())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    popover_item_row(
+                        "more-undo",
+                        "Undo",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+Z").into()),
+                        can_undo,
+                        t,
+                    )
+                    .when(can_undo, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.undo_document(window, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    popover_item_row(
+                        "more-redo",
+                        "Redo",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+Shift+Z").into()),
+                        can_redo,
+                        t,
+                    )
+                    .when(can_redo, |el| {
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.redo_document(window, cx);
+                        }))
+                    }),
+                )
+                .child(popover_divider(t))
+                .child(
+                    popover_item_row(
+                        "more-save",
+                        "Save .mfr",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+S").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_all_menus();
+                        this.save_mfr_file(cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_item_row(
+                        "more-save-as",
+                        "Save As\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+Shift+S").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_all_menus();
+                        this.save_mfr_file_as(cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    popover_item_row(
+                        "more-open",
+                        "Open .mfr\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+O").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_all_menus();
+                        this.open_mfr_file_dialog(window, cx);
+                    })),
+                )
+                .child(
+                    popover_item_row(
+                        "more-library",
+                        "Recent Library\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+Shift+O").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_recent_library_in(window, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(popover_divider(t))
+                .child(
+                    popover_item_row(
+                        "more-people",
+                        "People / Signatures\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+Shift+P").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_people_modal(InsertTarget::Signature, window, cx);
+                    })),
+                )
+                .child(
+                    popover_item_row(
+                        "more-palette",
+                        "Command Palette\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+K").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_command_palette_in(window, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(popover_divider(t))
+                .child(
+                    popover_item_row("more-theme", theme_label, false, None, true, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.close_all_menus();
+                            this.toggle_theme();
+                            this.sync_people_modal(cx);
+                            this.sync_settings_modal(cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    popover_item_row(
+                        "more-settings",
+                        "Settings\u{2026}",
+                        false,
+                        Some(format_shortcut("Cmd/Ctrl+,").into()),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
+                    })),
+                ),
+        )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2041,8 +2840,8 @@ impl WorkspaceView {
                                     )
                                     .child(
                                         rail_link("sidebar-search-library", "Search", t)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_recent_library();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_recent_library_in(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -2184,8 +2983,8 @@ impl WorkspaceView {
                             .child(rail_heading("Templates", t))
                             .child(
                                 rail_link("sidebar-template-gallery", "Gallery", t)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_template_gallery();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_template_gallery_in(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -2545,28 +3344,37 @@ impl WorkspaceView {
                     .child(
                         div()
                             .px_4()
-                            .py_2()
+                            .py(px(8.0))
                             .bg(t.bg_panel)
                             .border_t_1()
-                            .border_color(t.border)
+                            .border_color(t.border_subtle())
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child("Up/Down Navigate  ·  Enter Open  ·  Esc Close")
-                            .child("Cmd/Ctrl+O"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(render_footer_hint("\u{2191}\u{2193}", "Navigate", t))
+                                    .child(render_footer_hint("\u{21b5}", "Open", t))
+                                    .child(render_footer_hint("Esc", "Close", t)),
+                            )
+                            .child(render_keycap(format_shortcut("Cmd/Ctrl+Shift+O"), t)),
                     ),
             )
     }
 
-    /// Minimal 24px status strip: document facts on the left, save/autosave state on the right.
+    /// Minimal 24px status strip: document facts on the left, calm save status + Zoom (`− Fit +`) on the right.
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let pages = self.layout.page_count;
-        let sep = move || div().flex_none().text_color(t.text_muted.opacity(0.5)).child("\u{00b7}");
+        let sep = move || div().flex_none().text_color(t.text_muted.opacity(0.45)).child("\u{00b7}");
         let editing = self.canvas.read(cx).active_block().map(|b| b.label());
         let m = self.layout.margins;
+        let pct = self.preview.effective_percent(self.canvas_w);
+        let fit = self.preview.zoom == preview::Zoom::Fit;
+
         div()
             .flex_none()
             .h(px(24.0))
@@ -2632,14 +3440,70 @@ impl WorkspaceView {
                     .gap_2()
                     .whitespace_nowrap()
                     .when_some(self.save_status.as_ref(), |el, msg| {
-                        el.child(
-                            div()
-                                .text_color(if self.doc_dirty { t.warning } else { t.text_muted })
-                                .child(msg.clone()),
-                        )
+                        el.child(div().text_color(t.text_muted).child(msg.clone()))
+                            .child(sep())
                     })
-                    .child(sep())
-                    .child("Local library \u{00b7} autosave on"),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("zoom-out")
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_muted)
+                                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .cursor_pointer()
+                                    .child("\u{2212}")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview.zoom_out(this.canvas_w);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("zoom-fit")
+                                    .h(px(18.0))
+                                    .min_w(px(34.0))
+                                    .px(px(4.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_muted)
+                                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .cursor_pointer()
+                                    .child(if fit { "Fit".to_string() } else { format!("{pct}%") })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview.zoom = preview::Zoom::Fit;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("zoom-in")
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_muted)
+                                    .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .cursor_pointer()
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview.zoom_in(this.canvas_w);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
     }
 }
@@ -2660,44 +3524,209 @@ pub fn normalize_title(raw: &str) -> String {
     if normalized.is_empty() { normalized } else { to_title_case(&normalized) }
 }
 
-fn kind_short_label(kind: DocumentKind, compact: bool) -> &'static str {
-    match (kind, compact) {
-        (DocumentKind::MfrSeparatePage, _) => "MFR",
-        (DocumentKind::MfrExplanatoryNote, false) => "MFR Note",
-        (DocumentKind::MfrExplanatoryNote, true) => "Note",
-        (DocumentKind::MfrCompactNote, _) => "MR:",
-        (DocumentKind::OfficialMemo, false) => "Official Memo",
-        (DocumentKind::OfficialMemo, true) => "Memo",
-        (DocumentKind::InTurnMemo, _) => "IN TURN",
-        (DocumentKind::IndorsementMemo, false) => "Indorsement",
-        (DocumentKind::IndorsementMemo, true) => "Ind",
+fn kind_short_label(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::MfrSeparatePage => "MFR",
+        DocumentKind::MfrExplanatoryNote => "MFR Note",
+        DocumentKind::MfrCompactNote => "MR:",
+        DocumentKind::OfficialMemo => "Official Memo",
+        DocumentKind::InTurnMemo => "IN TURN",
+        DocumentKind::IndorsementMemo => "Indorsement",
     }
 }
 
-/// Small top-bar text button; `active` renders it as a pressed toggle.
-fn ghost_button(
+/// Crisp 28x28px icon button for the reworked top navbar (Home, Settings, More).
+fn topbar_icon_button(
     id: &'static str,
-    label: impl Into<SharedString>,
+    glyph: &'static str,
     active: bool,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
-        .h(px(28.0))
-        .px(px(7.0))
+        .size(px(28.0))
+        .rounded(px(6.0))
+        .when(active, |el| el.bg(t.accent_soft()))
         .flex()
         .items_center()
-        .text_size(px(12.0))
-        .whitespace_nowrap()
-        .text_color(if active { t.text_primary } else { t.text_muted })
-        .hover(move |s| s.text_color(t.text_primary))
+        .justify_center()
+        .text_size(px(14.0))
+        .text_color(if active { t.accent } else { t.text_muted })
+        .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
         .cursor_pointer()
-        .child(label.into())
+        .child(glyph)
+}
+
+/// Clean top-bar dropdown trigger (`+ Insert ▾`, `Format ▾`).
+fn topbar_menu_button(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .when(open, |el| {
+            el.bg(t.accent_soft())
+                .border_1()
+                .border_color(t.accent_border())
+        })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .text_color(if open { t.accent } else { t.text_primary })
+        .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
+        .cursor_pointer()
+        .child(label)
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(if open { t.accent } else { t.text_muted })
+                .child("\u{25be}"),
+        )
+}
+
+fn popover_backdrop(
+    id: &'static str,
+    cx: &mut Context<WorkspaceView>,
+    menu: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_all_menus();
+                cx.notify();
+            }),
+        )
+        .child(menu)
+}
+
+fn popover_section_label(label: &'static str, t: Theme) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .pt(px(4.0))
+        .pb(px(3.0))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_muted.opacity(0.8))
+        .child(label)
+}
+
+fn popover_divider(t: Theme) -> gpui::Div {
+    div().my(px(4.0)).mx(px(4.0)).h(px(1.0)).bg(t.border_subtle())
+}
+
+fn popover_check_row(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    checked: bool,
+    shortcut: Option<String>,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(27.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .text_color(if checked { t.accent } else { t.text_primary })
+        .when(checked, |el| el.bg(t.accent.opacity(0.10)))
+        .hover(move |s| s.bg(t.bg_hover))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.accent)
+                        .child(if checked { "\u{2713}" } else { "" }),
+                )
+                .child(label.into()),
+        )
+        .when_some(shortcut, |el, sc| {
+            el.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child(sc),
+            )
+        })
+}
+
+fn popover_item_row(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    present: bool,
+    hint: Option<SharedString>,
+    enabled: bool,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let mut el = div()
+        .id(id)
+        .h(px(27.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .text_color(if !enabled {
+            t.text_muted.opacity(0.45)
+        } else {
+            t.text_primary
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .text_size(px(11.0))
+                        .text_color(t.accent)
+                        .child(if present { "\u{2713}" } else { "" }),
+                )
+                .child(label.into()),
+        );
+    if let Some(h) = hint {
+        el = el.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(t.text_muted.opacity(if enabled { 0.85 } else { 0.45 }))
+                .child(h),
+        );
+    }
+    if enabled {
+        el = el.hover(move |s| s.bg(t.bg_hover)).cursor_pointer();
+    }
+    el
 }
 
 fn divider(t: Theme) -> gpui::Div {
-    div().flex_none().w(px(1.0)).h(px(12.0)).bg(t.border)
+    div().flex_none().w(px(1.0)).h(px(16.0)).bg(t.border)
 }
 
 fn rail_heading(label: &'static str, t: Theme) -> gpui::Div {
@@ -2731,6 +3760,11 @@ impl Render for WorkspaceView {
 
         let t = self.theme;
         let active_modal = self.active_modal;
+        // Safety net against P0 modal focus leaks even if an overlay was opened without `window`:
+        if active_modal.is_some() && self.canvas.read(cx).active_block().is_some() {
+            self.canvas.update(cx, |c, cx| c.deactivate(cx));
+            window.focus(&self.focus_handle, cx);
+        }
         self.window_w = f32::from(window.viewport_size().width);
         self.canvas_w = self.compute_canvas_width(self.window_w);
 
@@ -2793,17 +3827,23 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenExport, window, cx| this.open_export(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
-                this.open_command_palette();
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette_in(window, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &OpenRecentLibrary, _, cx| {
-                this.open_recent_library();
+            .on_action(cx.listener(|this, _: &OpenRecentLibrary, window, cx| {
+                this.open_recent_library_in(window, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &OpenTemplateGallery, _, cx| {
-                this.open_template_gallery();
+            .on_action(cx.listener(|this, _: &OpenTemplateGallery, window, cx| {
+                this.open_template_gallery_in(window, cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UndoDocument, window, cx| {
+                this.undo_document(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoDocument, window, cx| {
+                this.redo_document(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDiagnosticsDrawer, _, cx| {
                 this.show_diagnostics = !this.show_diagnostics;
@@ -2823,6 +3863,7 @@ impl Render for WorkspaceView {
                     return;
                 }
                 let nothing_open = !this.kind_menu_open
+                    && this.open_menu.is_none()
                     && this.active_modal.is_none()
                     && !this.show_diagnostics;
                 if nothing_open {
@@ -2834,8 +3875,8 @@ impl Render for WorkspaceView {
                 }
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_modal_key_down(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_modal_key_down(event, window, cx);
             }))
             .text_color(t.text_primary)
             .child(match self.screen {
@@ -2892,6 +3933,21 @@ impl Render for WorkspaceView {
                 self.kind_menu_open && self.screen == WorkspaceScreen::Document,
                 |el| el.child(self.render_kind_menu(cx)),
             )
+            .when(
+                self.open_menu == Some(ToolbarMenu::Insert)
+                    && self.screen == WorkspaceScreen::Document,
+                |el| el.child(self.render_insert_menu(cx)),
+            )
+            .when(
+                self.open_menu == Some(ToolbarMenu::Format)
+                    && self.screen == WorkspaceScreen::Document,
+                |el| el.child(self.render_format_menu(cx)),
+            )
+            .when(
+                self.open_menu == Some(ToolbarMenu::More)
+                    && self.screen == WorkspaceScreen::Document,
+                |el| el.child(self.render_more_menu(cx)),
+            )
             .when(active_modal == Some(ActiveModal::CommandPalette), |el| {
                 el.child(render_command_palette(
                     &self.palette_state,
@@ -2900,8 +3956,8 @@ impl Render for WorkspaceView {
                         this.active_modal = None;
                         cx.notify();
                     },
-                    |this, action, cx| {
-                        this.execute_palette_action(action, cx);
+                    |this, action, window, cx| {
+                        this.execute_palette_action(action, window, cx);
                         cx.notify();
                     },
                     cx,
@@ -3184,5 +4240,56 @@ mod tests {
         assert!(recent.iter().any(|d| d.id == mcp_new.id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_history_tracks_undo_redo_coalescing_and_capacity() {
+        let base = MfrDocument::new_mfr("Initial Subject");
+        let mut history = DocumentHistory::new(&base);
+        let t0 = Instant::now();
+
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+
+        // Rapid non-structural typing within coalesce window collapses into 1 undo step.
+        let mut doc = base.clone();
+        doc.subject = "Initial Subject A".into();
+        history.record_at(&doc, t0);
+        doc.subject = "Initial Subject AB".into();
+        history.record_at(&doc, t0 + Duration::from_millis(120));
+        assert!(history.can_undo());
+
+        // Structural change (DocumentKind switch) always creates a distinct undo entry.
+        doc.set_document_kind(DocumentKind::OfficialMemo, None);
+        history.record_at(&doc, t0 + Duration::from_millis(200));
+
+        // Undo restores the pre-kind-switch state.
+        let after_undo_1 = history.undo(&doc).expect("should undo kind switch");
+        assert_eq!(after_undo_1.kind, DocumentKind::MfrSeparatePage);
+        assert_eq!(after_undo_1.subject, "Initial Subject AB");
+        assert!(history.can_redo());
+
+        // Second undo restores the initial baseline before the coalesced typing burst.
+        let after_undo_2 = history.undo(&after_undo_1).expect("should undo typing burst");
+        assert_eq!(after_undo_2.subject, "Initial Subject");
+        assert!(!history.can_undo());
+
+        // Redo walks forward cleanly.
+        let after_redo = history.redo(&after_undo_2).expect("should redo typing burst");
+        assert_eq!(after_redo.subject, "Initial Subject AB");
+
+        // Capacity stays bounded at MAX_UNDO_STATES.
+        let mut cur = base.clone();
+        history.reset(&cur);
+        for i in 0..(MAX_UNDO_STATES + 12) {
+            cur.subject = format!("Revision {i}");
+            history.record_at(&cur, t0 + Duration::from_secs(i as u64 + 1));
+        }
+        let mut undone = 0;
+        while let Some(prev) = history.undo(&cur) {
+            cur = prev;
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_UNDO_STATES);
     }
 }

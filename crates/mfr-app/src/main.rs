@@ -26,8 +26,8 @@ use crate::modals::export_sign::OpenExport;
 use crate::preview::{ToggleGuides, ZoomFit, ZoomIn, ZoomOut};
 use crate::workspace::{
     DismissOverlay, GoHome, OpenCommandPalette, OpenMfrFile, OpenPeopleModal, OpenRecentLibrary,
-    OpenSettings, OpenTemplateGallery, SaveMfrFile, SaveMfrFileAs, ToggleDiagnosticsDrawer,
-    TogglePreview, ToggleSidebar, WorkspaceView,
+    OpenSettings, OpenTemplateGallery, RedoDocument, SaveMfrFile, SaveMfrFileAs,
+    ToggleDiagnosticsDrawer, TogglePreview, ToggleSidebar, UndoDocument, WorkspaceView,
 };
 
 actions!(mfr_app, [Quit]);
@@ -62,9 +62,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(bind!("shift-d"), ToggleDiagnosticsDrawer, Some("Workspace")),
         KeyBinding::new(bind!("b"), ToggleSidebar, Some("Workspace")),
         KeyBinding::new(bind!("\\"), TogglePreview, Some("Workspace")),
+        KeyBinding::new(bind!("z"), UndoDocument, Some("Workspace")),
+        KeyBinding::new(bind!("shift-z"), RedoDocument, Some("Workspace")),
         KeyBinding::new("escape", DismissOverlay, Some("Workspace")),
         KeyBinding::new(bind!("q"), Quit, None),
     ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new("ctrl-y", RedoDocument, Some("Workspace"))]);
 }
 
 /// Native menu bar: Quit, Settings, File (.mfr Save/Open + Export), Edit, View.
