@@ -3178,7 +3178,9 @@ version = "0.1.0"
 dependencies = [
  "mfr-core",
  "mfr-layout",
+ "miniz_oxide 0.8.9",
  "pdf-writer",
+ "png",
  "thiserror 2.0.21",
 ]
 

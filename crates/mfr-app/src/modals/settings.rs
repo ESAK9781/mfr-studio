@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px, rgba,
+    PathPromptOptions, SharedString, Subscription, Window, div, img, prelude::*, px, rgba,
 };
 use mfr_core::{
     Branch, DateFormat, LetterheadMode, MFR_FILE_SCHEMA_VERSION, PersonRecord, Rank,
@@ -534,6 +534,65 @@ impl SettingsModal {
         .detach();
     }
 
+    /// Lets the user pick a PNG/JPEG unit seal, copies it into the app data `seals/` folder
+    /// (so it survives the original moving), and makes it the default seal for new documents.
+    fn upload_unit_seal(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Unit Seal (.png, .jpg, .jpeg)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let src = match picker.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(p) => p,
+                    None => return,
+                },
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = Some(StatusBanner::Error(format!(
+                            "Could not open file picker: {e}"
+                        )));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let imported = mfr_store::import_seal(&src);
+            let _ = this.update(cx, |this, cx| {
+                match imported {
+                    Ok(stored) => {
+                        this.settings.default_custom_seal_path =
+                            Some(stored.to_string_lossy().into_owned());
+                        this.status = Some(StatusBanner::Success(
+                            "Unit seal saved as the default for new documents. Use \"Apply to Current Doc\" to update this one."
+                                .into(),
+                        ));
+                        this.emit_settings_changed(cx);
+                    }
+                    Err(e) => {
+                        this.status = Some(StatusBanner::Error(format!(
+                            "Could not use {} as a seal (PNG or JPEG up to 8 MB required): {e}",
+                            display_short_path(&src)
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_seal_to_daf(&mut self, cx: &mut Context<Self>) {
+        self.settings.default_custom_seal_path = None;
+        self.status = Some(StatusBanner::Success(
+            "Restored the default Department of the Air Force seal.".into(),
+        ));
+        self.emit_settings_changed(cx);
+    }
+
     fn import_personnel_json(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -668,7 +727,8 @@ impl SettingsModal {
                             this.settings.show_seal = !this.settings.show_seal;
                             this.emit_settings_changed(cx);
                         })),
-                    ),
+                    )
+                    .child(self.render_seal_control(cx)),
             )
             // Section 2: Formatting & Pagination Defaults
             .child(
@@ -799,6 +859,90 @@ impl SettingsModal {
                                         secondary_button("settings-reset-defaults", "Reset Defaults", t)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reset_defaults(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// "Letterhead Seal": thumbnail of the active seal, its label, Upload / Reset buttons.
+    fn render_seal_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let custom = self.settings.default_custom_seal_path.as_deref();
+        let in_use = crate::seal::custom_seal_loads(custom);
+        let (title, detail): (SharedString, SharedString) = match (custom, in_use) {
+            (Some(path), true) => (
+                "Custom Unit Seal".into(),
+                std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            (Some(_), false) => (
+                "Default DAF Seal".into(),
+                "Saved unit seal file is missing — using the DAF seal.".into(),
+            ),
+            (None, _) => (
+                "Default DAF Seal".into(),
+                "Seal of the Department of the Air Force (packaged).".into(),
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(field_label("Letterhead Seal", t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        // Seals are black ink on transparency: always preview on white paper.
+                        div()
+                            .id("settings-seal-preview")
+                            .flex_none()
+                            .size(px(64.0))
+                            .p(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(t.paper_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(img(crate::seal::seal_image(custom)).size_full()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(t.text_muted).child(detail))
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        secondary_button("settings-seal-upload", "Upload Unit Seal…", t)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.upload_unit_seal(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        secondary_button("settings-seal-reset", "Reset to DAF Seal", t)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reset_seal_to_daf(cx);
                                             })),
                                     ),
                             ),

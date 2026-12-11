@@ -5,10 +5,10 @@
 
 use mfr_core::{
     DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
-    SignatureBlock, compute_paragraph_labels, format_date,
+    SealFormat, SealImage, SignatureBlock, compute_paragraph_labels, format_date,
 };
 use mfr_layout::{
-    LayoutMetrics, continuation_text_top, layout_document_at, line_height_pt, text_width_pt,
+    LayoutMetrics, SEAL_RECT, continuation_text_top, layout_document_at, line_height_pt, text_width_pt,
     wrap_text,
 };
 
@@ -58,9 +58,10 @@ impl DocxExporter {
         let document_xml = build_document_xml(doc, &ctx, rendered.attachments_on_separate_page);
         let styles_xml = build_styles_xml(&ctx);
         let settings_xml = build_settings_xml();
-        let header1_xml = build_first_page_header_xml(doc);
+        let seal = first_page_seal(doc);
+        let header1_xml = build_first_page_header_xml(doc, seal.as_ref());
         let header2_xml = build_continuation_header_xml(doc, &ctx);
-        let content_types_xml = build_content_types_xml();
+        let content_types_xml = build_content_types_xml(seal.as_ref().map(|s| s.format));
         let root_rels_xml = build_root_rels_xml();
         let doc_rels_xml = build_document_rels_xml();
         let core_props_xml = build_core_props_xml(doc);
@@ -75,6 +76,10 @@ impl DocxExporter {
         zip.add_file("word/settings.xml", settings_xml.as_bytes());
         zip.add_file("word/header1.xml", header1_xml.as_bytes());
         zip.add_file("word/header2.xml", header2_xml.as_bytes());
+        if let Some(seal) = &seal {
+            zip.add_file("word/_rels/header1.xml.rels", build_header1_rels_xml(seal).as_bytes());
+            zip.add_file(&format!("word/media/{}", seal_media_name(seal.format)), &seal.bytes);
+        }
         zip.add_file("docProps/core.xml", core_props_xml.as_bytes());
         zip.add_file("docProps/app.xml", app_props_xml.as_bytes());
         Ok(zip.finish())
@@ -1422,8 +1427,68 @@ fn write_paragraph(out: &mut String, spec: &ParaSpec, runs: &[RunSpec<'_>], ctx:
 // Headers, Styles, Settings, Content Types, Relationships, DocProps
 // ---------------------------------------------------------------------------
 
+/// Seal drawn on Page 1 (Computer-Generated letterhead with `show_seal`): the custom unit seal
+/// when it loads, otherwise the packaged DAF seal.
+fn first_page_seal(doc: &MfrDocument) -> Option<SealImage> {
+    (doc.letterhead.mode == LetterheadMode::ComputerGenerated
+        && doc.letterhead.show_seal
+        && !matches!(
+            doc.kind,
+            DocumentKind::MfrExplanatoryNote | DocumentKind::MfrCompactNote
+        ))
+    .then(|| SealImage::resolve(doc.letterhead.custom_seal_path.as_deref()))
+}
+
+fn seal_media_name(format: SealFormat) -> String {
+    format!("seal.{}", format.extension())
+}
+
+const EMU_PER_PT: f32 = 12_700.0;
+
+/// Page-anchored floating picture (`wrapNone`) at the AFH 33-337 seal rect, contained inside the
+/// 1" square with the image's aspect ratio preserved. Relationship `rId1` → `media/seal.*`.
+fn seal_drawing_run(seal: &SealImage) -> String {
+    let (dx, dy, w, h) = seal.fit_within(SEAL_RECT.width_pt, SEAL_RECT.height_pt);
+    let emu = |pt: f32| (pt * EMU_PER_PT).round() as i64;
+    let (x, y) = (emu(SEAL_RECT.x_pt + dx), emu(SEAL_RECT.y_pt + dy));
+    let (cx, cy) = (emu(w), emu(h));
+    let name = seal_media_name(seal.format);
+    format!(
+        "<w:r><w:drawing>\
+         <wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"1\" behindDoc=\"0\" locked=\"1\" layoutInCell=\"1\" allowOverlap=\"1\">\
+           <wp:simplePos x=\"0\" y=\"0\"/>\
+           <wp:positionH relativeFrom=\"page\"><wp:posOffset>{x}</wp:posOffset></wp:positionH>\
+           <wp:positionV relativeFrom=\"page\"><wp:posOffset>{y}</wp:posOffset></wp:positionV>\
+           <wp:extent cx=\"{cx}\" cy=\"{cy}\"/>\
+           <wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
+           <wp:wrapNone/>\
+           <wp:docPr id=\"1\" name=\"Letterhead Seal\" descr=\"Letterhead seal\"/>\
+           <wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>\
+           <a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+             <a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+               <pic:pic xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+                 <pic:nvPicPr><pic:cNvPr id=\"0\" name=\"{name}\"/><pic:cNvPicPr/></pic:nvPicPr>\
+                 <pic:blipFill><a:blip r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
+                 <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>\
+               </pic:pic>\
+             </a:graphicData>\
+           </a:graphic>\
+         </wp:anchor></w:drawing></w:r>"
+    )
+}
+
+fn build_header1_rels_xml(seal: &SealImage) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+           <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/{}\"/>\
+         </Relationships>",
+        seal_media_name(seal.format)
+    )
+}
+
 /// First-page header (`word/header1.xml`): Computer-Generated AFH 33-337 letterhead on Page 1 only.
-fn build_first_page_header_xml(doc: &MfrDocument) -> String {
+fn build_first_page_header_xml(doc: &MfrDocument, seal: Option<&SealImage>) -> String {
     let mut inner = String::new();
 
     if doc.letterhead.mode == LetterheadMode::ComputerGenerated
@@ -1471,13 +1536,24 @@ fn build_first_page_header_xml(doc: &MfrDocument) -> String {
         }
     }
 
+    if let Some(seal) = seal {
+        let run = seal_drawing_run(seal);
+        inner = if inner.is_empty() {
+            format!("<w:p>{run}</w:p>")
+        } else {
+            // Anchor the floating picture in the first letterhead paragraph.
+            inner.replacen("</w:pPr>", &format!("</w:pPr>{run}"), 1)
+        };
+    }
     if inner.is_empty() {
         inner.push_str("<w:p/>");
     }
 
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{inner}</w:hdr>"
+         <w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+          xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+          xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\">{inner}</w:hdr>"
     )
 }
 
@@ -1548,11 +1624,16 @@ fn build_settings_xml() -> String {
         .to_string()
 }
 
-fn build_content_types_xml() -> String {
+fn build_content_types_xml(seal: Option<SealFormat>) -> String {
+    let image_default = seal.map_or_else(String::new, |f| {
+        format!("<Default Extension=\"{}\" ContentType=\"{}\"/>", f.extension(), f.mime())
+    });
+    format!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
      <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+       {image_default}\
        <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
        <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\
        <Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>\
@@ -1561,7 +1642,7 @@ fn build_content_types_xml() -> String {
        <Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\
        <Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\
      </Types>"
-        .to_string()
+    )
 }
 
 fn build_root_rels_xml() -> String {
@@ -1871,6 +1952,7 @@ mod tests {
             department_line: "DEPARTMENT OF THE AIR FORCE".into(),
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
+            custom_seal_path: None,
         };
         // Intentionally populate FROM: to verify MFR exporter never emits it.
         doc.from = Some(OriginAddress {
@@ -1925,6 +2007,7 @@ mod tests {
             department_line: "DEPARTMENT OF THE AIR FORCE".into(),
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
+            custom_seal_path: None,
         };
         doc.memorandum_for = vec!["79 FS/CC".into(), "55 FS/CC".into()];
         doc.attention = Some("Maj Thomas Moore".into());
@@ -2518,10 +2601,77 @@ mod tests {
             let bytes = export_document(doc, ExportFormat::Docx).unwrap();
             let files = parse_and_validate_zip(&bytes);
             for (name, payload) in &files {
+                if name.starts_with("word/media/") {
+                    continue; // binary seal image
+                }
                 let xml = std::str::from_utf8(payload).expect("UTF-8 XML part");
                 assert_xml_well_formed(name, xml);
             }
         }
+    }
+
+    #[test]
+    fn docx_embeds_default_daf_seal_in_first_page_header() {
+        let doc = mfr_fixture();
+        let bytes = export_document(&doc, ExportFormat::Docx).unwrap();
+        let files = parse_and_validate_zip(&bytes);
+
+        // Real PNG payload, byte-identical to the packaged DAF seal.
+        assert_eq!(files.get("word/media/seal.png").map(Vec::as_slice), Some(mfr_core::DAF_SEAL_PNG));
+        assert!(zip_text(&files, "[Content_Types].xml")
+            .contains("<Default Extension=\"png\" ContentType=\"image/png\"/>"));
+        let rels = zip_text(&files, "word/_rels/header1.xml.rels");
+        assert!(rels.contains("Id=\"rId1\"") && rels.contains("Target=\"media/seal.png\""));
+
+        let header1 = zip_text(&files, "word/header1.xml");
+        assert!(header1.contains("<w:drawing>") && header1.contains("<wp:anchor"));
+        assert!(header1.contains("<a:blip r:embed=\"rId1\"/>"));
+        // 0.5" from the page's top-left (457200 EMU), 1" square (914400 EMU).
+        assert!(header1.contains("<wp:posOffset>457200</wp:posOffset>"));
+        assert!(header1.contains("<wp:extent cx=\"914400\" cy=\"914400\"/>"));
+        assert!(header1.contains("relativeFrom=\"page\""));
+        // Letterhead text is still present and the continuation header has no seal.
+        assert!(header1.contains("DEPARTMENT OF THE AIR FORCE"));
+        assert!(!zip_text(&files, "word/header2.xml").contains("<w:drawing>"));
+    }
+
+    #[test]
+    fn docx_omits_seal_when_hidden_or_not_computer_generated() {
+        let mut doc = mfr_fixture();
+        doc.letterhead.show_seal = false;
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        assert!(!files.contains_key("word/media/seal.png"));
+        assert!(!files.contains_key("word/_rels/header1.xml.rels"));
+        assert!(!zip_text(&files, "word/header1.xml").contains("<w:drawing>"));
+
+        let mut doc = mfr_fixture();
+        doc.letterhead.mode = LetterheadMode::PlainBond;
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        assert!(!files.keys().any(|k| k.starts_with("word/media/")));
+    }
+
+    #[test]
+    fn docx_embeds_custom_jpeg_unit_seal_with_correct_aspect() {
+        let path = std::env::temp_dir().join(format!("mfr-docx-seal-{}.jpg", std::process::id()));
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 50, 0x00, 100, 0x03]);
+        jpg.extend_from_slice(&[0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+        std::fs::write(&path, &jpg).unwrap();
+
+        let mut doc = mfr_fixture();
+        doc.letterhead.custom_seal_path = Some(path.to_string_lossy().into_owned());
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(files.get("word/media/seal.jpg"), Some(&jpg));
+        assert!(!files.contains_key("word/media/seal.png"));
+        assert!(zip_text(&files, "[Content_Types].xml")
+            .contains("<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>"));
+        let header1 = zip_text(&files, "word/header1.xml");
+        // 2:1 image letterboxed inside the 1" square: 914400 x 457200 EMU, centered vertically.
+        assert!(header1.contains("<wp:extent cx=\"914400\" cy=\"457200\"/>"));
+        assert!(header1.contains("<wp:posOffset>685800</wp:posOffset>"));
     }
 
     #[test]

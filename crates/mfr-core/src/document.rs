@@ -61,6 +61,11 @@ pub struct LetterheadConfig {
     pub department_line: String,
     pub organization_line: String,
     pub show_seal: bool,
+    /// Optional path to a PNG/JPEG unit seal drawn instead of the packaged DAF seal.
+    /// Absent (or unreadable) means "use the default DAF seal"; older `.mfr` files and
+    /// SQLite documents without this key deserialize to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_seal_path: Option<String>,
 }
 
 impl Default for LetterheadConfig {
@@ -70,6 +75,7 @@ impl Default for LetterheadConfig {
             department_line: "DEPARTMENT OF THE AIR FORCE".to_string(),
             organization_line: "APPROVED ORGANIZATIONAL LETTERHEAD".to_string(),
             show_seal: true,
+            custom_seal_path: None,
         }
     }
 }
@@ -849,5 +855,19 @@ mod tests {
                 .formatted_description(),
             "SAF/CIO Memo, 3 Aug 12 (S)"
         );
+    }
+
+    #[test]
+    fn letterhead_custom_seal_path_is_backward_compatible() {
+        // Documents written before custom seals existed have no `custom_seal_path` key.
+        let old = r#"{"mode":"ComputerGenerated","department_line":"DEPARTMENT OF THE AIR FORCE","organization_line":"X","show_seal":true}"#;
+        let lh: LetterheadConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(lh.custom_seal_path, None);
+        // Default config does not emit the key at all.
+        assert!(!serde_json::to_string(&lh).unwrap().contains("custom_seal_path"));
+        // A custom path round-trips.
+        let lh = LetterheadConfig { custom_seal_path: Some("/data/seals/unit.png".into()), ..lh };
+        let back: LetterheadConfig = serde_json::from_str(&serde_json::to_string(&lh).unwrap()).unwrap();
+        assert_eq!(back, lh);
     }
 }

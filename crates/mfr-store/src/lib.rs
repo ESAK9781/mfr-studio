@@ -45,6 +45,10 @@ pub struct AppSettings {
     pub department_line: String,
     pub organization_line: String,
     pub show_seal: bool,
+    /// Path of the user's uploaded unit seal (copied into the app data `seals/` directory).
+    /// `None` means the packaged DAF seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_custom_seal_path: Option<String>,
     pub date_format: DateFormat,
     pub auto_margins: bool,
     pub auto_fit_font: bool,
@@ -60,6 +64,7 @@ impl Default for AppSettings {
             department_line: lh.department_line,
             organization_line: lh.organization_line,
             show_seal: lh.show_seal,
+            default_custom_seal_path: lh.custom_seal_path,
             date_format: DateFormat::MilitaryLong,
             auto_margins: true,
             auto_fit_font: true,
@@ -77,6 +82,7 @@ impl AppSettings {
             department_line: self.department_line.clone(),
             organization_line: self.organization_line.clone(),
             show_seal: self.show_seal,
+            custom_seal_path: self.default_custom_seal_path.clone(),
         }
     }
 
@@ -88,6 +94,50 @@ impl AppSettings {
         doc.auto_fit_font = self.auto_fit_font;
         doc.show_page_numbers_on_two_page = self.show_page_numbers_on_two_page;
     }
+}
+
+/// Directory (inside the app data directory) holding uploaded unit seals.
+pub fn seals_dir() -> Result<PathBuf> {
+    let dirs = ProjectDirs::from("mil", "mfrstudio", "MFRStudio").ok_or(StoreError::NoDataDir)?;
+    Ok(dirs.data_local_dir().join("seals"))
+}
+
+/// Validates the PNG/JPEG at `src` and copies it into `dest_dir` as `<filename>` so the
+/// seal keeps working if the original file moves. An existing, different file with the same
+/// name is never overwritten (`name-2.png`, `name-3.png`, ...). Returns the stored path.
+pub fn import_seal_into(dest_dir: &Path, src: &Path) -> Result<PathBuf> {
+    let image = mfr_core::SealImage::load_file(src).ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "a PNG or JPEG image (max {} MB) at {}",
+            mfr_core::MAX_SEAL_BYTES / (1024 * 1024),
+            src.display()
+        ))
+    })?;
+    std::fs::create_dir_all(dest_dir)?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "seal".to_string());
+    let ext = image.format.extension();
+    let mut dest = dest_dir.join(format!("{stem}.{ext}"));
+    let mut n = 2;
+    while dest.exists() {
+        if std::fs::read(&dest).is_ok_and(|existing| existing == image.bytes) {
+            return Ok(dest);
+        }
+        dest = dest_dir.join(format!("{stem}-{n}.{ext}"));
+        n += 1;
+    }
+    std::fs::write(&dest, &image.bytes)?;
+    Ok(dest)
+}
+
+/// [`import_seal_into`] targeting the platform `seals/` directory.
+pub fn import_seal(src: &Path) -> Result<PathBuf> {
+    import_seal_into(&seals_dir()?, src)
 }
 
 /// A user-saved reusable template: a full document plus a display name and description.
@@ -1526,6 +1576,7 @@ mod tests {
             department_line: "DEPARTMENT OF THE SPACE FORCE".into(),
             organization_line: "SPACE DELTA 4".into(),
             show_seal: false,
+            default_custom_seal_path: Some("/data/seals/unit.png".into()),
             date_format: DateFormat::MilitaryShort,
             auto_margins: false,
             auto_fit_font: false,
@@ -1543,10 +1594,56 @@ mod tests {
         assert_eq!(d.letterhead.department_line, "DEPARTMENT OF THE SPACE FORCE");
         assert_eq!(d.letterhead.organization_line, "SPACE DELTA 4");
         assert!(!d.letterhead.show_seal);
+        assert_eq!(d.letterhead.custom_seal_path.as_deref(), Some("/data/seals/unit.png"));
         assert_eq!(d.date_format, DateFormat::MilitaryShort);
         assert!(!d.auto_margins);
         assert!(!d.auto_fit_font);
         assert!(d.show_page_numbers_on_two_page);
+    }
+
+    #[test]
+    fn app_settings_without_custom_seal_key_still_load() {
+        // Settings JSON persisted before custom seals existed.
+        let old = r#"{"show_seal":true,"dark_mode":false}"#;
+        let s: AppSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.default_custom_seal_path, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("default_custom_seal_path"));
+        let mut d = MfrDocument::new_mfr("No custom seal");
+        s.apply_to_document(&mut d);
+        assert_eq!(d.letterhead.custom_seal_path, None);
+    }
+
+    #[test]
+    fn import_seal_copies_validates_and_never_clobbers() {
+        let root = std::env::temp_dir().join(format!("mfr-seal-test-{}", Uuid::new_v4()));
+        let src_dir = root.join("src");
+        let dest_dir = root.join("data").join("seals");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let png = src_dir.join("My Unit!.png");
+        std::fs::write(&png, mfr_core::DAF_SEAL_PNG).unwrap();
+        let stored = import_seal_into(&dest_dir, &png).unwrap();
+        assert_eq!(stored, dest_dir.join("My Unit.png"));
+        // The copy survives the original moving away.
+        std::fs::remove_file(&png).unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), mfr_core::DAF_SEAL_PNG);
+
+        // Same name, different bytes: kept side by side.
+        let other = src_dir.join("My Unit.png");
+        let mut changed = mfr_core::DAF_SEAL_PNG.to_vec();
+        changed.extend_from_slice(b"x");
+        std::fs::write(&other, &changed).unwrap();
+        let second = import_seal_into(&dest_dir, &other).unwrap();
+        assert_eq!(second, dest_dir.join("My Unit-2.png"));
+        assert_eq!(std::fs::read(&stored).unwrap(), mfr_core::DAF_SEAL_PNG);
+        // Re-importing identical bytes is idempotent.
+        assert_eq!(import_seal_into(&dest_dir, &other).unwrap(), second);
+
+        // Non-images are rejected.
+        let bad = src_dir.join("notes.png");
+        std::fs::write(&bad, b"hello").unwrap();
+        assert!(import_seal_into(&dest_dir, &bad).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
