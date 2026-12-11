@@ -11,6 +11,7 @@ use crate::{
     ExportFormat, Exporter, Result, explanatory_header, extract_last_name,
     format_attachment_description, format_attention_line, format_ordinal,
     format_reference_citation, format_subject_with_suspense, index_to_alpha,
+    memorandum_for_recipients, separate_page_indorsement_line, separate_page_indorsements,
 };
 
 /// Standard 78-column fixed-width line width (6.5" printable width at 12 pitch).
@@ -25,9 +26,11 @@ const DUAL_LEFT_WIDTH: usize = SIGNATURE_COL - 4;
 /// Maximum width of the primary (right-side) signature block.
 const SIG_RIGHT_WIDTH: usize = LINE_WIDTH - SIGNATURE_COL;
 
-/// Column stops for each of the 7 AFH 33-337 paragraph depths (`0..=6`) so each
-/// subparagraph label aligns directly under the first character of its parent text.
-const DEPTH_INDENTS: [usize; 7] = [0, 4, 8, 13, 18, 21, 24];
+/// Nominal labels used to estimate indents when a depth is skipped (as in `mfr_layout`).
+const NOMINAL_LABELS: [&str; 7] = ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"];
+
+/// Two-space separator between a paragraph label and its text.
+const LABEL_SEPARATOR: &str = "  ";
 
 /// Plain-text exporter preserving AFH 33-337 spacing, 78-column flush-left wrapping,
 /// 7-level paragraph alignment, single/dual signatures, attachments, `cc:`, `DISTRIBUTION:`,
@@ -104,18 +107,17 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     out.push_str(&right_align_line(&date_str, LINE_WIDTH));
     out.push_str("\n\n");
 
-    // MEMORANDUM FOR (2 spaces after label; col 16 for continuation lines)
-    if let Some((first, rest)) = doc.memorandum_for.split_first() {
+    // MEMORANDUM FOR (2 spaces after label; col 16 for continuation lines; `RECORD` when
+    // no recipient is given, as in the layout engine).
+    let recipients = memorandum_for_recipients(doc);
+    if let Some((first, rest)) = recipients.split_first() {
         out.push_str("MEMORANDUM FOR  ");
-        out.push_str(first.trim());
+        out.push_str(first);
         out.push('\n');
         for addr in rest {
-            let trimmed = addr.trim();
-            if !trimmed.is_empty() {
-                out.push_str("                ");
-                out.push_str(trimmed);
-                out.push('\n');
-            }
+            out.push_str("                ");
+            out.push_str(addr);
+            out.push('\n');
         }
         if doc.kind == DocumentKind::InTurnMemo {
             let already_has_in_turn = doc
@@ -206,17 +208,22 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         doc.dual_signature_left.as_ref(),
         doc.signature.as_ref(),
     );
+    let has_sig = doc.signature.is_some()
+        || doc.dual_signature_left.is_some()
+        || doc.authority_line.as_deref().is_some_and(|a| !a.trim().is_empty());
 
     // Closing elements: Attachments, cc:, DISTRIBUTION:
-    push_closing_elements(&mut out, doc);
+    push_closing_elements(&mut out, doc, has_sig);
 
-    // Indorsements (for IndorsementMemo or whenever populated)
-    for ind in &doc.indorsements {
-        push_indorsement(&mut out, ind, doc.date_format);
+    // Indorsements (for IndorsementMemo or whenever populated); one that the layout engine
+    // starts on a separate page gets a form feed and the p. 183 heading.
+    let separate = separate_page_indorsements(doc);
+    for (k, ind) in doc.indorsements.iter().enumerate() {
+        push_indorsement(&mut out, doc, ind, separate.contains(&k));
     }
 
     // Optional Automated File Designator (AFD)
-    push_afd(&mut out, doc);
+    push_afd(&mut out, doc, has_sig);
 
     out
 }
@@ -237,50 +244,41 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     push_paragraphs(&mut out, &doc.paragraphs);
 
     // Last-name sign-off only (AFH 33-337 p. 188: "merely sign your last name after the last
-    // word of the MR"); one blank line of signing space (or the `//SIGNED//` line) above it.
-    if let Some(sig) = &doc.signature {
-        let indent = " ".repeat(SIGNATURE_COL);
-        if sig.electronic_signed_stamp {
-            out.push_str(&indent);
-            out.push_str("//SIGNED//\n");
-        } else {
-            out.push('\n');
-        }
-        let last_name = extract_last_name(&sig.name_line);
-        if !last_name.is_empty() {
-            out.push_str(&indent);
-            out.push_str(&last_name);
-            out.push('\n');
-        }
-    }
+    // word of the MR"), on the line immediately below the text at 4.5".
+    push_note_signoff(&mut out, doc, None);
 
-    push_closing_elements(&mut out, doc);
-    push_afd(&mut out, doc);
+    let has_sig = doc.signature.is_some();
+    push_closing_elements(&mut out, doc, has_sig);
+    push_afd(&mut out, doc, has_sig);
 
     out
 }
 
+/// Note-MFR sign-off at column 42 (4.5"): optional `//SIGNED//`, the last name immediately
+/// below the text, then the optional compact-note `DD Mmm` date.
+fn push_note_signoff(out: &mut String, doc: &MfrDocument, date: Option<&str>) {
+    let indent = " ".repeat(SIGNATURE_COL);
+    let mut push = |text: &str| {
+        out.push_str(&indent);
+        out.push_str(text);
+        out.push('\n');
+    };
+    if let Some(sig) = &doc.signature {
+        if sig.electronic_signed_stamp {
+            push("//SIGNED//");
+        }
+        let last_name = extract_last_name(&sig.name_line);
+        if !last_name.is_empty() {
+            push(&last_name);
+        }
+    }
+    if let Some(date) = date {
+        push(date);
+    }
+}
+
 fn render_compact_note(doc: &MfrDocument) -> String {
     let mut out = String::new();
-
-    // Short date without year per AFH 33-337 p. 188 (`19 Feb`)
-    let short_day_mon = doc.date.format("%-d %b").to_string();
-    let signoff = match &doc.signature {
-        Some(sig) => {
-            let last_name = extract_last_name(&sig.name_line);
-            let stamp = if sig.electronic_signed_stamp {
-                "//SIGNED// "
-            } else {
-                ""
-            };
-            if last_name.is_empty() {
-                format!("{stamp}{short_day_mon}")
-            } else {
-                format!("{stamp}{last_name}, {short_day_mon}")
-            }
-        }
-        None => short_day_mon,
-    };
 
     let non_empty: Vec<&str> = doc
         .paragraphs
@@ -289,39 +287,26 @@ fn render_compact_note(doc: &MfrDocument) -> String {
         .filter(|t| !t.is_empty())
         .collect();
 
+    // `MR:  text` wrapping flush left (AFH 33-337 p. 188).
     if non_empty.is_empty() {
-        out.push_str(&format!("MR:  ({signoff})\n"));
-    } else if non_empty.len() == 1 {
-        let combined = format!("{} ({signoff})", non_empty[0]);
-        for line in wrap_flush_left("MR:  ", &combined, LINE_WIDTH) {
+        out.push_str("MR:\n");
+    }
+    for (idx, text) in non_empty.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let prefix = if idx == 0 { "MR:  " } else { "" };
+        for line in wrap_flush_left(prefix, text, LINE_WIDTH) {
             out.push_str(&line);
             out.push('\n');
         }
-    } else {
-        for (idx, text) in non_empty.iter().enumerate() {
-            if idx == 0 {
-                for line in wrap_flush_left("MR:  ", text, LINE_WIDTH) {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            } else if idx + 1 == non_empty.len() {
-                out.push('\n');
-                let combined = format!("{text} ({signoff})");
-                for line in wrap_flush_left("", &combined, LINE_WIDTH) {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            } else {
-                out.push('\n');
-                for line in wrap_flush_left("", text, LINE_WIDTH) {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-            }
-        }
     }
 
-    push_afd(&mut out, doc);
+    // Last name and day/month date (`19 Feb`) below the text at 4.5", as in the layout.
+    let short_day_mon = doc.date.format("%-d %b").to_string();
+    push_note_signoff(&mut out, doc, Some(&short_day_mon));
+
+    push_afd(&mut out, doc, true);
     out
 }
 
@@ -357,15 +342,25 @@ fn push_references(out: &mut String, doc: &MfrDocument) {
 
 fn push_paragraphs(out: &mut String, paragraphs: &[Paragraph]) {
     let labels = compute_paragraph_labels(paragraphs);
+    // Each label aligns under the first character of its parent's text, computed from the
+    // actual parent label so 2-digit labels (`10.`, `(10)`) still line up (as in the layout).
+    let mut text_starts = [0usize; 7];
+    let mut cursor = 0;
+    for (d, nominal) in NOMINAL_LABELS.iter().enumerate() {
+        cursor += nominal.len() + LABEL_SEPARATOR.len();
+        text_starts[d] = cursor;
+    }
     for (p, lbl) in paragraphs.iter().zip(labels.iter()) {
         let text = p.text.trim();
-        let depth_idx = (p.depth as usize).min(DEPTH_INDENTS.len() - 1);
-        let indent = " ".repeat(DEPTH_INDENTS[depth_idx]);
+        let depth = usize::from(p.depth).min(6);
+        let label_col = if depth == 0 { 0 } else { text_starts[depth - 1] };
+        let indent = " ".repeat(label_col);
         let prefix = if lbl.text.is_empty() {
             indent
         } else {
-            format!("{indent}{}  ", lbl.text)
+            format!("{indent}{}{LABEL_SEPARATOR}", lbl.text)
         };
+        text_starts[depth] = prefix.chars().count();
 
         out.push('\n');
         if text.is_empty() {
@@ -469,12 +464,15 @@ fn wrap_signature_line(text: &str, max_width: usize) -> Vec<String> {
     wrap_hanging("", 2, text, max_width)
 }
 
-fn push_closing_elements(out: &mut String, doc: &MfrDocument) {
-    let mut emitted_after_sig = false;
+/// Attachments, `cc:` and `DISTRIBUTION:`: the first one on the 3rd line below the
+/// signature block (2nd line below the text when there is no signer), as in the layout.
+fn push_closing_elements(out: &mut String, doc: &MfrDocument, has_sig: bool) {
+    // With no signer the first closing element follows the text after one blank line.
+    let mut emitted_after_sig = !has_sig;
 
     // Attachments: 3rd line below signature block (2 blank lines)
     if !doc.attachments.is_empty() {
-        out.push_str("\n\n");
+        out.push_str(if emitted_after_sig { "\n" } else { "\n\n" });
         if doc.attachments.len() == 1 {
             out.push_str("Attachment:\n");
             let desc = format_attachment_description(&doc.attachments[0]);
@@ -548,19 +546,30 @@ fn push_closing_elements(out: &mut String, doc: &MfrDocument) {
     }
 }
 
-fn push_indorsement(out: &mut String, ind: &IndorsementBlock, date_format: DateFormat) {
-    // 3rd line below previous element (2 blank lines)
-    out.push_str("\n\n");
-
-    let ord = format_ordinal(ind.number);
-    let left = if ind.office_symbol.trim().is_empty() {
-        format!("{ord} Ind")
+fn push_indorsement(out: &mut String, doc: &MfrDocument, ind: &IndorsementBlock, separate_page: bool) {
+    let right = format_date(ind.date, doc.date_format);
+    if separate_page {
+        // AFH 33-337 p. 183: a new page (form feed) and the separate-page heading.
+        out.push_str("\u{c}\n");
+        for line in wrap_flush_left("", &separate_page_indorsement_line(doc, ind), LINE_WIDTH) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&left_right_line(ind.office_symbol.trim(), &right, LINE_WIDTH));
+        out.push('\n');
     } else {
-        format!("{ord} Ind, {}", ind.office_symbol.trim())
-    };
-    let right = format_date(ind.date, date_format);
-    out.push_str(&left_right_line(&left, &right, LINE_WIDTH));
-    out.push('\n');
+        // 2nd line below the previous element (1 blank line, AFH 33-337 p. 182).
+        out.push('\n');
+        let ord = format_ordinal(ind.number);
+        let left = if ind.office_symbol.trim().is_empty() {
+            format!("{ord} Ind")
+        } else {
+            format!("{ord} Ind, {}", ind.office_symbol.trim())
+        };
+        out.push_str(&left_right_line(&left, &right, LINE_WIDTH));
+        out.push('\n');
+    }
 
     let memo_for = ind.memorandum_for.trim();
     if !memo_for.is_empty() {
@@ -573,11 +582,17 @@ fn push_indorsement(out: &mut String, ind: &IndorsementBlock, date_format: DateF
     push_signature_blocks(out, None, ind.signature.as_ref());
 }
 
-fn push_afd(out: &mut String, doc: &MfrDocument) {
+/// AFD: 2nd line below the last closing element / indorsement (1 blank line), or 3rd line
+/// below the signature block when it directly follows the signature (as in the layout).
+fn push_afd(out: &mut String, doc: &MfrDocument, has_sig: bool) {
     if let Some(afd) = &doc.automated_file_designator {
         let trimmed = afd.trim();
         if !trimmed.is_empty() {
-            out.push_str("\n\n");
+            let prior = !doc.attachments.is_empty()
+                || !doc.courtesy_copies.is_empty()
+                || doc.distribution.iter().any(|d| !d.trim().is_empty())
+                || !doc.indorsements.is_empty();
+            out.push_str(if prior || !has_sig { "\n" } else { "\n\n" });
             out.push_str(trimmed);
             out.push('\n');
         }
@@ -594,17 +609,15 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
     out.push_str(&doc.formatted_date());
     out.push_str("\n\n");
 
-    if let Some((first, rest)) = doc.memorandum_for.split_first() {
+    let recipients = memorandum_for_recipients(doc);
+    if let Some((first, rest)) = recipients.split_first() {
         out.push_str("MEMORANDUM FOR  ");
-        out.push_str(first.trim());
+        out.push_str(first);
         out.push('\n');
         for addr in rest {
-            let trimmed = addr.trim();
-            if !trimmed.is_empty() {
-                out.push_str("                ");
-                out.push_str(trimmed);
-                out.push('\n');
-            }
+            out.push_str("                ");
+            out.push_str(addr);
+            out.push('\n');
         }
         if doc.kind == DocumentKind::InTurnMemo {
             let already_has_in_turn = doc
@@ -617,9 +630,11 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
         }
     }
 
+    // Aligned under the first addressee, as in the 78-column export.
     if let Some(attn) = &doc.attention {
         let trimmed = attn.trim();
         if !trimmed.is_empty() {
+            out.push_str("                ");
             out.push_str(&format_attention_line(trimmed));
             out.push('\n');
         }
@@ -775,48 +790,39 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
 fn render_clipboard_explanatory(doc: &MfrDocument) -> String {
     let mut out = String::new();
     let header = explanatory_header(doc);
-    let short_date = format_date(doc.date, DateFormat::MilitaryShort);
-    out.push_str(&format!("{header} — {short_date}\n"));
-
-    push_clipboard_paragraphs(&mut out, &doc.paragraphs);
-
-    if let Some(sig) = &doc.signature {
+    if header == "MEMO FOR RECORD" {
+        let short_date = format_date(doc.date, DateFormat::MilitaryShort);
+        out.push_str(&format!("{header} — {short_date}\n"));
+    } else {
+        // `MR ATTACHED` / `MR ON REVERSE` carry no date (p. 188).
+        out.push_str(header);
         out.push('\n');
-        if sig.electronic_signed_stamp {
-            out.push_str("//SIGNED//\n");
-        }
-        if !sig.name_line.trim().is_empty() {
-            out.push_str(sig.name_line.trim());
-            out.push('\n');
-        }
-        if !sig.title_or_office_line.trim().is_empty() {
-            out.push_str(sig.title_or_office_line.trim());
-            out.push('\n');
-        }
     }
 
+    push_clipboard_paragraphs(&mut out, &doc.paragraphs);
+    push_clipboard_note_signoff(&mut out, doc, None);
     out
 }
 
-fn render_clipboard_compact(doc: &MfrDocument) -> String {
-    let short_day_mon = doc.date.format("%-d %b").to_string();
-    let signoff = match &doc.signature {
-        Some(sig) => {
-            let last_name = extract_last_name(&sig.name_line);
-            let stamp = if sig.electronic_signed_stamp {
-                "//SIGNED// "
-            } else {
-                ""
-            };
-            if last_name.is_empty() {
-                format!("{stamp}{short_day_mon}")
-            } else {
-                format!("{stamp}{last_name}, {short_day_mon}")
-            }
+/// Note-MFR last-name sign-off directly below the text (AFH 33-337 p. 188).
+fn push_clipboard_note_signoff(out: &mut String, doc: &MfrDocument, date: Option<&str>) {
+    if let Some(sig) = &doc.signature {
+        if sig.electronic_signed_stamp {
+            out.push_str("//SIGNED//\n");
         }
-        None => short_day_mon,
-    };
+        let last_name = extract_last_name(&sig.name_line);
+        if !last_name.is_empty() {
+            out.push_str(&last_name);
+            out.push('\n');
+        }
+    }
+    if let Some(date) = date {
+        out.push_str(date);
+        out.push('\n');
+    }
+}
 
+fn render_clipboard_compact(doc: &MfrDocument) -> String {
     let body: Vec<&str> = doc
         .paragraphs
         .iter()
@@ -824,11 +830,14 @@ fn render_clipboard_compact(doc: &MfrDocument) -> String {
         .filter(|t| !t.is_empty())
         .collect();
 
-    if body.is_empty() {
-        format!("MR:  {signoff}\n")
+    let mut out = if body.is_empty() {
+        "MR:\n".to_string()
     } else {
-        format!("MR:  {}  ({signoff})\n", body.join("\n\n"))
-    }
+        format!("MR:  {}\n", body.join("\n\n"))
+    };
+    let short_day_mon = doc.date.format("%-d %b").to_string();
+    push_clipboard_note_signoff(&mut out, doc, Some(&short_day_mon));
+    out
 }
 
 fn push_clipboard_paragraphs(out: &mut String, paragraphs: &[Paragraph]) {

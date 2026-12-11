@@ -204,7 +204,7 @@ fn official_memorandum_p178_structure() {
     let doc = fixtures::official_memo();
     let t = plain(&doc);
     assert!(t.contains("MEMORANDUM FOR  79 FS/DO"), "two spaces after MEMORANDUM FOR\n{t}");
-    assert!(t.contains("ATTENTION: Maj Jones"));
+    assert!(t.contains("                ATTENTION:  MAJ JONES\n"), "uppercase, 2 spaces, under the address\n{t}");
     assert!(t.contains("FROM:  79 FS/CC"));
     assert!(t.contains("SUBJECT:  Fiscal Year 2027 Squadron Training Plan Submission"));
     assert!(t.contains("References:  (a) AFI 36-2201"));
@@ -336,7 +336,9 @@ fn compact_note_mfr_p188_is_inline_mr_with_last_name_and_short_date() {
     let doc = fixtures::compact_note_mfr();
     let t = plain(&doc);
     assert!(t.starts_with("MR:  Spoke with the vendor"), "{t}");
-    assert!(t.contains("(BLUE, 19 Feb)"), "{t}");
+    // Last name, then `DD Mmm`, directly below the text at 4.5" (column 42).
+    let pad = " ".repeat(42);
+    assert!(t.ends_with(&format!("required.\n{pad}BLUE\n{pad}19 Feb\n")), "{t}");
     assert!(!t.contains("SUBJECT:"));
     assert!(!t.contains("MEMORANDUM FOR"));
     assert!(markdown(&doc).contains("MR:"));

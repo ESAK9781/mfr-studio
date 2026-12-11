@@ -631,18 +631,23 @@ fn explanatory_note_mfr_header_short_date_and_last_name_signoff() {
     let body = first(&r, ElementKind::ParagraphText);
     assert!(approx(body.y_pt, header.y_pt + 2.0 * lh));
 
-    // Last-name sign-off only, at 4.5", with a one-line signing space.
+    // Last-name sign-off only, at 4.5", on the line immediately below the text (p. 188).
     assert_eq!(texts(&r, ElementKind::SignatureBlock), vec!["BLUE"]);
     let name = first(&r, ElementKind::SignatureBlock);
     assert!(approx(name.x_pt, SIGNATURE_X_PT));
     let last_text = elements(&r, ElementKind::ParagraphText).last().unwrap().1.y_pt;
-    assert!(approx(name.y_pt, last_text + 2.0 * lh));
+    assert!(approx(name.y_pt, last_text + lh));
     assert_eq!(r.signatures.len(), 1);
-    assert!(approx(r.signatures[0].y_pt, name.y_pt - lh));
+    assert!(approx(r.signatures[0].y_pt, name.y_pt));
+    assert!(r.signatures[0].height_pt > 0.0);
 
-    // `MR ATTACHED` / `MR ON REVERSE` replace the header text.
+    // `MR ATTACHED` / `MR ON REVERSE` replace the header text and carry no date.
     doc.memorandum_for = vec!["MR ON REVERSE".into()];
-    assert_eq!(first(&layout_document(&doc), ElementKind::MemorandumFor).text, "MR ON REVERSE");
+    let r = layout_document(&doc);
+    assert_eq!(first(&r, ElementKind::MemorandumFor).text, "MR ON REVERSE");
+    assert!(elements(&r, ElementKind::Date).is_empty());
+    doc.memorandum_for = vec!["mr attached".into()];
+    assert!(elements(&layout_document(&doc), ElementKind::Date).is_empty());
 }
 
 #[test]
@@ -825,4 +830,321 @@ fn indorsement_signature_never_alone_on_continuation_page() {
             assert!(text_lines >= 2, "n={n}: indorsement signature alone on page {page}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// AFH 33-337 compliance-fix regressions
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn continuation_pages_reset_to_one_inch_margins() {
+    // A short body (widened 1.25" page-1 margins) followed by a long distribution list that
+    // spills onto page 2.
+    let mut doc = doc_with(vec![Paragraph::new(0, text_of_lines(12))]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.auto_fit_font = false;
+    doc.show_page_numbers_on_two_page = true;
+    doc.courtesy_copies = (0..30)
+        .map(|i| mfr_core::CourtesyCopyItem {
+            id: Paragraph::new(0, "").id,
+            recipient: format!("{i} FW/CC"),
+            note: None,
+        })
+        .collect();
+    let r = layout_document(&doc);
+    assert_eq!(r.metrics.margins.left_pt, 1.25 * INCH_PT);
+    assert!(r.pages.len() >= 2);
+    let page1_cc: Vec<_> = elements(&r, ElementKind::CourtesyCopies)
+        .into_iter()
+        .filter(|(p, _)| *p == 0)
+        .collect();
+    let page2_cc: Vec<_> = elements(&r, ElementKind::CourtesyCopies)
+        .into_iter()
+        .filter(|(p, _)| *p == 1)
+        .collect();
+    assert!(!page2_cc.is_empty());
+    for (_, e) in &page1_cc {
+        assert!(approx(e.x_pt, 1.25 * INCH_PT));
+    }
+    for (_, e) in &page2_cc {
+        assert!(approx(e.x_pt, INCH_PT), "continuation page uses 1\" left margin");
+    }
+    let num = first(&r, ElementKind::PageNumber);
+    assert!(approx(num.x_pt + num.width_pt, 7.5 * INCH_PT));
+
+    // A paragraph split across pages moves its page-2 lines to the 1" margin too.
+    let mut doc = doc_with(vec![
+        Paragraph::new(0, text_of_lines(3)),
+        Paragraph::new(0, text_of_lines(14)),
+    ]);
+    doc.auto_fit_font = false;
+    doc.letterhead.mode = LetterheadMode::PlainBond;
+    doc.subject = "Margin Test".into();
+    let r = layout_document(&doc);
+    assert_eq!(r.metrics.margins.left_pt, 1.25 * INCH_PT);
+    for page in &r.pages[1..] {
+        for e in &page.elements {
+            if e.kind == ElementKind::ParagraphText {
+                assert!(e.x_pt >= INCH_PT - EPS && e.x_pt + e.width_pt <= 7.5 * INCH_PT + EPS);
+            }
+        }
+    }
+}
+
+#[test]
+fn notal_is_not_duplicated_in_references() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.references = vec![mfr_core::ReferenceItem {
+        id: Paragraph::new(0, "").id,
+        citation: "AFI 33-360, 1 Dec 15 (notal)".into(),
+        notal: true,
+    }];
+    let refs = texts(&layout_document(&doc), ElementKind::References).concat();
+    assert_eq!(refs.to_ascii_uppercase().matches("(NOTAL)").count(), 1, "{refs}");
+    doc.references[0].citation = "AFI 33-360, 1 Dec 15".into();
+    let refs = texts(&layout_document(&doc), ElementKind::References).concat();
+    assert!(refs.ends_with("AFI 33-360, 1 Dec 15 (NOTAL)"), "{refs}");
+}
+
+#[test]
+fn authority_line_is_rendered_uppercase() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.authority_line = Some("for the Commander".into());
+    let r = layout_document(&doc);
+    assert_eq!(texts(&r, ElementKind::AuthorityLine), vec!["FOR THE COMMANDER"]);
+    doc.signature = None;
+    let r = layout_document(&doc);
+    assert_eq!(texts(&r, ElementKind::AuthorityLine), vec!["FOR THE COMMANDER"]);
+}
+
+#[test]
+fn distribution_overflow_moves_list_to_separate_page() {
+    let mut saw_overflow = false;
+    for n in 20..70 {
+        let paras: Vec<Paragraph> = (0..n).map(|_| Paragraph::new(0, text_of_lines(2))).collect();
+        let mut doc = doc_with(paras);
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_fit_font = false;
+        doc.distribution = (0..12).map(|i| format!("{i} FW/CC")).collect();
+        let r = layout_document(&doc);
+        let dist = elements(&r, ElementKind::Distribution);
+        if !r.distribution_on_separate_page {
+            assert!(dist.iter().all(|(p, _)| *p == dist[0].0), "n={n}: never split");
+            continue;
+        }
+        saw_overflow = true;
+        let (sig_page, _) = elements(&r, ElementKind::SignatureBlock)[0];
+        assert_eq!(dist[0].0, sig_page);
+        assert_eq!(dist[0].1.text, "DISTRIBUTION (listed on next page)");
+        let last = r.pages.len() - 1;
+        let listed: Vec<_> = dist.iter().filter(|(p, _)| *p == last).collect();
+        assert_eq!(listed[0].1.text, "DISTRIBUTION:");
+        assert_eq!(listed.len(), 13);
+        assert!(dist.iter().all(|(p, _)| *p == sig_page || *p == last));
+    }
+    assert!(saw_overflow, "expected a distribution overflow case");
+}
+
+#[test]
+fn overflow_attachment_list_precedes_indorsements() {
+    let mut saw = false;
+    for n in 20..70 {
+        let paras: Vec<Paragraph> = (0..n).map(|_| Paragraph::new(0, text_of_lines(2))).collect();
+        let mut doc = doc_with(paras);
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.auto_fit_font = false;
+        doc.attachments = (0..8).map(|i| attachment(&format!("Item {i}"))).collect();
+        doc.add_indorsement("20 OG/CC", "20 FW/CC").paragraphs[0].text = "Concur.".into();
+        let r = layout_document(&doc);
+        if !r.attachments_on_separate_page {
+            continue;
+        }
+        saw = true;
+        let list_page = elements(&r, ElementKind::Attachments)
+            .into_iter()
+            .find(|(_, e)| e.text == "8 Attachments:")
+            .unwrap()
+            .0;
+        let ind_page = elements(&r, ElementKind::MemorandumFor)
+            .into_iter()
+            .find(|(_, e)| e.text.starts_with("1st Ind"))
+            .unwrap()
+            .0;
+        assert!(list_page < ind_page, "n={n}: list page {list_page} vs indorsement {ind_page}");
+        // The indorsement then starts on its own page with the p. 183 heading.
+        assert_eq!(r.separate_page_indorsements, vec![0]);
+    }
+    assert!(saw, "expected an attachments overflow case");
+}
+
+#[test]
+fn separate_page_indorsement_uses_page_183_heading() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Original."), Paragraph::new(0, "Two.")]);
+    doc.kind = DocumentKind::IndorsementMemo;
+    doc.date_format = DateFormat::MilitaryShort;
+    doc.date = chrono::NaiveDate::from_ymd_opt(2014, 2, 6).unwrap();
+    doc.subject = "Recommendation for Promotion".into();
+    doc.from = Some(OriginAddress {
+        org_symbol: "32 AW/CC".into(),
+        street_address: None,
+        city_state_zip: None,
+    });
+    doc.auto_fit_font = false;
+    // Pad the basic memo until the indorsement is pushed onto a new page.
+    let mut found = false;
+    for n in 0..60 {
+        doc.paragraphs.push(Paragraph::new(0, "Filler line."));
+        let mut d = doc.clone();
+        d.indorsements.clear();
+        let ind = d.add_indorsement("32 AW/CC", "HQ AFPC/DP");
+        ind.date = chrono::NaiveDate::from_ymd_opt(2014, 2, 10).unwrap();
+        ind.paragraphs[0].text = "Recommend approval.".into();
+        ind.signature = Some(signature("PAT Q. MORGAN, Colonel, USAF"));
+        let r = layout_document(&d);
+        let memo = elements(&r, ElementKind::MemorandumFor);
+        if r.separate_page_indorsements.is_empty() {
+            assert!(memo.iter().any(|(_, e)| e.text == "1st Ind, 32 AW/CC"), "n={n}");
+            continue;
+        }
+        found = true;
+        let head = memo
+            .iter()
+            .position(|(_, e)| e.text.starts_with("1st Ind to"))
+            .unwrap_or_else(|| panic!("n={n}: {memo:?}"));
+        let (page, line1) = memo[head];
+        assert!(page > 0);
+        assert_eq!(line1.text, "1st Ind to 32 AW/CC, 6 Feb 14, Recommendation for Promotion");
+        let (_, office) = memo[head + 1];
+        assert_eq!(office.text, "32 AW/CC");
+        let lh = r.line_height_pt;
+        assert!(approx(office.y_pt, line1.y_pt + 2.0 * lh));
+        let ind_date = elements(&r, ElementKind::Date)
+            .into_iter()
+            .find(|(p, e)| *p == page && e.text == "10 Feb 14")
+            .unwrap()
+            .1;
+        assert!(approx(ind_date.y_pt, office.y_pt));
+        assert_eq!(ind_date.align, TextAlign::Right);
+        let (_, memo_for) = memo[head + 2];
+        assert_eq!(memo_for.text, "MEMORANDUM FOR  ");
+        assert!(approx(memo_for.y_pt, office.y_pt + 2.0 * lh));
+        assert!(!memo.iter().any(|(_, e)| e.text == "1st Ind, 32 AW/CC"));
+        break;
+    }
+    assert!(found, "expected the indorsement to start on a separate page");
+}
+
+#[test]
+fn attention_line_is_uppercase_with_two_spaces() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.memorandum_for = vec!["20 OG/CC".into()];
+    doc.attention = Some("Maj Jones".into());
+    let r = layout_document(&doc);
+    let att = first(&r, ElementKind::Attention);
+    assert_eq!(att.text, "ATTENTION:  MAJ JONES");
+    let addr = &elements(&r, ElementKind::MemorandumFor)[1].1;
+    assert!(approx(att.x_pt, addr.x_pt));
+    doc.attention = Some("attn: capt doe".into());
+    assert_eq!(first(&layout_document(&doc), ElementKind::Attention).text, "ATTN:  CAPT DOE");
+}
+
+#[test]
+fn long_name_line_moves_signature_block_left() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.auto_margins = false;
+    doc.authority_line = Some("FOR THE COMMANDER".into());
+    let long = "BARTHOLOMEW Q. WESTHALLER-MONTGOMERY III, Lieutenant General, USAF";
+    doc.signature.as_mut().unwrap().name_line = long.into();
+    let r = layout_document(&doc);
+    let rows = elements(&r, ElementKind::SignatureBlock);
+    let name = rows[0].1;
+    assert_eq!(name.text, long, "name line is not wrapped");
+    assert!(name.x_pt < SIGNATURE_X_PT);
+    assert!(approx(name.x_pt + name.width_pt, LETTER_WIDTH_PT - INCH_PT));
+    assert!(approx(rows[1].1.x_pt, name.x_pt), "block stays aligned");
+    assert!(approx(first(&r, ElementKind::AuthorityLine).x_pt, name.x_pt));
+    assert!(approx(r.signatures[0].x_pt, name.x_pt));
+}
+
+#[test]
+fn memorandum_for_caps_columns_at_three() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.memorandum_for = vec!["1 FW/CC  2 FW/CC  3 FW/CC  4 FW/CC  5 FW/CC".into()];
+    let r = layout_document(&doc);
+    let memo = elements(&r, ElementKind::MemorandumFor);
+    assert_eq!(memo.len(), 6, "label + 5 symbols");
+    let y0 = memo[1].1.y_pt;
+    assert_eq!(memo[1..].iter().filter(|(_, e)| approx(e.y_pt, y0)).count(), 3);
+    let row2: Vec<_> = memo[1..].iter().filter(|(_, e)| !approx(e.y_pt, y0)).collect();
+    assert_eq!(row2.len(), 2);
+    assert!(approx(row2[0].1.x_pt, memo[1].1.x_pt));
+    assert!(approx(row2[1].1.x_pt, memo[2].1.x_pt));
+}
+
+#[test]
+fn continuation_page_keeps_two_text_lines_without_signature() {
+    for n in 20..80 {
+        let paras: Vec<Paragraph> = (0..n).map(|_| Paragraph::new(0, "Short line.")).collect();
+        let mut doc = doc_with(paras.clone());
+        doc.signature = None;
+        doc.distribution = vec!["20 OG/CC".into()];
+        let r = layout_document(&doc);
+        for page in &r.pages[1..] {
+            let text = page
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .count();
+            let closing = page.elements.iter().any(|e| e.kind == ElementKind::Distribution);
+            if closing {
+                assert!(text >= 2, "n={n}: closing on page {} with {text} text lines", page.index);
+            }
+        }
+
+        // No closing elements either: a 1-line last paragraph never stands alone.
+        let mut doc = doc_with(paras);
+        doc.signature = None;
+        let r = layout_document(&doc);
+        if let Some(last) = r.pages.last().filter(|p| p.index > 0) {
+            let text = last
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .count();
+            assert!(text >= 2, "n={n}: last page has {text} text lines");
+        }
+    }
+}
+
+#[test]
+fn compact_note_name_sits_immediately_below_text() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Called the vendor; delivery confirmed.")]);
+    doc.kind = DocumentKind::MfrCompactNote;
+    doc.signature = Some(signature("BESTIN D. BLUE"));
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let text = elements(&r, ElementKind::ParagraphText).last().unwrap().1.y_pt;
+    let name = first(&r, ElementKind::SignatureBlock);
+    assert!(approx(name.y_pt, text + lh));
+    assert!(approx(first(&r, ElementKind::Date).y_pt, name.y_pt + lh));
+}
+
+#[test]
+fn closing_elements_without_signer_start_two_lines_below_text() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.signature = None;
+    doc.attachments = vec![attachment("Roster")];
+    doc.distribution = vec!["20 OG/CC".into()];
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let text = first(&r, ElementKind::ParagraphText).y_pt;
+    let atch = first(&r, ElementKind::Attachments);
+    assert!(approx(atch.y_pt, text + 2.0 * lh));
+    doc.attachments.clear();
+    let r = layout_document(&doc);
+    assert!(approx(first(&r, ElementKind::Distribution).y_pt, text + 2.0 * lh));
 }

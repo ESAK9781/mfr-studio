@@ -1,4 +1,4 @@
-//! Heading rules: `TNQ-HDR-001` .. `TNQ-HDR-006`.
+//! Heading rules: `TNQ-HDR-001` .. `TNQ-HDR-008`.
 
 use mfr_core::{DateFormat, DocumentKind, MfrDocument, to_title_case};
 
@@ -119,6 +119,56 @@ pub(crate) fn check(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     }
 
     check_hq(doc, out);
+    check_uppercase_addressees(doc, out);
+
+    // TNQ-HDR-008: FROM: is required on Official / IN TURN / Indorsement memorandums.
+    let has_from = doc
+        .from
+        .as_ref()
+        .is_some_and(|f| !f.org_symbol.trim().is_empty());
+    if !doc.kind.omits_from_line() && !has_from {
+        out.push(Diagnostic::new(
+            "TNQ-HDR-008",
+            Severity::Warning,
+            "Official memorandums require a FROM: element (the originator's ORG/SYMBOL).",
+            "AFH 33-337, p. 166",
+            DiagnosticTarget::Header("FROM"),
+            None,
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TNQ-HDR-007: MEMORANDUM FOR / ATTENTION: in uppercase
+// ---------------------------------------------------------------------------
+
+fn has_lowercase(text: &str) -> bool {
+    text.chars().any(char::is_lowercase)
+}
+
+fn check_uppercase_addressees(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
+    let mut flag = |what: &str, target: &'static str| {
+        out.push(Diagnostic::new(
+            "TNQ-HDR-007",
+            Severity::Warning,
+            format!("{what} must be typed in uppercase."),
+            "AFH 33-337, pp. 164-166",
+            DiagnosticTarget::Header(target),
+            None,
+        ));
+    };
+    // The compact note has no address line at all.
+    if doc.kind != DocumentKind::MfrCompactNote
+        && doc.memorandum_for.iter().any(|r| has_lowercase(r))
+    {
+        flag("MEMORANDUM FOR addressees", "MEMORANDUM FOR");
+    }
+    if doc.attention.as_deref().is_some_and(has_lowercase) {
+        flag("The ATTENTION: line", "ATTENTION");
+    }
+    if doc.indorsements.iter().any(|i| has_lowercase(&i.memorandum_for)) {
+        flag("Indorsement MEMORANDUM FOR addressees", "Indorsement");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +198,18 @@ fn check_dates(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     for a in &doc.attachments {
         if rewrite_dates(&a.description, short).is_some() {
             flag(DiagnosticTarget::Attachment(a.id));
+        }
+    }
+    if doc
+        .references
+        .iter()
+        .any(|r| rewrite_dates(&r.citation, short).is_some())
+    {
+        flag(DiagnosticTarget::Header("References"));
+    }
+    for p in doc.indorsements.iter().flat_map(|i| &i.paragraphs) {
+        if rewrite_dates(&p.text, short).is_some() {
+            flag(DiagnosticTarget::Paragraph(p.id));
         }
     }
 }
@@ -304,27 +366,58 @@ pub(crate) fn normalize_city_state_zip(input: &str) -> String {
 // TNQ-HDR-006: HQ with MAJCOM/CC or /CV
 // ---------------------------------------------------------------------------
 
-/// If `symbol` is `HQ <MAJCOM>/CC|CV`, returns it without the leading `HQ`.
-pub(crate) fn strip_hq(symbol: &str) -> Option<String> {
-    let t = symbol.trim_start();
-    if !t.get(..2)?.eq_ignore_ascii_case("hq") {
-        return None;
-    }
-    let after = &t[2..];
-    if !after.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let after = after.trim_start();
-    let (org, office) = after.split_once('/')?;
-    if !MAJCOMS.contains(&org.trim().to_ascii_uppercase().as_str()) {
-        return None;
+/// `true` when `rest` starts with a `<MAJCOM>/CC` or `<MAJCOM>/CV` office symbol.
+fn is_majcom_command_office(rest: &str) -> bool {
+    let token = rest.split(char::is_whitespace).next().unwrap_or("");
+    let Some((org, office)) = token.split_once('/') else {
+        return false;
+    };
+    if !MAJCOMS.contains(&org.to_ascii_uppercase().as_str()) {
+        return false;
     }
     let office_tok = office
         .split(|c: char| !c.is_ascii_alphanumeric())
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
-    matches!(office_tok.as_str(), "CC" | "CV").then(|| after.to_string())
+    matches!(office_tok.as_str(), "CC" | "CV")
+}
+
+/// Removes every `HQ` / `Headquarters` that precedes a MAJCOM Commander or Vice Commander
+/// office symbol (`HQ ACC/CC` -> `ACC/CC`), anywhere in `text` (so multi-column
+/// `MEMORANDUM FOR` lines are covered). Returns `None` when there is nothing to strip.
+pub(crate) fn strip_hq(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut i = 0;
+    'scan: while i < text.len() {
+        let word_start = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '(');
+        if word_start {
+            for prefix in ["headquarters", "hq"] {
+                if !lower[i..].starts_with(prefix) {
+                    continue;
+                }
+                let after = &text[i + prefix.len()..];
+                if !after.starts_with(char::is_whitespace) {
+                    continue;
+                }
+                let rest = after.trim_start();
+                if is_majcom_command_office(rest) {
+                    i = text.len() - rest.len();
+                    changed = true;
+                    continue 'scan;
+                }
+            }
+        }
+        let c = text[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    changed.then_some(out)
 }
 
 fn check_hq(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
@@ -333,8 +426,11 @@ fn check_hq(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
             out.push(Diagnostic::new(
                 "TNQ-HDR-006",
                 Severity::Warning,
-                format!("Do not use HQ with MAJCOM Commander/Vice Commander offices: use \"{fixed}\"."),
-                "AFH 33-337, p. 166",
+                format!(
+                    "Do not use HQ (or Headquarters) with MAJCOM Commander/Vice Commander offices: use \"{}\".",
+                    fixed.trim()
+                ),
+                "AFH 33-337, p. 165",
                 target,
                 Some(FixAction::StripHq),
             ));
@@ -343,11 +439,27 @@ fn check_hq(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     for r in &doc.memorandum_for {
         flag(r, DiagnosticTarget::Header("MEMORANDUM FOR"));
     }
+    if let Some(att) = &doc.attention {
+        flag(att, DiagnosticTarget::Header("ATTENTION"));
+    }
     if let Some(from) = &doc.from {
         flag(&from.org_symbol, DiagnosticTarget::Header("FROM"));
     }
     for sig in [&doc.signature, &doc.dual_signature_left].into_iter().flatten() {
         flag(&sig.title_or_office_line, DiagnosticTarget::Signature);
+    }
+    for cc in &doc.courtesy_copies {
+        flag(&cc.recipient, DiagnosticTarget::Header("cc"));
+    }
+    for d in &doc.distribution {
+        flag(d, DiagnosticTarget::Header("DISTRIBUTION"));
+    }
+    for ind in &doc.indorsements {
+        flag(&ind.office_symbol, DiagnosticTarget::Header("Indorsement"));
+        flag(&ind.memorandum_for, DiagnosticTarget::Header("Indorsement"));
+        if let Some(sig) = &ind.signature {
+            flag(&sig.title_or_office_line, DiagnosticTarget::Signature);
+        }
     }
 }
 
@@ -545,5 +657,84 @@ mod tests {
         assert!(strip_hq("HQACC/CC").is_none());
         assert!(strip_hq("ACC/CC").is_none());
         assert_eq!(strip_hq("hq acc/cc (GEN SMITH)").unwrap(), "acc/cc (GEN SMITH)");
+    }
+
+    // ---- AFH 33-337 compliance-fix regressions ------------------------------------
+
+    #[test]
+    fn hdr_006_cites_page_165_and_covers_every_address_field() {
+        let mut doc = official();
+        doc.memorandum_for = vec!["HQ ACC/CC  Headquarters AMC/CV  20 FW/CC".into()];
+        doc.courtesy_copies = vec![mfr_core::CourtesyCopyItem {
+            id: Uuid::new_v4(),
+            recipient: "Headquarters PACAF/CC".into(),
+            note: None,
+        }];
+        doc.distribution = vec!["HQ AFMC/CV".into()];
+        let ind = doc.add_indorsement("HQ ACC/CC", "HQ AETC/CV");
+        ind.paragraphs[0].text = "Concur; contact DSN 555-1234.".into();
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        let hits: Vec<_> = d.iter().filter(|d| d.rule_id == "TNQ-HDR-006").collect();
+        assert_eq!(hits.len(), 5, "{hits:?}");
+        assert!(hits.iter().all(|d| d.reference == "AFH 33-337, p. 165"));
+
+        crate::apply_fix(&mut doc, &FixAction::StripHq);
+        assert_eq!(doc.memorandum_for, vec!["ACC/CC  AMC/CV  20 FW/CC"]);
+        assert_eq!(doc.courtesy_copies[0].recipient, "PACAF/CC");
+        assert_eq!(doc.distribution, vec!["AFMC/CV"]);
+        assert_eq!(doc.indorsements[0].office_symbol, "ACC/CC");
+        assert_eq!(doc.indorsements[0].memorandum_for, "AETC/CV");
+        assert!(!ids(&doc).contains(&"TNQ-HDR-006"));
+    }
+
+    #[test]
+    fn hdr_003_covers_references_and_indorsements() {
+        let mut doc = official();
+        doc.references = vec![mfr_core::ReferenceItem {
+            id: Uuid::new_v4(),
+            citation: "AFI 33-360, 1 Dec 2015, Publications".into(),
+            notal: false,
+        }];
+        doc.add_indorsement("20 OG/CC", "20 FW/CC").paragraphs[0].text =
+            "Approved on 3 Mar 2026; contact DSN 555-1234.".into();
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        assert_eq!(d.iter().filter(|d| d.rule_id == "TNQ-HDR-003").count(), 2);
+        crate::apply_fix(&mut doc, &FixAction::NormalizeDates);
+        assert_eq!(doc.references[0].citation, "AFI 33-360, 1 December 2015, Publications");
+        assert_eq!(
+            doc.indorsements[0].paragraphs[0].text,
+            "Approved on 3 March 2026; contact DSN 555-1234."
+        );
+        assert!(!ids(&doc).contains(&"TNQ-HDR-003"));
+    }
+
+    #[test]
+    fn hdr_007_memorandum_for_and_attention_uppercase() {
+        let mut doc = official();
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        assert!(!ids(&doc).contains(&"TNQ-HDR-007"));
+        doc.attention = Some("Maj Jones".into());
+        assert!(ids(&doc).contains(&"TNQ-HDR-007"));
+        doc.attention = Some("ATTENTION:  MAJ JONES".into());
+        assert!(!ids(&doc).contains(&"TNQ-HDR-007"));
+        doc.memorandum_for = vec!["20 og/cc".into()];
+        assert!(ids(&doc).contains(&"TNQ-HDR-007"));
+    }
+
+    #[test]
+    fn hdr_008_from_required_on_official_memos() {
+        let mut doc = official();
+        assert!(!ids(&doc).contains(&"TNQ-HDR-008"));
+        doc.from = None;
+        for kind in [
+            DocumentKind::OfficialMemo,
+            DocumentKind::InTurnMemo,
+            DocumentKind::IndorsementMemo,
+        ] {
+            doc.kind = kind;
+            assert!(ids(&doc).contains(&"TNQ-HDR-008"), "{kind:?}");
+        }
+        doc.kind = DocumentKind::MfrSeparatePage;
+        assert!(!ids(&doc).contains(&"TNQ-HDR-008"));
     }
 }

@@ -419,7 +419,7 @@ impl PersonRecord {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    format!("{}, {custom}, {}", self.uppercase_full_name(), self.branch.as_str())
+                    format!("{}, {custom}, {service}", self.uppercase_full_name())
                 } else {
                     match self.rank {
                         // An ungraded civilian has no grade to show: `JANE A. DOE, DAF`.
@@ -616,6 +616,13 @@ mod tests {
         assert_eq!(p.rank_signature_display(), "NH-03");
         assert_eq!(p.display_rank_and_name(), "NH-03 Alex S. Rivera");
         let sig = p.to_signature_block(DocumentKind::OfficialMemo);
-        assert_eq!(sig.name_line, "ALEX S. RIVERA, NH-03, USAF");
+        // AFH 33-337 p. 170: Air Force civilians sign with `DAF`, even with a custom grade.
+        assert_eq!(sig.name_line, "ALEX S. RIVERA, NH-03, DAF");
+
+        // A military member with a custom rank keeps their own service.
+        let mut m = person_with_rank("Sam", "Lee", Rank::Capt);
+        m.custom_rank = Some("Capt (sel)".into());
+        let sig = m.to_signature_block(DocumentKind::OfficialMemo);
+        assert_eq!(sig.name_line, "SAM S. LEE, Capt (sel), USAF");
     }
 }

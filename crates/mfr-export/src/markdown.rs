@@ -10,6 +10,7 @@ use crate::{
     ExportFormat, Exporter, Result, explanatory_header, extract_last_name,
     format_attachment_description, format_attention_line, format_ordinal,
     format_reference_citation, format_subject_with_suspense, index_to_alpha,
+    memorandum_for_recipients,
 };
 
 /// Clean structured Markdown exporter supporting all 6 [`DocumentKind`] variants,
@@ -108,15 +109,9 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     // Metadata block
     out.push_str(&format!("- **Date:** {}\n", doc.formatted_date()));
 
-    // MEMORANDUM FOR (+ IN TURN)
-    let recipients: Vec<&str> = doc
-        .memorandum_for
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !recipients.is_empty() {
+    // MEMORANDUM FOR (+ IN TURN); `RECORD` when no recipient is given, as in the layout.
+    let recipients = memorandum_for_recipients(doc);
+    {
         let needs_in_turn = doc.kind == DocumentKind::InTurnMemo
             && !recipients
                 .last()

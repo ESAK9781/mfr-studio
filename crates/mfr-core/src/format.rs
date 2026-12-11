@@ -22,6 +22,20 @@ pub fn format_date(date: NaiveDate, fmt: DateFormat) -> String {
     }
 }
 
+/// Canonical `ATTENTION:` / `ATTN:` / `THROUGH:` line (AFH 33-337 pp. 166, 182): the element
+/// label in uppercase, exactly 2 spaces after the colon, and the addressee in uppercase
+/// (`ATTENTION:  MAJ JONES`). A bare value gets the `ATTENTION:` label.
+pub fn format_attention_line(attn: &str) -> String {
+    let trimmed = attn.trim();
+    let upper = trimmed.to_uppercase();
+    for label in ["ATTENTION:", "ATTN:", "THROUGH:"] {
+        if let Some(rest) = upper.strip_prefix(label) {
+            return format!("{label}  {}", rest.trim());
+        }
+    }
+    format!("ATTENTION:  {upper}")
+}
+
 /// Small words left lowercase in Title Case unless first or last word (AFH 33-337 p. 167).
 const MINOR_WORDS: &[&str] = &[
     "a", "an", "the", "and", "but", "for", "nor", "or", "so", "yet", "as", "at", "by", "in", "of",
@@ -48,6 +62,12 @@ pub fn to_title_case(input: &str) -> String {
         .map(|(idx, word)| {
             let force = idx == 0 || idx + 1 == len || force_next || word.starts_with('(');
             force_next = word.ends_with(':');
+            // AFH 33-337 p. 167: the suspense tag is always uppercase (`(SUSPENSE: ...)`,
+            // `(SUSP: ...)`), whatever case the writer typed.
+            let core = word.trim_start_matches(|c: char| !c.is_alphabetic());
+            if core.eq_ignore_ascii_case("suspense:") || core.eq_ignore_ascii_case("susp:") {
+                return word.to_uppercase();
+            }
             word.split('-')
                 .enumerate()
                 .map(|(i, seg)| title_case_segment(seg, force && i == 0))
@@ -226,9 +246,25 @@ mod tests {
         assert_eq!(to_title_case("self-inspection results"), "Self-Inspection Results");
         assert_eq!(
             to_title_case("training due (suspense: 1 june 2026)"),
-            "Training Due (Suspense: 1 June 2026)"
+            "Training Due (SUSPENSE: 1 June 2026)"
+        );
+        assert_eq!(
+            to_title_case("report due (susp: 1 june 2026)"),
+            "Report Due (SUSP: 1 June 2026)"
+        );
+        assert_eq!(
+            to_title_case("Report Due (Suspense: 1 June 2026)"),
+            "Report Due (SUSPENSE: 1 June 2026)"
         );
         assert_eq!(to_title_case("plan for the 2d quarter"), "Plan for the 2d Quarter");
+    }
+
+    #[test]
+    fn attention_line_is_uppercase_with_two_spaces() {
+        assert_eq!(format_attention_line("Maj Jones"), "ATTENTION:  MAJ JONES");
+        assert_eq!(format_attention_line("attn: Maj Jones"), "ATTN:  MAJ JONES");
+        assert_eq!(format_attention_line("THROUGH:20 FW/CC"), "THROUGH:  20 FW/CC");
+        assert_eq!(format_attention_line("  Attention:   capt doe "), "ATTENTION:  CAPT DOE");
     }
 
     #[test]

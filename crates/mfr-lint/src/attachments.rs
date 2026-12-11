@@ -126,6 +126,8 @@ fn check_references(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
 
     let mut cited = vec![false; count];
     let mut any_bare = false;
+    // Attachment numbers in the order they are first mentioned.
+    let mut first_mentions: Vec<usize> = Vec::new();
 
     for p in body {
         let m = scan_mentions(&p.text);
@@ -133,7 +135,12 @@ fn check_references(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
         let mut dangling = m.bare && count == 0;
         for &n in &m.numbers {
             match n.checked_sub(1).and_then(|i| cited.get_mut(i)) {
-                Some(slot) => *slot = true,
+                Some(slot) => {
+                    if !*slot {
+                        first_mentions.push(n);
+                    }
+                    *slot = true;
+                }
                 None => dangling = true,
             }
         }
@@ -147,6 +154,25 @@ fn check_references(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
                 None,
             ));
         }
+    }
+
+    // Attachments are numbered in the order they are first mentioned in the text.
+    if first_mentions.windows(2).any(|w| w[0] > w[1]) {
+        out.push(Diagnostic::new(
+            "TNQ-ATCH-002",
+            Severity::Warning,
+            format!(
+                "List attachments in the order they are mentioned in the text (mentioned as {}).",
+                first_mentions
+                    .iter()
+                    .map(|n| format!("Atch {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "AFH 33-337, p. 171",
+            DiagnosticTarget::Document,
+            None,
+        ));
     }
 
     // A numberless mention ("see the attachment") cannot be tied to one item, so it covers all.
@@ -287,5 +313,17 @@ mod tests {
         let m = scan_mentions("Attachment 1 and the attachment");
         assert!(m.bare);
         assert_eq!(m.numbers, vec![1]);
+    }
+
+    #[test]
+    fn atch_002_flags_attachments_out_of_order_of_mention() {
+        let d = doc(&["See Atch 2 first.", "Then Attachment 1."], &["One", "Two"]);
+        let hits = diags(&d, "TNQ-ATCH-002");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target, DiagnosticTarget::Document);
+        assert!(hits[0].message.contains("order"));
+
+        let d = doc(&["See Atch 1.", "Then Attachments 2 and 1 again."], &["One", "Two"]);
+        assert!(diags(&d, "TNQ-ATCH-002").is_empty());
     }
 }

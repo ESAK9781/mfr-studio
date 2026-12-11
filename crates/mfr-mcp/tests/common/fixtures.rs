@@ -106,7 +106,7 @@ pub fn official_memo() -> MfrDocument {
         date(2026, 10, 15),
     );
     doc.memorandum_for = vec!["79 FS/DO".into()];
-    doc.attention = Some("Maj Jones".into());
+    doc.attention = Some("MAJ JONES".into());
     doc.from = Some(origin("79 FS/CC"));
     doc.references = vec![
         reference("AFI 36-2201, Air Force Training Program, 15 September 2010"),

@@ -738,7 +738,7 @@ mod tests {
         assert!(page1.contains("(20 FW/CC) Tj"));
         assert!(page1.contains("(524 Stuart St) Tj"));
         assert!(page1.contains("(Shaw AFB SC  29152-5000) Tj"));
-        assert!(page1.contains("(ATTENTION:  Maj Thomas Moore) Tj"));
+        assert!(page1.contains("(ATTENTION:  MAJ THOMAS MOORE) Tj"));
         assert!(page1.contains("(References:  ) Tj"));
 
         let page_num_pdf_y = LETTER_HEIGHT_PT

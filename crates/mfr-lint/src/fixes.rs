@@ -1,6 +1,6 @@
 //! One-click auto-fixes for [`crate::FixAction`].
 
-use mfr_core::{DateFormat, MfrDocument, Paragraph, to_title_case};
+use mfr_core::{DateFormat, MfrDocument, Paragraph, SignatureBlock, to_title_case};
 
 use crate::body::{MAX_DEPTH, contact_template, has_contact_info, strip_manual_label};
 use crate::header::{normalize_city_state_zip, rewrite_dates, strip_hq};
@@ -32,6 +32,13 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
             doc.attachments
                 .iter_mut()
                 .for_each(|a| rewrite(&mut a.description));
+            doc.references
+                .iter_mut()
+                .for_each(|r| rewrite(&mut r.citation));
+            doc.indorsements
+                .iter_mut()
+                .flat_map(|i| i.paragraphs.iter_mut())
+                .for_each(|p| rewrite(&mut p.text));
         }
         FixAction::FixCityStateZip => {
             if let Some(csz) = doc.from.as_mut().and_then(|f| f.city_state_zip.as_mut()) {
@@ -45,26 +52,36 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
                 }
             };
             doc.memorandum_for.iter_mut().for_each(strip);
+            if let Some(att) = &mut doc.attention {
+                strip(att);
+            }
             if let Some(from) = &mut doc.from {
                 strip(&mut from.org_symbol);
             }
-            for sig in [&mut doc.signature, &mut doc.dual_signature_left]
-                .into_iter()
-                .flatten()
-            {
+            doc.courtesy_copies
+                .iter_mut()
+                .for_each(|cc| strip(&mut cc.recipient));
+            doc.distribution.iter_mut().for_each(strip);
+            for ind in &mut doc.indorsements {
+                strip(&mut ind.office_symbol);
+                strip(&mut ind.memorandum_for);
+            }
+            for sig in signatures_mut(doc) {
                 strip(&mut sig.title_or_office_line);
             }
         }
         FixAction::UnnumberSingleParagraph => {
-            if let [only] = doc.paragraphs.as_mut_slice() {
-                only.depth = 0;
-                if let Some(rest) = strip_manual_label(&only.text).map(str::to_string) {
-                    only.text = rest;
+            for paras in paragraph_lists_mut(doc) {
+                if let [only] = paras.as_mut_slice() {
+                    only.depth = 0;
+                    if let Some(rest) = strip_manual_label(&only.text).map(str::to_string) {
+                        only.text = rest;
+                    }
                 }
             }
         }
         FixAction::OutdentOverDepth => {
-            for p in &mut doc.paragraphs {
+            for p in paragraph_lists_mut(doc).into_iter().flatten() {
                 p.depth = p.depth.min(MAX_DEPTH);
             }
         }
@@ -77,10 +94,7 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
             }
         }
         FixAction::SpellOutSignatureRank => {
-            for sig in [&mut doc.signature, &mut doc.dual_signature_left]
-                .into_iter()
-                .flatten()
-            {
+            for sig in signatures_mut(doc) {
                 if let Some(fixed) = spell_out_rank(&sig.name_line) {
                     sig.name_line = fixed;
                 }
@@ -90,10 +104,7 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
             doc.auto_fit_font = true;
         }
         FixAction::StripSignatureDegrees => {
-            for sig in [&mut doc.signature, &mut doc.dual_signature_left]
-                .into_iter()
-                .flatten()
-            {
+            for sig in signatures_mut(doc) {
                 if let Some(fixed) = strip_degrees(&sig.name_line) {
                     sig.name_line = fixed;
                 }
@@ -103,6 +114,22 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
             doc.authority_line = None;
         }
     }
+}
+
+/// Every signature block: primary, junior (dual) and each indorsement's.
+fn signatures_mut(doc: &mut MfrDocument) -> Vec<&mut SignatureBlock> {
+    [&mut doc.signature, &mut doc.dual_signature_left]
+        .into_iter()
+        .flatten()
+        .chain(doc.indorsements.iter_mut().filter_map(|i| i.signature.as_mut()))
+        .collect()
+}
+
+/// The basic memorandum's paragraphs and each indorsement's.
+fn paragraph_lists_mut(doc: &mut MfrDocument) -> Vec<&mut Vec<Paragraph>> {
+    std::iter::once(&mut doc.paragraphs)
+        .chain(doc.indorsements.iter_mut().map(|i| &mut i.paragraphs))
+        .collect()
 }
 
 /// Lints the document and applies every distinct *safe* fix (see [`FixAction::is_safe`])

@@ -1,6 +1,6 @@
 //! Body paragraph rules: `TNQ-BODY-001` .. `TNQ-BODY-004`.
 
-use mfr_core::{DocumentKind, MfrDocument};
+use mfr_core::{DocumentKind, MfrDocument, Paragraph};
 
 use crate::util::contains_phrase;
 use crate::{Diagnostic, DiagnosticTarget, FixAction, Severity};
@@ -9,9 +9,12 @@ use crate::{Diagnostic, DiagnosticTarget, FixAction, Severity};
 pub(crate) const MAX_DEPTH: u8 = 6;
 
 pub(crate) fn check(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
-    check_single_paragraph(doc, out);
-    check_orphans(doc, out);
-    check_depth(doc, out);
+    // The numbering rules apply to the basic memorandum and to every indorsement's text.
+    for paras in std::iter::once(&doc.paragraphs).chain(doc.indorsements.iter().map(|i| &i.paragraphs)) {
+        check_single_paragraph(paras, out);
+        check_orphans(paras, out);
+        check_depth(paras, out);
+    }
     check_contact(doc, out);
 }
 
@@ -56,8 +59,8 @@ pub(crate) fn strip_manual_label(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
 }
 
-fn check_single_paragraph(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
-    let [only] = doc.paragraphs.as_slice() else {
+fn check_single_paragraph(paragraphs: &[Paragraph], out: &mut Vec<Diagnostic>) {
+    let [only] = paragraphs else {
         return;
     };
     if only.depth != 0 || strip_manual_label(&only.text).is_some() {
@@ -76,8 +79,7 @@ fn check_single_paragraph(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
 // TNQ-BODY-002: orphan subparagraph
 // ---------------------------------------------------------------------------
 
-fn check_orphans(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
-    let paras = &doc.paragraphs;
+fn check_orphans(paras: &[Paragraph], out: &mut Vec<Diagnostic>) {
     // A lone paragraph is handled by TNQ-BODY-001.
     if paras.len() < 2 {
         return;
@@ -127,8 +129,8 @@ fn check_orphans(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
 // TNQ-BODY-003: depth beyond 7 levels
 // ---------------------------------------------------------------------------
 
-fn check_depth(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
-    for p in doc.paragraphs.iter().filter(|p| p.depth > MAX_DEPTH) {
+fn check_depth(paragraphs: &[Paragraph], out: &mut Vec<Diagnostic>) {
+    for p in paragraphs.iter().filter(|p| p.depth > MAX_DEPTH) {
         out.push(Diagnostic::new(
             "TNQ-BODY-003",
             Severity::Warning,
@@ -178,7 +180,7 @@ fn check_contact(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
             "TNQ-BODY-004",
             Severity::Info,
             "Final paragraph has no point-of-contact information; add a DSN/commercial phone number or email.",
-            "AFH 33-337, p. 170",
+            "AFH 33-337, p. 169",
             DiagnosticTarget::Paragraph(last.id),
             Some(FixAction::InsertContactTemplate),
         ));
@@ -410,5 +412,42 @@ mod tests {
             doc.paragraphs[1].text,
             "If you have any questions, please contact Colonel Jane Q. Public at DSN XXX-XXXX or email@us.af.mil."
         );
+    }
+
+    // ---- AFH 33-337 compliance-fix regressions ------------------------------------
+
+    #[test]
+    fn body_004_cites_page_169() {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.kind = mfr_core::DocumentKind::OfficialMemo;
+        doc.paragraphs = vec![Paragraph::new(0, "No contact here.")];
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        let hit = d.iter().find(|d| d.rule_id == "TNQ-BODY-004").unwrap();
+        assert_eq!(hit.reference, "AFH 33-337, p. 169");
+    }
+
+    #[test]
+    fn numbering_rules_cover_indorsements() {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.kind = mfr_core::DocumentKind::IndorsementMemo;
+        doc.paragraphs = vec![Paragraph::new(0, "Contact DSN 555-1234.")];
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.paragraphs = vec![Paragraph::new(0, "1. Concur.")];
+        assert_eq!(count(&doc, "TNQ-BODY-001"), 1);
+        apply_fix(&mut doc, &FixAction::UnnumberSingleParagraph);
+        assert_eq!(doc.indorsements[0].paragraphs[0].text, "Concur.");
+        assert_eq!(count(&doc, "TNQ-BODY-001"), 0);
+
+        doc.indorsements[0].paragraphs = vec![
+            Paragraph::new(0, "One."),
+            Paragraph::new(1, "Lonely a."),
+            Paragraph::new(0, "Two."),
+            Paragraph::new(9, "Too deep."),
+        ];
+        assert!(count(&doc, "TNQ-BODY-002") >= 1);
+        assert_eq!(count(&doc, "TNQ-BODY-003"), 1);
+        apply_fix(&mut doc, &FixAction::OutdentOverDepth);
+        assert_eq!(doc.indorsements[0].paragraphs[3].depth, MAX_DEPTH);
+        assert_eq!(count(&doc, "TNQ-BODY-003"), 0);
     }
 }

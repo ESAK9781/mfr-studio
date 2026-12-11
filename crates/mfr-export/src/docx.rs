@@ -16,6 +16,7 @@ use crate::{
     ExportFormat, Exporter, Result, explanatory_header, extract_last_name,
     format_attachment_description, format_attention_line, format_ordinal,
     format_reference_citation, format_subject_with_suspense, index_to_alpha,
+    separate_page_indorsement_line,
 };
 
 /// Twips per typographic point (`1 pt = 20 twips`, `1 inch = 1440 twips`).
@@ -29,6 +30,8 @@ pub const LETTER_HEIGHT_TWIPS: u32 = 15_840;
 pub const SIGNATURE_X_TWIPS: u32 = 6_480;
 /// Gutter between junior (left) and senior (right) dual signature columns (`0.25" = 360` twips).
 const DUAL_SIGNATURE_GUTTER_TWIPS: u32 = 360;
+/// Continuation-page left/right margins (`1.0" = 1440` twips, AFH 33-337 p. 179).
+const CONTINUATION_MARGIN_TWIPS: u32 = 1_440;
 /// Continuation header distance from top edge (`0.5" = 720` twips).
 const HEADER_TOP_TWIPS: u32 = 720;
 /// Extra top spacing on Page 1 letterhead line 1 so `0.5" + 0.125" = 0.625"` (5/8") from top.
@@ -55,7 +58,12 @@ impl DocxExporter {
         let page_count = metrics.page_count.max(rendered.metrics.page_count).max(1);
         let ctx = DocxContext::new(doc, metrics, font_size_pt, page_count);
 
-        let document_xml = build_document_xml(doc, &ctx, rendered.attachments_on_separate_page);
+        let pages = PageBreaks {
+            attachments: rendered.attachments_on_separate_page,
+            distribution: rendered.distribution_on_separate_page,
+            indorsements: rendered.separate_page_indorsements.clone(),
+        };
+        let document_xml = build_document_xml(doc, &ctx, &pages);
         let styles_xml = build_styles_xml(&ctx);
         let settings_xml = build_settings_xml();
         let header1_xml = build_first_page_header_xml(doc);
@@ -95,6 +103,18 @@ impl Exporter for DocxExporter {
 // Document geometry & typography context
 // ---------------------------------------------------------------------------
 
+/// Where the layout engine starts a new page explicitly (mirrored with page breaks here).
+#[derive(Debug, Clone, Default)]
+struct PageBreaks {
+    /// Attachment list on its own page (`# Attachments (listed on next page)`).
+    attachments: bool,
+    /// Distribution list on its own page (`DISTRIBUTION (listed on next page)`).
+    distribution: bool,
+    /// Indorsements starting on a separate page (p. 183 heading).
+    indorsements: Vec<usize>,
+}
+
+#[derive(Clone)]
 struct DocxContext {
     font_size_pt: f32,
     half_pts: u32,
@@ -108,6 +128,8 @@ struct DocxContext {
     printable_width_pt: f32,
     sig_indent_twips: u32,
     page_count: usize,
+    /// Set once page 1's section (with widened margins) has been closed by a section break.
+    sections_split: std::cell::Cell<bool>,
 }
 
 impl DocxContext {
@@ -152,7 +174,49 @@ impl DocxContext {
             printable_width_pt,
             sig_indent_twips,
             page_count,
+            sections_split: std::cell::Cell::new(false),
         }
+    }
+
+    /// `true` when page 1 uses widened (short-memo) margins that continuation pages drop.
+    fn has_widened_margins(&self) -> bool {
+        self.left_twips != CONTINUATION_MARGIN_TWIPS || self.right_twips != CONTINUATION_MARGIN_TWIPS
+    }
+
+    /// The same context with the 1" continuation-page margins (AFH 33-337 p. 179).
+    fn continuation(&self) -> Self {
+        let mut c = self.clone();
+        c.left_twips = CONTINUATION_MARGIN_TWIPS;
+        c.right_twips = CONTINUATION_MARGIN_TWIPS;
+        c.printable_width_twips = LETTER_WIDTH_TWIPS - 2 * CONTINUATION_MARGIN_TWIPS;
+        c.printable_width_pt = c.printable_width_twips as f32 / TWIPS_PER_PT;
+        c.sig_indent_twips = SIGNATURE_X_TWIPS - CONTINUATION_MARGIN_TWIPS;
+        c
+    }
+
+    /// `<w:sectPr>` for page 1's section (`first`) or for the final section.
+    fn section_props_xml(&self, first: bool) -> String {
+        let split = self.sections_split.get();
+        let (headers, margins, title_pg) = if first || !split {
+            (
+                "<w:headerReference w:type=\"first\" r:id=\"rId3\"/><w:headerReference w:type=\"default\" r:id=\"rId4\"/>",
+                (self.left_twips, self.right_twips),
+                "<w:titlePg/>",
+            )
+        } else {
+            (
+                "<w:headerReference w:type=\"default\" r:id=\"rId4\"/>",
+                (CONTINUATION_MARGIN_TWIPS, CONTINUATION_MARGIN_TWIPS),
+                "",
+            )
+        };
+        format!(
+            "<w:sectPr>{headers}\
+             <w:pgSz w:w=\"{LETTER_WIDTH_TWIPS}\" w:h=\"{LETTER_HEIGHT_TWIPS}\"/>\
+             <w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{HEADER_TOP_TWIPS}\" w:footer=\"{HEADER_TOP_TWIPS}\" w:gutter=\"0\"/>\
+             {title_pg}</w:sectPr>",
+            self.top_margin_twips, margins.1, self.bottom_twips, margins.0
+        )
     }
 
     fn text_twips(&self, text: &str) -> u32 {
@@ -188,24 +252,18 @@ fn pt_to_twips(pt: f32) -> u32 {
 // Body XML builders
 // ---------------------------------------------------------------------------
 
-fn build_document_xml(
-    doc: &MfrDocument,
-    ctx: &DocxContext,
-    attachments_on_separate_page: bool,
-) -> String {
+fn build_document_xml(doc: &MfrDocument, ctx: &DocxContext, pages: &PageBreaks) -> String {
     let mut body = String::with_capacity(8192);
 
     match doc.kind {
         DocumentKind::MfrCompactNote => build_compact_note_body(&mut body, doc, ctx),
         DocumentKind::MfrExplanatoryNote => {
-            build_explanatory_note_body(&mut body, doc, ctx, attachments_on_separate_page)
+            build_explanatory_note_body(&mut body, doc, ctx, pages)
         }
         DocumentKind::MfrSeparatePage
         | DocumentKind::OfficialMemo
         | DocumentKind::InTurnMemo
-        | DocumentKind::IndorsementMemo => {
-            build_standard_memo_body(&mut body, doc, ctx, attachments_on_separate_page)
-        }
+        | DocumentKind::IndorsementMemo => build_standard_memo_body(&mut body, doc, ctx, pages),
     }
 
     // WordprocessingML requires a paragraph after a trailing table (the dual-signature table
@@ -217,17 +275,9 @@ fn build_document_xml(
         );
     }
 
-    // Section properties: US Letter, dynamic margins, differentFirstPage headers.
-    body.push_str(&format!(
-        "<w:sectPr>\
-         <w:headerReference w:type=\"first\" r:id=\"rId3\"/>\
-         <w:headerReference w:type=\"default\" r:id=\"rId4\"/>\
-         <w:pgSz w:w=\"{LETTER_WIDTH_TWIPS}\" w:h=\"{LETTER_HEIGHT_TWIPS}\"/>\
-         <w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{HEADER_TOP_TWIPS}\" w:footer=\"{HEADER_TOP_TWIPS}\" w:gutter=\"0\"/>\
-         <w:titlePg/>\
-         </w:sectPr>",
-        ctx.top_margin_twips, ctx.right_twips, ctx.bottom_twips, ctx.left_twips
-    ));
+    // Section properties: US Letter, dynamic margins, differentFirstPage headers. When page 1
+    // was closed by a section break the final section carries the 1" continuation margins.
+    body.push_str(&ctx.section_props_xml(false));
 
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -238,12 +288,7 @@ fn build_document_xml(
     )
 }
 
-fn build_standard_memo_body(
-    out: &mut String,
-    doc: &MfrDocument,
-    ctx: &DocxContext,
-    attachments_on_separate_page: bool,
-) {
+fn build_standard_memo_body(out: &mut String, doc: &MfrDocument, ctx: &DocxContext, pages: &PageBreaks) {
     // 1. Date: 1.75" from top on Page 1, flush right.
     let date_text = doc.formatted_date();
     write_paragraph(
@@ -420,19 +465,25 @@ fn build_standard_memo_body(
         false,
     );
 
-    // 9. Closing elements (Attachments, cc:, DISTRIBUTION:, Indorsements, AFD, overflow attachment page).
-    write_closing_elements(out, doc, ctx, has_sig_section, attachments_on_separate_page);
+    // 9. Closing elements (Attachments, cc:, DISTRIBUTION:, AFD, overflow list pages, Indorsements).
+    write_closing_elements(out, doc, ctx, has_sig_section, pages);
 }
 
 fn build_explanatory_note_body(
     out: &mut String,
     doc: &MfrDocument,
     ctx: &DocxContext,
-    attachments_on_separate_page: bool,
+    pages: &PageBreaks,
 ) {
-    // Header: `MEMO FOR RECORD` (or `MR ATTACHED` / `MR ON REVERSE`) flush left + short date flush right.
+    // Header: `MEMO FOR RECORD` flush left + short date flush right; the record-copy markers
+    // `MR ATTACHED` / `MR ON REVERSE` carry no date (p. 188).
     let header = explanatory_header(doc);
     let short_date = format_date(doc.date, DateFormat::MilitaryShort);
+    let runs = if header == "MEMO FOR RECORD" {
+        vec![RunSpec::plain(header), RunSpec::tab(), RunSpec::plain(&short_date)]
+    } else {
+        vec![RunSpec::plain(header)]
+    };
     write_paragraph(
         out,
         &ParaSpec {
@@ -440,11 +491,7 @@ fn build_explanatory_note_body(
             keep_next: true,
             ..Default::default()
         },
-        &[
-            RunSpec::plain(header),
-            RunSpec::tab(),
-            RunSpec::plain(&short_date),
-        ],
+        &runs,
         ctx,
     );
 
@@ -462,7 +509,7 @@ fn build_explanatory_note_body(
         true,
     );
 
-    write_closing_elements(out, doc, ctx, has_sig_section, attachments_on_separate_page);
+    write_closing_elements(out, doc, ctx, has_sig_section, pages);
 }
 
 fn build_compact_note_body(out: &mut String, doc: &MfrDocument, ctx: &DocxContext) {
@@ -472,36 +519,52 @@ fn build_compact_note_body(out: &mut String, doc: &MfrDocument, ctx: &DocxContex
         .map(|p| p.text.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("  ");
 
-    let short_date = doc.date.format("%-d %b").to_string();
-    let last_name = doc
-        .signature
-        .as_ref()
-        .map(|s| extract_last_name(&s.name_line))
-        .unwrap_or_default();
-
-    let signoff = if last_name.is_empty() {
-        format!("({short_date})")
-    } else {
-        format!("({last_name}, {short_date})")
-    };
-
+    // `MR:  <text>` wrapping flush left (AFH 33-337 p. 188).
     let full = if body_text.is_empty() {
-        format!("MR:  {signoff}")
+        "MR:".to_string()
     } else {
-        format!("MR:  {body_text} {signoff}")
+        format!("MR:  {body_text}")
     };
-
     write_paragraph(
         out,
         &ParaSpec {
+            keep_next: true,
             widow_control: true,
             ..Default::default()
         },
         &[RunSpec::plain(&full)],
         ctx,
     );
+
+    // Last name, then the `DD Mmm` date, immediately below the text at 4.5" (as in the layout).
+    let short_date = doc.date.format("%-d %b").to_string();
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(sig) = &doc.signature {
+        if sig.electronic_signed_stamp {
+            lines.push("//SIGNED//".into());
+        }
+        let last_name = extract_last_name(&sig.name_line);
+        if !last_name.is_empty() {
+            lines.push(last_name);
+        }
+    }
+    lines.push(short_date);
+    let last = lines.len() - 1;
+    for (idx, line) in lines.iter().enumerate() {
+        write_paragraph(
+            out,
+            &ParaSpec {
+                indent_left: ctx.sig_indent_twips,
+                keep_next: idx < last,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain(line)],
+            ctx,
+        );
+    }
 }
 
 fn write_references(out: &mut String, doc: &MfrDocument, ctx: &DocxContext) {
@@ -723,8 +786,9 @@ fn write_authority_and_signatures(
     }
 
     // Standard memos: 5th line below last text / authority line (4 blank lines before name,
-    // or 3 blank lines before //SIGNED//). Explanatory notes: one blank line, last name only.
-    let blank_lines_before_name = if compact_explanatory { 1 } else { 4 };
+    // or 3 blank lines before //SIGNED//). Explanatory notes: last name only, on the line
+    // immediately below the text (p. 188).
+    let blank_lines_before_name = if compact_explanatory { 0 } else { 4 };
 
     match (dual_left, primary) {
         (Some(left_sig), Some(right_sig)) => {
@@ -954,12 +1018,27 @@ fn write_dual_cell_paragraphs(
     }
 }
 
+/// Starts a new page for an overflow list or a separate-page indorsement. The first such
+/// break closes page 1's section (widened margins) with a section break so continuation
+/// pages use 1" margins (AFH 33-337 p. 179); returns `true` when the caller must still
+/// request `pageBreakBefore` itself.
+fn begin_new_page(out: &mut String, ctx: &DocxContext) -> bool {
+    if ctx.sections_split.get() || !ctx.has_widened_margins() {
+        return true;
+    }
+    out.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>");
+    out.push_str(&ctx.section_props_xml(true));
+    out.push_str("</w:pPr></w:p>");
+    ctx.sections_split.set(true);
+    false
+}
+
 fn write_closing_elements(
     out: &mut String,
     doc: &MfrDocument,
     ctx: &DocxContext,
     has_sig_section: bool,
-    attachments_on_separate_page: bool,
+    pages: &PageBreaks,
 ) {
     let has_atch = !doc.attachments.is_empty();
 
@@ -970,7 +1049,7 @@ fn write_closing_elements(
         } else {
             ctx.one_line()
         };
-        if attachments_on_separate_page {
+        if pages.attachments {
             let notice = if doc.attachments.len() == 1 {
                 "Attachment (listed on next page)".to_string()
             } else {
@@ -1028,7 +1107,8 @@ fn write_closing_elements(
         }
     }
 
-    // Distribution (`DISTRIBUTION:`): 2nd line below Attachments/cc: (1 blank line), or 3rd line below sig.
+    // Distribution (`DISTRIBUTION:`): 2nd line below Attachments/cc: (1 blank line), or 3rd
+    // line below sig. Never split: `DISTRIBUTION (listed on next page)` on overflow (p. 173).
     if !doc.distribution.is_empty() {
         let prior = has_atch || !doc.courtesy_copies.is_empty();
         let gap = if prior || !has_sig_section {
@@ -1036,48 +1116,30 @@ fn write_closing_elements(
         } else {
             ctx.lines(2)
         };
-        write_paragraph(
-            out,
-            &ParaSpec {
-                space_before: gap,
-                keep_next: true,
-                keep_lines: true,
-                ..Default::default()
-            },
-            &[RunSpec::plain("DISTRIBUTION:")],
-            ctx,
-        );
-        let last = doc.distribution.len() - 1;
-        for (idx, entry) in doc.distribution.iter().enumerate() {
+        if pages.distribution {
             write_paragraph(
                 out,
                 &ParaSpec {
-                    keep_next: idx < last,
+                    space_before: gap,
                     keep_lines: true,
                     ..Default::default()
                 },
-                &[RunSpec::plain(entry.trim())],
+                &[RunSpec::plain("DISTRIBUTION (listed on next page)")],
                 ctx,
             );
+        } else {
+            write_distribution_list(out, doc, gap, false, ctx);
         }
     }
 
-    // Indorsements (`1st Ind`, `2d Ind`, ...) for IndorsementMemo or whenever populated.
-    for ind in &doc.indorsements {
-        write_indorsement(out, ind, doc.date_format, ctx);
-    }
-
-    // Optional Automated File Designator (AFD).
+    // Optional Automated File Designator (AFD), part of the basic memorandum's closing.
     if let Some(afd) = doc
         .automated_file_designator
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let prior = has_atch
-            || !doc.courtesy_copies.is_empty()
-            || !doc.distribution.is_empty()
-            || !doc.indorsements.is_empty();
+        let prior = has_atch || !doc.courtesy_copies.is_empty() || !doc.distribution.is_empty();
         let gap = if prior || !has_sig_section {
             ctx.one_line()
         } else {
@@ -1095,9 +1157,61 @@ fn write_closing_elements(
         );
     }
 
-    // Overflow attachment list placed on its own continuation page per AFH 33-337 p. 171.
-    if has_atch && attachments_on_separate_page {
-        write_attachment_list_on_new_page(out, doc, ctx);
+    // Overflow lists on their own continuation pages, right after the basic memorandum and
+    // ahead of any indorsement (AFH 33-337 pp. 171, 173), as in the layout engine.
+    let cont = ctx.continuation();
+    if has_atch && pages.attachments {
+        let page_break = begin_new_page(out, ctx);
+        let c = if ctx.sections_split.get() { &cont } else { ctx };
+        write_attachment_list_on_new_page(out, doc, page_break, c);
+    }
+    if !doc.distribution.is_empty() && pages.distribution {
+        let page_break = begin_new_page(out, ctx);
+        let c = if ctx.sections_split.get() { &cont } else { ctx };
+        write_distribution_list(out, doc, 0, page_break, c);
+    }
+
+    // Indorsements (`1st Ind`, `2d Ind`, ...) for IndorsementMemo or whenever populated.
+    for (k, ind) in doc.indorsements.iter().enumerate() {
+        let separate = pages.indorsements.contains(&k);
+        let page_break = separate && begin_new_page(out, ctx);
+        let c = if ctx.sections_split.get() { &cont } else { ctx };
+        write_indorsement(out, doc, ind, separate.then_some(page_break), c);
+    }
+}
+
+/// `DISTRIBUTION:` and its entries, kept together.
+fn write_distribution_list(
+    out: &mut String,
+    doc: &MfrDocument,
+    gap_before: u32,
+    page_break_before: bool,
+    ctx: &DocxContext,
+) {
+    write_paragraph(
+        out,
+        &ParaSpec {
+            space_before: gap_before,
+            keep_next: true,
+            keep_lines: true,
+            page_break_before,
+            ..Default::default()
+        },
+        &[RunSpec::plain("DISTRIBUTION:")],
+        ctx,
+    );
+    let last = doc.distribution.len() - 1;
+    for (idx, entry) in doc.distribution.iter().enumerate() {
+        write_paragraph(
+            out,
+            &ParaSpec {
+                keep_next: idx < last,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain(entry.trim())],
+            ctx,
+        );
     }
 }
 
@@ -1162,7 +1276,12 @@ fn write_attachment_list(out: &mut String, doc: &MfrDocument, gap_before: u32, c
     }
 }
 
-fn write_attachment_list_on_new_page(out: &mut String, doc: &MfrDocument, ctx: &DocxContext) {
+fn write_attachment_list_on_new_page(
+    out: &mut String,
+    doc: &MfrDocument,
+    page_break_before: bool,
+    ctx: &DocxContext,
+) {
     let n = doc.attachments.len();
     let heading = if n == 1 {
         "Attachment:".to_string()
@@ -1173,7 +1292,7 @@ fn write_attachment_list_on_new_page(out: &mut String, doc: &MfrDocument, ctx: &
     write_paragraph(
         out,
         &ParaSpec {
-            page_break_before: true,
+            page_break_before,
             keep_next: true,
             keep_lines: true,
             ..Default::default()
@@ -1216,37 +1335,69 @@ fn write_attachment_list_on_new_page(out: &mut String, doc: &MfrDocument, ctx: &
     }
 }
 
+/// One indorsement. `separate_page` is `Some(page_break_before)` when the layout engine
+/// starts it on a new page: the AFH 33-337 p. 183 heading is used instead of the p. 182 one.
 fn write_indorsement(
     out: &mut String,
+    doc: &MfrDocument,
     ind: &IndorsementBlock,
-    date_format: DateFormat,
+    separate_page: Option<bool>,
     ctx: &DocxContext,
 ) {
-    let ordinal = format_ordinal(ind.number);
+    let date_str = format_date(ind.date, doc.date_format);
     let office = ind.office_symbol.trim();
-    let left_hdr = if office.is_empty() {
-        format!("{ordinal} Ind")
-    } else {
-        format!("{ordinal} Ind, {office}")
-    };
-    let date_str = format_date(ind.date, date_format);
 
-    write_paragraph(
-        out,
-        &ParaSpec {
-            space_before: ctx.lines(2),
-            tabs: vec![TabStop::right(ctx.printable_width_twips)],
-            keep_next: true,
-            keep_lines: true,
-            ..Default::default()
-        },
-        &[
-            RunSpec::plain(&left_hdr),
-            RunSpec::tab(),
-            RunSpec::plain(&date_str),
-        ],
-        ctx,
-    );
+    if let Some(page_break_before) = separate_page {
+        // `1st Ind to ORIG/SYMBOL, <date>, <Subject>`, then the office and date line below.
+        let line1 = separate_page_indorsement_line(doc, ind);
+        write_paragraph(
+            out,
+            &ParaSpec {
+                page_break_before,
+                keep_next: true,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain(&line1)],
+            ctx,
+        );
+        write_paragraph(
+            out,
+            &ParaSpec {
+                space_before: ctx.one_line(),
+                tabs: vec![TabStop::right(ctx.printable_width_twips)],
+                keep_next: true,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain(office), RunSpec::tab(), RunSpec::plain(&date_str)],
+            ctx,
+        );
+    } else {
+        let ordinal = format_ordinal(ind.number);
+        let left_hdr = if office.is_empty() {
+            format!("{ordinal} Ind")
+        } else {
+            format!("{ordinal} Ind, {office}")
+        };
+        // 2nd line below the previous element (1 blank line, AFH 33-337 p. 182).
+        write_paragraph(
+            out,
+            &ParaSpec {
+                space_before: ctx.one_line(),
+                tabs: vec![TabStop::right(ctx.printable_width_twips)],
+                keep_next: true,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[
+                RunSpec::plain(&left_hdr),
+                RunSpec::tab(),
+                RunSpec::plain(&date_str),
+            ],
+            ctx,
+        );
+    }
 
     let mem_for = ind.memorandum_for.trim();
     if !mem_for.is_empty() {
@@ -2121,7 +2272,7 @@ mod tests {
         // Addressees & ATTENTION
         assert!(xml.contains("79 FS/CC"));
         assert!(xml.contains("55 FS/CC"));
-        assert!(xml.contains("ATTENTION: Maj Thomas Moore"));
+        assert!(xml.contains("ATTENTION:  MAJ THOMAS MOORE"));
 
         // 3-line FROM:
         assert!(xml.contains(">FROM:</w:t>"));
@@ -2367,7 +2518,16 @@ mod tests {
             &parse_and_validate_zip(&export_document(&compact, ExportFormat::Docx).unwrap()),
             "word/document.xml",
         );
-        assert!(compact_xml.contains("MR:  Verified schedule change via phone. (WESTHALLER, 19 Feb)"));
+        // AFH 33-337 p. 188: last name and day/month below the text at 4.5", not inline.
+        assert!(compact_xml.contains(">MR:  Verified schedule change via phone.</w:t>"));
+        assert!(!compact_xml.contains("(WESTHALLER"));
+        let left = pt_to_twips(mfr_layout::compute_layout_metrics(&compact).margins.left_pt);
+        let sig_ind = format!("<w:ind w:left=\"{}\"/>", SIGNATURE_X_TWIPS - left);
+        let name_at = compact_xml.find(">WESTHALLER</w:t>").expect("last name");
+        let date_at = compact_xml.find(">19 Feb</w:t>").expect("day/month");
+        assert!(name_at < date_at);
+        let name_para = &compact_xml[compact_xml[..name_at].rfind("<w:p>").unwrap()..name_at];
+        assert!(name_para.contains(&sig_ind), "{name_para}");
     }
 
     #[test]
@@ -2548,5 +2708,177 @@ mod tests {
         assert!(after.contains("w:line=\"20\" w:lineRule=\"exact\""));
         assert!(after.contains("<w:sectPr>"));
         assert_xml_well_formed("word/document.xml", &xml);
+    }
+
+    // ---- AFH 33-337 compliance-fix regressions ----------------------------------------
+
+    fn sig(name: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: "Commander".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    fn docx_xml(doc: &MfrDocument) -> String {
+        let files = parse_and_validate_zip(&export_document(doc, ExportFormat::Docx).unwrap());
+        let xml = zip_text(&files, "word/document.xml");
+        assert_xml_well_formed("word/document.xml", &xml);
+        xml
+    }
+
+    /// A short (widened-margin) memo whose attachment list overflows onto its own page.
+    fn widened_overflow_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Widened Margin Overflow");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_fit_font = false;
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        doc.paragraphs = vec![Paragraph::new(0, "Short body text for a short memorandum.")];
+        doc.signature = Some(sig("PAT Q. MORGAN, Colonel, USAF"));
+        let mut n = 10;
+        loop {
+            doc.attachments = (1..=n)
+                .map(|i| AttachmentItem {
+                    id: test_uuid(30).parse().unwrap(),
+                    description: format!("Supporting Item {i}, 15 Oct 26"),
+                    classification: None,
+                    copies: None,
+                    separate_cover: false,
+                    notal: false,
+                })
+                .collect();
+            if layout_document(&doc).attachments_on_separate_page {
+                return doc;
+            }
+            n += 1;
+            assert!(n < 80, "fixture must overflow the attachment list");
+        }
+    }
+
+    #[test]
+    fn docx_continuation_pages_use_one_inch_margins() {
+        let doc = widened_overflow_fixture();
+        let metrics = compute_layout_metrics(&doc);
+        let page1_left = pt_to_twips(metrics.margins.left_pt);
+        assert!(page1_left > 1_440, "fixture uses widened page-1 margins");
+        let xml = docx_xml(&doc);
+
+        // Page 1's section ends with a section break carrying the widened margins and the
+        // letterhead header; the final section uses 1" margins and the page-number header.
+        let sects: Vec<&str> = xml.split("<w:sectPr>").skip(1).collect();
+        assert_eq!(sects.len(), 2, "two sections");
+        assert!(sects[0].contains(&format!("w:left=\"{page1_left}\"")));
+        assert!(sects[0].contains("<w:titlePg/>"));
+        assert!(sects[0].contains("w:type=\"first\""));
+        assert!(sects[1].contains("w:left=\"1440\"") && sects[1].contains("w:right=\"1440\""));
+        assert!(!sects[1].contains("<w:titlePg/>"));
+        assert!(!sects[1].contains("w:type=\"first\""));
+        // The section break already starts the new page: no extra pageBreakBefore.
+        assert!(!xml.contains("<w:pageBreakBefore/>"));
+        let list = xml.find(">2 Attachments:</w:t>").or_else(|| xml.find(" Attachments:</w:t>"));
+        assert!(list.unwrap() > xml.find("<w:sectPr>").unwrap());
+
+        // Strict 1" margins: a single section and an ordinary page break.
+        let mut strict = doc.clone();
+        strict.auto_margins = false;
+        let xml = docx_xml(&strict);
+        assert_eq!(xml.matches("<w:sectPr>").count(), 1);
+        assert!(xml.contains("<w:pageBreakBefore/>"));
+    }
+
+    #[test]
+    fn docx_distribution_overflow_lists_on_next_page() {
+        let mut doc = MfrDocument::new_mfr("Distribution Overflow");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_margins = false;
+        doc.auto_fit_font = false;
+        doc.memorandum_for = vec!["DISTRIBUTION".into()];
+        doc.signature = Some(sig("PAT Q. MORGAN, Colonel, USAF"));
+        doc.distribution = (1..=12).map(|i| format!("{i} FW/CC")).collect();
+        doc.paragraphs = vec![Paragraph::new(0, "Opening paragraph.")];
+        while !layout_document(&doc).distribution_on_separate_page {
+            doc.paragraphs.push(Paragraph::new(0, "Additional coordination line item."));
+            assert!(doc.paragraphs.len() < 80, "fixture must overflow the distribution list");
+        }
+        let xml = docx_xml(&doc);
+        let notice = xml.find(">DISTRIBUTION (listed on next page)</w:t>").expect("notice");
+        let heading = xml.find(">DISTRIBUTION:</w:t>").expect("list heading");
+        assert!(notice < heading);
+        let heading_para = &xml[xml[..heading].rfind("<w:p>").unwrap()..heading];
+        assert!(heading_para.contains("<w:pageBreakBefore/>"));
+        assert!(xml.contains(">12 FW/CC</w:t>"));
+    }
+
+    fn indorsed_fixture() -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Training Request");
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.auto_margins = false;
+        doc.auto_fit_font = false;
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        doc.from = Some(OriginAddress {
+            org_symbol: "79 FS/CC".into(),
+            street_address: None,
+            city_state_zip: None,
+        });
+        doc.paragraphs = vec![Paragraph::new(0, "Request approval.")];
+        doc.signature = Some(sig("PAT Q. MORGAN, Lieutenant Colonel, USAF"));
+        let ind = doc.add_indorsement("20 OG/CC", "20 FW/CC");
+        ind.date = "2026-10-16".parse().unwrap();
+        ind.paragraphs[0].text = "Concur.".into();
+        doc
+    }
+
+    #[test]
+    fn docx_indorsement_starts_on_second_line_below() {
+        let doc = indorsed_fixture();
+        let xml = docx_xml(&doc);
+        let at = xml.find(">1st Ind, 20 OG/CC</w:t>").expect("indorsement heading");
+        let para = &xml[xml[..at].rfind("<w:p>").unwrap()..at];
+        let one_line = pt_to_twips(line_height_pt(12.0));
+        assert!(
+            para.contains(&format!("w:before=\"{one_line}\"")),
+            "1 blank line above the indorsement (p. 182): {para}"
+        );
+    }
+
+    #[test]
+    fn docx_separate_page_indorsement_uses_page_183_heading() {
+        let mut doc = indorsed_fixture();
+        while layout_document(&doc).separate_page_indorsements.is_empty() {
+            doc.paragraphs.push(Paragraph::new(0, "Additional justification line."));
+            assert!(doc.paragraphs.len() < 80, "fixture must push the indorsement to a new page");
+        }
+        let xml = docx_xml(&doc);
+        assert!(!xml.contains(">1st Ind, 20 OG/CC</w:t>"));
+        let line1 = xml
+            .find(">1st Ind to 79 FS/CC, 15 October 2026, Training Request</w:t>")
+            .expect("p. 183 line 1");
+        let para = &xml[xml[..line1].rfind("<w:p>").unwrap()..line1];
+        assert!(para.contains("<w:pageBreakBefore/>"));
+        let office = xml[line1..].find(">20 OG/CC</w:t>").expect("indorsing office") + line1;
+        let date = xml[office..].find(">16 October 2026</w:t>").expect("indorsement date") + office;
+        let memo_for = xml[date..].find(">MEMORANDUM FOR</w:t>").expect("memo for") + date;
+        assert!(xml[memo_for..].contains(">20 FW/CC</w:t>"));
+    }
+
+    #[test]
+    fn docx_explanatory_note_signoff_and_record_markers() {
+        let mut doc = MfrDocument::new_mfr("");
+        doc.kind = DocumentKind::MfrExplanatoryNote;
+        doc.date = "2026-10-15".parse().unwrap();
+        doc.paragraphs = vec![Paragraph::new(0, "Coordinated verbally with 20 FW/JA.")];
+        doc.signature = Some(sig("JORDAN K. VANCE"));
+        let xml = docx_xml(&doc);
+        let name = xml.find(">VANCE</w:t>").unwrap();
+        let para = &xml[xml[..name].rfind("<w:p>").unwrap()..name];
+        assert!(para.contains("w:before=\"0\""), "name directly below the text: {para}");
+
+        doc.memorandum_for = vec!["MR ON REVERSE".into()];
+        let xml = docx_xml(&doc);
+        assert!(xml.contains(">MR ON REVERSE</w:t>"));
+        assert!(!xml.contains(">15 Oct 26</w:t>"), "record-copy markers carry no date");
     }
 }
