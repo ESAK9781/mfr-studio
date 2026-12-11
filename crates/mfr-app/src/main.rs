@@ -5,6 +5,7 @@ mod landing;
 mod mfr_file;
 mod modals;
 mod preview;
+mod seal;
 mod text_input;
 mod theme;
 mod workspace;

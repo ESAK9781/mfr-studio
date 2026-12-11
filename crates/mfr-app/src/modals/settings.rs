@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px, rgba,
+    PathPromptOptions, SharedString, Subscription, Window, div, img, prelude::*, px, rgba,
 };
 use mfr_core::{
     Branch, DateFormat, LetterheadMode, MFR_FILE_SCHEMA_VERSION, PersonRecord, Rank,
@@ -42,6 +42,23 @@ const SELECTABLE_BRANCHES: &[Branch] = &[
     Branch::USMC,
     Branch::USCG,
 ];
+
+/// Which letterhead seal a Settings control edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealSlot {
+    /// Upper-left DAF seal (packaged default, replaceable).
+    Daf,
+    /// Optional upper-right unit seal.
+    Unit,
+}
+
+fn file_name_of(path: &str) -> SharedString {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .into()
+}
 
 /// Active tab inside [`SettingsModal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +551,83 @@ impl SettingsModal {
         .detach();
     }
 
+    /// Lets the user pick a PNG/JPEG, copies it into the app data `seals/` folder (so it survives
+    /// the original moving), and stores it as the default for new documents — either replacing
+    /// the left DAF seal or as the optional right-hand unit seal.
+    fn upload_seal(&mut self, slot: SealSlot, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                match slot {
+                    SealSlot::Daf => "Select DAF Seal Replacement (.png, .jpg, .jpeg)",
+                    SealSlot::Unit => "Select Unit Seal (.png, .jpg, .jpeg)",
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let src = match picker.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(p) => p,
+                    None => return,
+                },
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = Some(StatusBanner::Error(format!(
+                            "Could not open file picker: {e}"
+                        )));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let imported = mfr_store::import_seal(&src);
+            let _ = this.update(cx, |this, cx| {
+                match imported {
+                    Ok(stored) => {
+                        let stored = Some(stored.to_string_lossy().into_owned());
+                        match slot {
+                            SealSlot::Daf => this.settings.default_custom_seal_path = stored,
+                            SealSlot::Unit => this.settings.default_unit_seal_path = stored,
+                        }
+                        this.status = Some(StatusBanner::Success(
+                            "Seal saved as the default for new documents. Use \"Apply to Current Doc\" to update this one."
+                                .into(),
+                        ));
+                        this.emit_settings_changed(cx);
+                    }
+                    Err(e) => {
+                        this.status = Some(StatusBanner::Error(format!(
+                            "Could not use {} as a seal (PNG or JPEG up to 8 MB required): {e}",
+                            display_short_path(&src)
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Reset to DAF Seal" (left) / "Remove Unit Seal" (right).
+    fn clear_seal(&mut self, slot: SealSlot, cx: &mut Context<Self>) {
+        let msg = match slot {
+            SealSlot::Daf => {
+                self.settings.default_custom_seal_path = None;
+                "Restored the default Department of the Air Force seal."
+            }
+            SealSlot::Unit => {
+                self.settings.default_unit_seal_path = None;
+                "Removed the unit seal from the default letterhead."
+            }
+        };
+        self.status = Some(StatusBanner::Success(msg.into()));
+        self.emit_settings_changed(cx);
+    }
+
     fn import_personnel_json(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -668,7 +762,9 @@ impl SettingsModal {
                             this.settings.show_seal = !this.settings.show_seal;
                             this.emit_settings_changed(cx);
                         })),
-                    ),
+                    )
+                    .child(self.render_seal_control(SealSlot::Daf, cx))
+                    .child(self.render_seal_control(SealSlot::Unit, cx)),
             )
             // Section 2: Formatting & Pagination Defaults
             .child(
@@ -800,6 +896,121 @@ impl SettingsModal {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reset_defaults(cx);
                                             })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// Seal control row: thumbnail of the active seal, its label, Upload / Reset buttons.
+    ///
+    /// Left slot = DAF seal (packaged default, replaceable); right slot = optional unit seal.
+    fn render_seal_control(&self, slot: SealSlot, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let (path, label, id) = match slot {
+            SealSlot::Daf => (
+                self.settings.default_custom_seal_path.as_deref(),
+                "Seal — Upper Left (DAF)",
+                "daf",
+            ),
+            SealSlot::Unit => (
+                self.settings.default_unit_seal_path.as_deref(),
+                "Unit Seal — Upper Right (optional)",
+                "unit",
+            ),
+        };
+        let loads = crate::seal::custom_seal_loads(path);
+        let (title, detail): (SharedString, SharedString) = match (slot, path, loads) {
+            (SealSlot::Daf, Some(p), true) => ("Custom Seal".into(), file_name_of(p)),
+            (SealSlot::Daf, Some(_), false) => (
+                "Default DAF Seal".into(),
+                "Saved replacement file is missing — using the DAF seal.".into(),
+            ),
+            (SealSlot::Daf, None, _) => (
+                "Default DAF Seal".into(),
+                "Seal of the Department of the Air Force (packaged).".into(),
+            ),
+            (SealSlot::Unit, Some(p), true) => ("Unit Seal".into(), file_name_of(p)),
+            (SealSlot::Unit, Some(_), false) => (
+                "No Unit Seal".into(),
+                "Saved unit seal file is missing — nothing is drawn.".into(),
+            ),
+            (SealSlot::Unit, None, _) => (
+                "No Unit Seal".into(),
+                "Upload a PNG or JPEG to show your unit's seal on the right.".into(),
+            ),
+        };
+        let thumb = match slot {
+            SealSlot::Daf => Some(crate::seal::seal_image(path)),
+            SealSlot::Unit => crate::seal::load_cached(path),
+        };
+        let (upload_label, clear_label) = match slot {
+            SealSlot::Daf => ("Replace DAF Seal…", "Reset to DAF Seal"),
+            SealSlot::Unit => ("Upload Unit Seal…", "Remove Unit Seal"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(field_label(label, t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        // Seals are black ink on transparency: always preview on white paper.
+                        div()
+                            .id(SharedString::from(format!("settings-seal-preview-{id}")))
+                            .flex_none()
+                            .size(px(64.0))
+                            .p(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(t.paper_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .children(thumb.map(|image| img(image).size_full())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(t.text_muted).child(detail))
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        secondary_button(
+                                            SharedString::from(format!("settings-seal-upload-{id}")),
+                                            upload_label,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.upload_seal(slot, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            SharedString::from(format!("settings-seal-clear-{id}")),
+                                            clear_label,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.clear_seal(slot, cx);
+                                        })),
                                     ),
                             ),
                     ),

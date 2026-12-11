@@ -3,16 +3,15 @@
 //! Consumes [`mfr_layout::RenderedDocument`] directly so exported PDF geometry matches the
 //! deterministic US Letter layout engine (and GPUI live preview) point-for-point.
 
-use std::f32::consts::PI;
-
 use mfr_core::MfrDocument;
 use mfr_layout::{
     FontFace, LayoutMetrics, Rect as LayoutRect, RenderedDocument, RenderedElement, RenderedPage,
     SignatureRect, SignatureRole, TextAlign, layout_document, layout_document_at,
 };
 use pdf_writer::types::{AnnotationFlags, FieldType, LineCapStyle, SigFlags};
-use pdf_writer::{Content, Finish, Name, Pdf, Rect as PdfRect, Ref, Str, TextStr};
+use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect as PdfRect, Ref, Str, TextStr};
 
+use crate::pdf_image::{PdfImage, Samples};
 use crate::{ExportError, ExportFormat, Exporter, Result};
 
 /// Configuration options for [`PdfExporter`].
@@ -80,6 +79,31 @@ impl PdfExporter {
         let page_count = rendered.pages.len();
         let page_ids: Vec<Ref> = (0..page_count).map(|_| alloc.next()).collect();
         let content_ids: Vec<Ref> = (0..page_count).map(|_| alloc.next()).collect();
+
+        // Letterhead seal: one shared `/Image` XObject (+ optional alpha `/SMask`) reused by
+        // every page that draws it (Page 1 only in practice).
+        let seal_image = rendered
+            .pages
+            .iter()
+            .any(|p| p.seal.is_some())
+            .then(|| PdfImage::for_letterhead(doc.letterhead.custom_seal_path.as_deref()));
+        let seal_id = seal_image.as_ref().map(|_| alloc.next());
+        let seal_mask_id = seal_image
+            .as_ref()
+            .and_then(|img| img.alpha.as_ref())
+            .map(|_| alloc.next());
+        // Optional right-hand unit seal: only drawn when its file loads (no fallback image).
+        let unit_image = rendered
+            .pages
+            .iter()
+            .any(|p| p.unit_seal.is_some())
+            .then(|| PdfImage::for_unit_seal(doc.letterhead.unit_seal_path.as_deref()))
+            .flatten();
+        let unit_id = unit_image.as_ref().map(|_| alloc.next());
+        let unit_mask_id = unit_image
+            .as_ref()
+            .and_then(|img| img.alpha.as_ref())
+            .map(|_| alloc.next());
 
         // Pre-allocate optional unsigned AcroForm /Sig widget annotations per SignatureRect.
         let mut sig_widgets: Vec<ReservedSigWidget> = Vec::new();
@@ -175,7 +199,7 @@ impl PdfExporter {
 
         // Pages & Content Streams.
         for (i, page) in rendered.pages.iter().enumerate() {
-            let content_buf = render_page_content(page);
+            let content_buf = render_page_content(page, seal_image.as_ref(), unit_image.as_ref());
             pdf.stream(content_ids[i], content_buf.as_slice());
 
             let mut pdf_page = pdf.page(page_ids[i]);
@@ -189,6 +213,19 @@ impl PdfExporter {
             }
 
             let mut resources = pdf_page.resources();
+            {
+                let daf = seal_id.zip(page.seal);
+                let unit = unit_id.zip(page.unit_seal);
+                if daf.is_some() || unit.is_some() {
+                    let mut xobjects = resources.x_objects();
+                    if let Some((id, _)) = daf {
+                        xobjects.pair(Name(b"Seal"), id);
+                    }
+                    if let Some((id, _)) = unit {
+                        xobjects.pair(Name(b"UnitSeal"), id);
+                    }
+                }
+            }
             let mut fonts = resources.fonts();
             fonts.pair(Name(b"F1"), font_times_roman_id);
             fonts.pair(Name(b"F2"), font_times_bold_id);
@@ -196,6 +233,14 @@ impl PdfExporter {
             fonts.pair(Name(b"F4"), font_helvetica_bold_id);
             fonts.finish();
             resources.finish();
+        }
+
+        // Seal image XObject (+ alpha soft mask).
+        if let (Some(img), Some(id)) = (&seal_image, seal_id) {
+            write_seal_image(&mut pdf, id, seal_mask_id, img);
+        }
+        if let (Some(img), Some(id)) = (&unit_image, unit_id) {
+            write_seal_image(&mut pdf, id, unit_mask_id, img);
         }
 
         // Reserved Unsigned Signature Field Widgets & Empty Normal Appearance Streams.
@@ -286,14 +331,21 @@ fn write_standard_type1_font(pdf: &mut Pdf, id: Ref, base_font: &[u8]) {
         .encoding_predefined(Name(b"WinAnsiEncoding"));
 }
 
-fn render_page_content(page: &RenderedPage) -> pdf_writer::Buf {
+fn render_page_content(
+    page: &RenderedPage,
+    seal_image: Option<&PdfImage>,
+    unit_image: Option<&PdfImage>,
+) -> pdf_writer::Buf {
     let mut content = Content::new();
     // AFH 33-337 specifies black ink (#000000) for all text and graphic elements.
     content.set_fill_gray(0.0);
     content.set_stroke_gray(0.0);
 
-    if let Some(seal) = page.seal {
-        draw_vector_seal(&mut content, seal, page.height_pt);
+    if let (Some(seal), Some(img)) = (page.seal, seal_image) {
+        draw_seal_image(&mut content, Name(b"Seal"), seal, img, page.height_pt);
+    }
+    if let (Some(seal), Some(img)) = (page.unit_seal, unit_image) {
+        draw_seal_image(&mut content, Name(b"UnitSeal"), seal, img, page.height_pt);
     }
 
     for elem in &page.elements {
@@ -362,61 +414,57 @@ fn resolve_element_x_and_width(elem: &RenderedElement) -> (f32, f32) {
     }
 }
 
-/// Draws a minimalist monochrome vector USAF/DoD seal emblem placeholder within `seal`
-/// (outer double ring + centered 5-pointed star).
-fn draw_vector_seal(content: &mut Content, seal: LayoutRect, page_height_pt: f32) {
-    let cx = seal.x_pt + seal.width_pt * 0.5;
-    let cy = page_height_pt - (seal.y_pt + seal.height_pt * 0.5);
-    let radius = seal.width_pt.min(seal.height_pt) * 0.5;
-    if radius <= 0.0 {
+/// Paints a seal image (aspect-preserving, centered) inside its layout rect.
+fn draw_seal_image(
+    content: &mut Content,
+    name: Name,
+    seal: LayoutRect,
+    img: &PdfImage,
+    page_height_pt: f32,
+) {
+    let (dx, dy, w, h) = img.fit_within(seal.width_pt, seal.height_pt);
+    if w <= 0.0 || h <= 0.0 {
         return;
     }
-
+    let x = seal.x_pt + dx;
+    let y = page_height_pt - (seal.y_pt + dy + h);
     content.save_state();
-    content.set_stroke_gray(0.0);
-    content.set_fill_gray(0.0);
-
-    // Outer ring.
-    content.set_line_width(1.2);
-    append_circle_path(content, cx, cy, radius * 0.92);
-    content.stroke();
-
-    // Inner ring.
-    content.set_line_width(0.6);
-    append_circle_path(content, cx, cy, radius * 0.78);
-    content.stroke();
-
-    // Subtle central 5-pointed star (monochrome outline).
-    let outer_r = radius * 0.44;
-    let inner_r = outer_r * 0.381_966;
-    content.set_line_width(0.8);
-    for i in 0..10 {
-        let angle = PI * 0.5 + (i as f32) * (PI / 5.0);
-        let r = if i % 2 == 0 { outer_r } else { inner_r };
-        let px = cx + r * angle.cos();
-        let py = cy + r * angle.sin();
-        if i == 0 {
-            content.move_to(px, py);
-        } else {
-            content.line_to(px, py);
-        }
-    }
-    content.close_path();
-    content.stroke();
-
+    content.transform([w, 0.0, 0.0, h, x, y]);
+    content.x_object(name);
     content.restore_state();
 }
 
-/// Appends a 4-segment cubic Bézier circle path centered at `(cx, cy)` with radius `r`.
-fn append_circle_path(content: &mut Content, cx: f32, cy: f32, r: f32) {
-    const KAPPA: f32 = 0.552_284_8;
-    let k = r * KAPPA;
-    content.move_to(cx + r, cy);
-    content.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
-    content.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
-    content.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
-    content.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
-    content.close_path();
+/// Writes the seal as an `/Image` XObject (and its 8-bit alpha as an `/SMask` image).
+fn write_seal_image(pdf: &mut Pdf, id: Ref, mask_id: Option<Ref>, img: &PdfImage) {
+    let (data, filter) = match &img.color {
+        Samples::Jpeg(b) => (b.as_slice(), Filter::DctDecode),
+        Samples::Flate(b) => (b.as_slice(), Filter::FlateDecode),
+    };
+    {
+        let mut image = pdf.image_xobject(id, data);
+        image.filter(filter);
+        image.width(img.width as i32);
+        image.height(img.height as i32);
+        if img.gray {
+            image.color_space().device_gray();
+        } else {
+            image.color_space().device_rgb();
+        }
+        image.bits_per_component(8);
+        image.interpolate(true);
+        if let Some(mask) = mask_id {
+            image.s_mask(mask);
+        }
+    }
+    if let (Some(mask), Some(alpha)) = (mask_id, img.alpha.as_deref()) {
+        let mut m = pdf.image_xobject(mask, alpha);
+        m.filter(Filter::FlateDecode);
+        m.width(img.width as i32);
+        m.height(img.height as i32);
+        m.color_space().device_gray();
+        m.bits_per_component(8);
+        m.interpolate(true);
+    }
 }
 
 /// Encodes a UTF-8 string into PDF `WinAnsiEncoding` (Windows-1252) bytes.
@@ -513,6 +561,8 @@ mod tests {
             department_line: "DEPARTMENT OF THE AIR FORCE".into(),
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
+            custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.paragraphs = vec![
             Paragraph::new(
@@ -553,6 +603,8 @@ mod tests {
             department_line: "DEPARTMENT OF THE AIR FORCE".into(),
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
+            custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.memorandum_for = vec!["79 FS/CC".into(), "55 FS/CC".into()];
         doc.attention = Some("Maj Thomas Moore".into());
@@ -636,7 +688,11 @@ mod tests {
             let Some(end) = after.find("\nendstream") else {
                 break;
             };
-            streams.push(after[..end].to_string());
+            // Skip binary image XObject streams (letterhead seal); keep page content only.
+            let dict_start = rest[..start].rfind("obj").unwrap_or(0);
+            if !rest[dict_start..start].contains("/Subtype /Image") {
+                streams.push(after[..end].to_string());
+            }
             rest = &after[end + "\nendstream".len()..];
         }
         streams
@@ -691,9 +747,160 @@ mod tests {
         // MFR omits FROM:, and single-page MFR has no AcroForm by default.
         assert!(!page1.contains("FROM:"));
         assert!(!pdf_text.contains("/AcroForm"));
-        // Vector seal drawn via Bézier curves `c` and stroke `S`.
-        assert!(page1.contains(" c\n"));
-        assert!(page1.contains("\nS\n"));
+        // The real DAF seal is painted as an image XObject (no vector placeholder circle).
+        assert!(page1.contains("/Seal Do"));
+        assert!(!page1.contains(" c\n"));
+    }
+
+    /// Splits the PDF into `(dictionary text, stream bytes)` for every image XObject.
+    fn image_xobjects(pdf: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let marker = b"/Subtype /Image";
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(pos) = pdf[from..].windows(marker.len()).position(|w| w == marker) {
+            let at = from + pos;
+            let obj_start = pdf[..at].windows(3).rposition(|w| w == b"obj").unwrap();
+            let s_pos = at + pdf[at..].windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+            let e_pos = s_pos + pdf[s_pos..].windows(10).position(|w| w == b"\nendstream").unwrap();
+            out.push((
+                String::from_utf8_lossy(&pdf[obj_start..s_pos]).into_owned(),
+                pdf[s_pos..e_pos].to_vec(),
+            ));
+            from = e_pos;
+        }
+        out
+    }
+
+    #[test]
+    fn default_daf_seal_is_embedded_as_image_xobject_with_alpha_smask() {
+        let doc = sample_mfr();
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/XObject <<"), "page resources must expose the seal XObject");
+
+        let images = image_xobjects(&bytes);
+        assert_eq!(images.len(), 2, "color image + alpha soft mask");
+        let (dict, data) = &images[0];
+        assert!(dict.contains("/Width 512") && dict.contains("/Height 512"));
+        assert!(dict.contains("/ColorSpace /DeviceGray"), "DAF seal is grayscale");
+        assert!(dict.contains("/Filter /FlateDecode") && dict.contains("/SMask "));
+        // Valid zlib stream, decompressing to exactly 512*512 gray samples.
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+        assert_eq!(raw.len(), 512 * 512);
+        // Transparent corners + ink somewhere => real seal, not a blank square.
+        let (_, mask) = &images[1];
+        let alpha = miniz_oxide::inflate::decompress_to_vec_zlib(mask).unwrap();
+        assert_eq!(alpha.len(), 512 * 512);
+        assert_eq!(alpha[0], 0, "corner must be transparent");
+        assert!(alpha.iter().filter(|&&a| a > 200).count() > 20_000);
+
+        // Seal is placed in the 1" square at (0.5", 0.5") from the top-left: 72 0 0 72 36 684.
+        let streams = extract_streams(&bytes);
+        assert!(streams[0].contains("72 0 0 72 36 684 cm\n/Seal Do"));
+    }
+
+    fn write_test_png(path: &std::path::Path, w: u32, h: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(file, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [10, 20, 30, if i % 2 == 0 { 255 } else { 0 }]).collect();
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
+    }
+
+    #[test]
+    fn unit_seal_is_drawn_upper_right_in_addition_to_the_daf_seal() {
+        let dir = std::env::temp_dir().join(format!("mfr-pdf-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unit = dir.join("unit.png");
+        write_test_png(&unit, 4, 4);
+
+        let mut doc = sample_mfr();
+        doc.letterhead.unit_seal_path = Some(unit.to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        // DAF (color + mask) + unit (color + mask) image XObjects.
+        assert_eq!(image_xobjects(&bytes).len(), 4);
+        let page1 = &extract_streams(&bytes)[0];
+        assert!(page1.contains("72 0 0 72 36 684 cm\n/Seal Do"), "{page1}");
+        // 0.5" from the right edge: 612 - 36 - 72 = 504.
+        assert!(page1.contains("72 0 0 72 504 684 cm\n/UnitSeal Do"), "{page1}");
+        assert!(String::from_utf8_lossy(&bytes).contains("/UnitSeal "));
+
+        // Unit seal works with the DAF seal hidden, and replacing the DAF seal keeps both.
+        doc.letterhead.show_seal = false;
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let page1 = &extract_streams(&bytes)[0];
+        assert!(!page1.contains("/Seal Do") && page1.contains("/UnitSeal Do"));
+        assert_eq!(image_xobjects(&bytes).len(), 2);
+
+        // Missing unit seal file => nothing drawn (no placeholder, no DAF fallback on the right).
+        doc.letterhead.show_seal = true;
+        doc.letterhead.unit_seal_path = Some(dir.join("gone.png").to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        assert!(!extract_streams(&bytes)[0].contains("/UnitSeal"));
+        assert_eq!(image_xobjects(&bytes).len(), 2);
+
+        // Plain bond never shows a unit seal.
+        doc.letterhead.unit_seal_path = Some(unit.to_string_lossy().into_owned());
+        doc.letterhead.mode = LetterheadMode::PlainBond;
+        assert!(image_xobjects(&PdfExporter::new().render(&doc).unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn show_seal_false_embeds_no_image() {
+        let mut doc = sample_mfr();
+        doc.letterhead.show_seal = false;
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        assert!(image_xobjects(&bytes).is_empty());
+        assert!(!String::from_utf8_lossy(&bytes).contains("/Seal"));
+    }
+
+    #[test]
+    fn custom_png_and_jpeg_seals_are_embedded_and_bad_paths_fall_back() {
+        let dir = std::env::temp_dir().join(format!("mfr-pdf-seal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2x1 opaque RGB PNG (red, blue) built with the same `png` crate used to decode.
+        let png_path = dir.join("unit.png");
+        {
+            let file = std::fs::File::create(&png_path).unwrap();
+            let mut enc = png::Encoder::new(file, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[255, 0, 0, 0, 0, 255]).unwrap();
+        }
+        let mut doc = sample_mfr();
+        doc.letterhead.custom_seal_path = Some(png_path.to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let images = image_xobjects(&bytes);
+        assert_eq!(images.len(), 1, "opaque PNG needs no soft mask");
+        assert!(images[0].0.contains("/Width 2") && images[0].0.contains("/Height 1"));
+        assert!(images[0].0.contains("/ColorSpace /DeviceRGB"));
+        assert!(!images[0].0.contains("/SMask"));
+        // 2:1 image is letterboxed (aspect preserved) inside the 72 pt square.
+        let streams = extract_streams(&bytes);
+        assert!(streams[0].contains("72 0 0 36 36 702 cm\n/Seal Do"), "{}", streams[0]);
+
+        // JPEG passes through untouched via /DCTDecode.
+        let jpg_path = dir.join("unit.jpg");
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 8, 0x00, 8, 0x03]);
+        jpg.extend_from_slice(&[0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+        std::fs::write(&jpg_path, &jpg).unwrap();
+        doc.letterhead.custom_seal_path = Some(jpg_path.to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let images = image_xobjects(&bytes);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].0.contains("/Filter /DCTDecode"));
+        assert_eq!(images[0].1, jpg);
+
+        // Missing file => packaged DAF seal.
+        doc.letterhead.custom_seal_path = Some(dir.join("gone.png").to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        assert!(image_xobjects(&bytes)[0].0.contains("/Width 512"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -707,7 +914,8 @@ mod tests {
             let page1 = &streams[0];
             assert!(!page1.contains("DEPARTMENT OF THE AIR FORCE"));
             assert!(!page1.contains("20TH FIGHTER WING"));
-            assert!(!page1.contains(" c\n"), "seal must not be drawn");
+            assert!(!page1.contains("/Seal Do"), "seal must not be drawn");
+            assert!(image_xobjects(&bytes).is_empty());
             assert!(page1.contains("(15 October 2026) Tj"));
         }
     }

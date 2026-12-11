@@ -22,7 +22,7 @@ use chrono::Local;
 use gpui::{
     App, BoxShadow, Context, Div, Entity, FontWeight, Focusable, Hsla, MouseButton,
     MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, WeakEntity, Window,
-    canvas, div, hsla, point, prelude::*, px,
+    canvas, div, hsla, img, point, prelude::*, px,
 };
 use mfr_core::{
     AttachmentItem, CourtesyCopyItem, DateFormat, LetterheadMode, MfrDocument, OriginAddress,
@@ -1621,16 +1621,34 @@ impl DocumentCanvas {
                 },
             ]);
         if let Some(seal) = page.seal {
+            // Real DAF seal (or the user's uploaded unit seal), aspect-fit inside the seal rect.
             paper = paper.child(
                 div()
+                    .id("letterhead-seal")
                     .absolute()
                     .left(px(seal.x_pt * s))
                     .top(px(seal.y_pt * s))
                     .w(px(seal.width_pt * s))
                     .h(px(seal.height_pt * s))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(t.paper_ink.opacity(0.25)),
+                    .child(
+                        img(crate::seal::seal_image(f.doc.letterhead.custom_seal_path.as_deref()))
+                            .size_full(),
+                    ),
+            );
+        }
+        if let Some(rect) = page.unit_seal
+            && let Some(image) = crate::seal::load_cached(f.doc.letterhead.unit_seal_path.as_deref())
+        {
+            // Optional unit seal at the upper right (skipped when the file is gone).
+            paper = paper.child(
+                div()
+                    .id("letterhead-unit-seal")
+                    .absolute()
+                    .left(px(rect.x_pt * s))
+                    .top(px(rect.y_pt * s))
+                    .w(px(rect.width_pt * s))
+                    .h(px(rect.height_pt * s))
+                    .child(img(image).size_full()),
             );
         }
         for (el, block) in page.elements.iter().zip(map) {

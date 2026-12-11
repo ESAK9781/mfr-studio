@@ -9,3 +9,7 @@ mfr-core.workspace = true
 mfr-layout.workspace = true
 pdf-writer = "0.15"
 thiserror.workspace = true
+# Minimal PNG decoder + zlib deflate for the letterhead seal `/Image` XObject
+# (both already in the dependency tree via GPUI; no codecs beyond PNG are enabled).
+png = { version = "0.18", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
