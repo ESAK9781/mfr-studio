@@ -1,4 +1,4 @@
-//! Heading rules: `TNQ-HDR-001` .. `TNQ-HDR-008`.
+//! Heading rules: `TNQ-HDR-001` .. `TNQ-HDR-011`.
 
 use mfr_core::{DateFormat, DocumentKind, MfrDocument, to_title_case};
 
@@ -119,7 +119,10 @@ pub(crate) fn check(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     }
 
     check_hq(doc, out);
+    check_missing_hq(doc, out);
     check_uppercase_addressees(doc, out);
+    check_zip_plus_four(doc, out);
+    check_distribution_addressing(doc, out);
 
     // TNQ-HDR-008: FROM: is required on Official / IN TURN / Indorsement memorandums.
     let has_from = doc
@@ -168,6 +171,140 @@ fn check_uppercase_addressees(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
     }
     if doc.indorsements.iter().any(|i| has_lowercase(&i.memorandum_for)) {
         flag("Indorsement MEMORANDUM FOR addressees", "Indorsement");
+    }
+    // The originator's and each indorser's ORG/SYMBOL are uppercase too (pp. 166, 182).
+    if !doc.kind.omits_from_line()
+        && doc
+            .from
+            .as_ref()
+            .is_some_and(|f| has_lowercase(&f.org_symbol))
+    {
+        flag("The FROM: ORG/SYMBOL", "FROM");
+    }
+    if doc.indorsements.iter().any(|i| has_lowercase(&i.office_symbol)) {
+        flag("Indorsement office symbols", "Indorsement");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TNQ-HDR-009: ZIP+4 in the FROM: city line
+// ---------------------------------------------------------------------------
+
+fn check_zip_plus_four(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
+    if doc.kind.omits_from_line() {
+        return;
+    }
+    let Some(csz) = doc.from.as_ref().and_then(|f| f.city_state_zip.as_deref()) else {
+        return;
+    };
+    let last = csz.split_whitespace().last().unwrap_or("");
+    if last.len() == 5 && last.bytes().all(|b| b.is_ascii_digit()) {
+        out.push(Diagnostic::new(
+            "TNQ-HDR-009",
+            Severity::Warning,
+            format!("Use the full ZIP+4 code in the FROM: address (\"{last}-XXXX\")."),
+            "AFH 33-337, p. 166",
+            DiagnosticTarget::Header("FROM"),
+            None,
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TNQ-HDR-010: MEMORANDUM FOR DISTRIBUTION <-> DISTRIBUTION: list
+// ---------------------------------------------------------------------------
+
+fn check_distribution_addressing(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
+    if doc.kind.omits_from_line() {
+        return;
+    }
+    let addressed = doc
+        .memorandum_for
+        .iter()
+        .any(|r| r.trim().eq_ignore_ascii_case("DISTRIBUTION"));
+    let listed = doc.distribution.iter().any(|d| !d.trim().is_empty());
+    let message = match (addressed, listed) {
+        (true, false) => "MEMORANDUM FOR DISTRIBUTION requires a DISTRIBUTION: list in the closing.",
+        (false, true) => {
+            "A DISTRIBUTION: list is used with MEMORANDUM FOR DISTRIBUTION; address the memorandum to DISTRIBUTION or list the addressees in MEMORANDUM FOR."
+        }
+        _ => return,
+    };
+    out.push(Diagnostic::new(
+        "TNQ-HDR-010",
+        Severity::Warning,
+        message,
+        "AFH 33-337, pp. 165, 173",
+        DiagnosticTarget::Header("DISTRIBUTION"),
+        None,
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// TNQ-HDR-011: HQ omitted on MAJCOM / HAF staff office symbols
+// ---------------------------------------------------------------------------
+
+/// Organizations whose staff offices take `HQ` (`HQ ACC/A3`, `HQ USAF/A4`).
+fn takes_hq(org: &str) -> bool {
+    let org = org.to_ascii_uppercase();
+    org == "USAF" || MAJCOMS.contains(&org.as_str())
+}
+
+/// First MAJCOM / HAF staff office symbol in `text` written without `HQ` (`ACC/A3`).
+/// Commander and Vice Commander offices (`ACC/CC`, `AMC/CV`) never take `HQ` (TNQ-HDR-006).
+pub(crate) fn missing_hq(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for (i, raw) in tokens.iter().enumerate() {
+        let token = raw.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+        let Some((org, office)) = token.split_once('/') else {
+            continue;
+        };
+        if !takes_hq(org) || is_majcom_command_office(token) {
+            continue;
+        }
+        if office.is_empty() {
+            continue;
+        }
+        let prev = i
+            .checked_sub(1)
+            .map(|p| tokens[p].trim_start_matches('(').to_ascii_lowercase());
+        if !matches!(prev.as_deref(), Some("hq" | "headquarters")) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn check_missing_hq(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
+    let mut flag = |text: &str, target: DiagnosticTarget| {
+        if let Some(symbol) = missing_hq(text) {
+            out.push(Diagnostic::new(
+                "TNQ-HDR-011",
+                Severity::Warning,
+                format!("Use HQ with MAJCOM and HAF staff office symbols: \"HQ {symbol}\"."),
+                "AFH 33-337, p. 165",
+                target,
+                None,
+            ));
+        }
+    };
+    for r in &doc.memorandum_for {
+        flag(r, DiagnosticTarget::Header("MEMORANDUM FOR"));
+    }
+    if !doc.kind.omits_from_line()
+        && let Some(from) = &doc.from
+    {
+        flag(&from.org_symbol, DiagnosticTarget::Header("FROM"));
+    }
+    for cc in &doc.courtesy_copies {
+        flag(&cc.recipient, DiagnosticTarget::Header("cc"));
+    }
+    for d in &doc.distribution {
+        flag(d, DiagnosticTarget::Header("DISTRIBUTION"));
+    }
+    for ind in &doc.indorsements {
+        flag(&ind.office_symbol, DiagnosticTarget::Header("Indorsement"));
+        flag(&ind.memorandum_for, DiagnosticTarget::Header("Indorsement"));
     }
 }
 
@@ -461,6 +598,9 @@ fn check_hq(doc: &MfrDocument, out: &mut Vec<Diagnostic>) {
             flag(&sig.title_or_office_line, DiagnosticTarget::Signature);
         }
     }
+    for sig in doc.decision_blocks.iter().filter_map(|d| d.signature.as_ref()) {
+        flag(&sig.title_or_office_line, DiagnosticTarget::Signature);
+    }
 }
 
 #[cfg(test)]
@@ -737,4 +877,74 @@ mod tests {
         doc.kind = DocumentKind::MfrSeparatePage;
         assert!(!ids(&doc).contains(&"TNQ-HDR-008"));
     }
+
+    #[test]
+    fn hdr_002_flags_all_caps_subjects_but_keeps_acronyms() {
+        let mut doc = MfrDocument::new_mfr("REQUEST FOR TDY FUNDING FOR THE USAF CAC OFFICE");
+        assert!(ids(&doc).contains(&"TNQ-HDR-002"));
+        crate::apply_fix(&mut doc, &FixAction::TitleCaseSubject);
+        assert_eq!(doc.subject, "Request for TDY Funding for the USAF CAC Office");
+        assert!(!ids(&doc).contains(&"TNQ-HDR-002"));
+        // Genuine all-acronym subjects are not flagged.
+        let doc = MfrDocument::new_mfr("USAF MFR");
+        assert!(!ids(&doc).contains(&"TNQ-HDR-002"));
+    }
+
+    #[test]
+    fn hdr_007_from_and_indorsement_office_symbols_uppercase() {
+        let mut doc = official();
+        doc.from.as_mut().unwrap().org_symbol = "20 fw/cc".into();
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        assert!(d.iter().any(|d| d.rule_id == "TNQ-HDR-007" && d.target == DiagnosticTarget::Header("FROM")));
+        doc.from.as_mut().unwrap().org_symbol = "20 FW/CC".into();
+        assert!(!ids(&doc).contains(&"TNQ-HDR-007"));
+        doc.add_indorsement("20 og/cc", "20 FW/CC").paragraphs[0].text = "Concur; DSN 555-1234.".into();
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        assert!(d.iter().any(|d| d.rule_id == "TNQ-HDR-007" && d.target == DiagnosticTarget::Header("Indorsement")));
+    }
+
+    #[test]
+    fn hdr_009_from_address_needs_zip_plus_four() {
+        let mut doc = official();
+        doc.from.as_mut().unwrap().city_state_zip = Some("Maxwell AFB AL  36112".into());
+        assert!(ids(&doc).contains(&"TNQ-HDR-009"));
+        doc.from.as_mut().unwrap().city_state_zip = Some("Maxwell AFB AL  36112-6430".into());
+        assert!(!ids(&doc).contains(&"TNQ-HDR-009"));
+    }
+
+    #[test]
+    fn hdr_010_memorandum_for_distribution_matches_distribution_list() {
+        let mut doc = official();
+        doc.memorandum_for = vec!["DISTRIBUTION".into()];
+        assert!(ids(&doc).contains(&"TNQ-HDR-010"));
+        doc.distribution = vec!["20 OG/CC".into(), "20 MSG/CC".into()];
+        assert!(!ids(&doc).contains(&"TNQ-HDR-010"));
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        assert!(ids(&doc).contains(&"TNQ-HDR-010"));
+        doc.distribution.clear();
+        assert!(!ids(&doc).contains(&"TNQ-HDR-010"));
+    }
+
+    #[test]
+    fn hdr_011_hq_required_on_majcom_and_haf_staff_symbols() {
+        assert_eq!(missing_hq("ACC/A3").as_deref(), Some("ACC/A3"));
+        assert_eq!(missing_hq("USAF/A4").as_deref(), Some("USAF/A4"));
+        assert_eq!(missing_hq("42 ABW/JA  (ACC/A3)").as_deref(), Some("ACC/A3"));
+        assert!(missing_hq("HQ ACC/A3").is_none());
+        assert!(missing_hq("Headquarters USAF/A4").is_none());
+        assert!(missing_hq("ACC/CC").is_none(), "commanders never take HQ");
+        assert!(missing_hq("AMC/CV").is_none());
+        assert!(missing_hq("20 FW/CC").is_none());
+        assert!(missing_hq("SAF/AQ").is_none());
+
+        let mut doc = official();
+        doc.memorandum_for = vec!["ACC/A3".into()];
+        let d = lint_document(&doc, &compute_layout_metrics(&doc));
+        let hit = d.iter().find(|d| d.rule_id == "TNQ-HDR-011").unwrap();
+        assert_eq!(hit.reference, "AFH 33-337, p. 165");
+        assert!(hit.message.contains("HQ ACC/A3"));
+        doc.memorandum_for = vec!["HQ ACC/A3".into()];
+        assert!(!ids(&doc).contains(&"TNQ-HDR-011"));
+    }
 }
+

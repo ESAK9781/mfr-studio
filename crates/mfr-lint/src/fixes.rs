@@ -116,12 +116,13 @@ pub fn apply_fix(doc: &mut MfrDocument, fix: &FixAction) {
     }
 }
 
-/// Every signature block: primary, junior (dual) and each indorsement's.
+/// Every signature block: primary, junior (dual), each indorsement's and each approver's.
 fn signatures_mut(doc: &mut MfrDocument) -> Vec<&mut SignatureBlock> {
     [&mut doc.signature, &mut doc.dual_signature_left]
         .into_iter()
         .flatten()
         .chain(doc.indorsements.iter_mut().filter_map(|i| i.signature.as_mut()))
+        .chain(doc.decision_blocks.iter_mut().filter_map(|d| d.signature.as_mut()))
         .collect()
 }
 
@@ -213,8 +214,10 @@ mod tests {
         assert_eq!(applied, 8);
 
         // SIG-002 is driven by the (stale) metrics; everything the document controls is fixed.
+        // Only the MFR's `, Rank, Service` (TNQ-SIG-009, no auto-fix) remains for the author.
         metrics.signature_orphaned = false;
-        assert!(lint_document(&doc, &metrics).is_empty());
+        let remaining: Vec<_> = lint_document(&doc, &metrics).into_iter().map(|d| d.rule_id).collect();
+        assert_eq!(remaining, vec!["TNQ-SIG-009"]);
         assert!(doc.from.is_none());
         assert_eq!(doc.subject, "Review of the Plan");
         assert_eq!(doc.memorandum_for, vec!["AMC/CV"]);

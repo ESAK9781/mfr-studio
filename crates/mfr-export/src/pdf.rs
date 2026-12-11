@@ -125,7 +125,7 @@ impl PdfExporter {
                         } else {
                             format!("SignaturePrimary{primary_count}")
                         };
-                        (name, "Primary Signer Digital Signature")
+                        (name, "Primary Signer Digital Signature".to_string())
                     }
                     SignatureRole::Junior => {
                         junior_count += 1;
@@ -134,8 +134,17 @@ impl PdfExporter {
                         } else {
                             format!("SignatureJunior{junior_count}")
                         };
-                        (name, "Junior Signer Digital Signature")
+                        (name, "Junior Signer Digital Signature".to_string())
                     }
+                    // Field names are unique per indorsement / decision block (1-based).
+                    SignatureRole::Indorser(k) => (
+                        format!("SignatureIndorser{}", k + 1),
+                        format!("Indorsement {} Signer Digital Signature", k + 1),
+                    ),
+                    SignatureRole::Approver(k) => (
+                        format!("SignatureApprover{}", k + 1),
+                        format!("Decision {} Approver Digital Signature", k + 1),
+                    ),
                 };
                 page_annots[sig.page_index].push(field_id);
                 sig_widgets.push(ReservedSigWidget {
@@ -257,7 +266,7 @@ impl PdfExporter {
             field
                 .field_type(FieldType::Signature)
                 .partial_name(TextStr(&widget.field_name))
-                .alternate_name(TextStr(widget.alt_name));
+                .alternate_name(TextStr(&widget.alt_name));
 
             let mut annot = field.into_annotation();
             annot
@@ -322,7 +331,7 @@ struct ReservedSigWidget {
     ap_xobj_id: Ref,
     rect: SignatureRect,
     field_name: String,
-    alt_name: &'static str,
+    alt_name: String,
 }
 
 fn write_standard_type1_font(pdf: &mut Pdf, id: Ref, base_font: &[u8]) {

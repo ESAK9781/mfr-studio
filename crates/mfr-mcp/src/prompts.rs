@@ -37,7 +37,7 @@ pub fn list() -> Value {
                     },
                     {
                         "name": "document_kind",
-                        "description": "Document kind (MfrSeparatePage [default], OfficialMemo, InTurnMemo, MfrExplanatoryNote, MfrCompactNote, IndorsementMemo).",
+                        "description": "Document kind (MfrSeparatePage [default], OfficialMemo, InTurnMemo, MfrExplanatoryNote, MfrCompactNote, IndorsementMemo, DecisionMemo).",
                         "required": false,
                     },
                     {

@@ -401,7 +401,8 @@ impl PersonRecord {
             },
             DocumentKind::OfficialMemo
             | DocumentKind::InTurnMemo
-            | DocumentKind::IndorsementMemo => {
+            | DocumentKind::IndorsementMemo
+            | DocumentKind::DecisionMemo => {
                 // Civilians sign with grade and "DAF" (AFH 33-337 p. 170): `GS-15, DAF`.
                 let civilian = matches!(self.rank, Rank::Gs(_) | Rank::Ses | Rank::Civilian);
                 let air_force = matches!(

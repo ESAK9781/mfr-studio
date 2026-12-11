@@ -1,7 +1,10 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::document::{DocumentKind, MfrDocument, OriginAddress, Paragraph, SignatureBlock};
+use crate::document::{
+    DecisionBlock, DecisionStyle, DocumentKind, MfrDocument, OriginAddress, Paragraph,
+    SignatureBlock,
+};
 use crate::person::PersonRecord;
 
 /// Reusable template descriptor for fast MFR creation.
@@ -51,6 +54,18 @@ pub fn builtin_templates() -> Vec<TemplateSpec> {
             name: "IN TURN Coordination Memo".into(),
             description: "Sequential routing memorandum addressed to multiple offices IN TURN.".into(),
             kind: DocumentKind::InTurnMemo,
+        },
+        TemplateSpec {
+            id: "decision-request-memo".into(),
+            name: "Request / Decision Memo".into(),
+            description: "Purpose, background, discussion, and recommendation closing with an APPROVE / DISAPPROVE decision block.".into(),
+            kind: DocumentKind::DecisionMemo,
+        },
+        TemplateSpec {
+            id: "indorsement-memo".into(),
+            name: "Indorsement Memorandum".into(),
+            description: "Official memorandum routed for action with a 1st Ind (AFH 33-337 p. 182).".into(),
+            kind: DocumentKind::IndorsementMemo,
         },
         TemplateSpec {
             id: "trip-report".into(),
@@ -163,6 +178,47 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                     "If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.",
                 ),
             ];
+            doc
+        }
+        "decision-request-memo" => {
+            let mut doc = MfrDocument::new_mfr("Request for [Action / Approval]");
+            doc.kind = DocumentKind::DecisionMemo;
+            doc.memorandum_for = vec!["ORG/CC".into()];
+            doc.from = Some(OriginAddress {
+                org_symbol: "ORG/SYMBOL".into(),
+                street_address: None,
+                city_state_zip: None,
+            });
+            doc.paragraphs = vec![
+                Paragraph::new(0, "Purpose: Request approval of [action / proposal]."),
+                Paragraph::new(0, "Background: [Relevant history, requirement, and authority]."),
+                Paragraph::new(0, "Discussion: [Options considered, costs, and impacts]."),
+                Paragraph::new(
+                    0,
+                    "Recommendation: Approve [recommended course of action]. If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.",
+                ),
+            ];
+            doc.decision_blocks = vec![DecisionBlock::new(DecisionStyle::ApproveDisapprove)];
+            doc
+        }
+        "indorsement-memo" => {
+            let mut doc = MfrDocument::new_mfr("Request for [Action]");
+            doc.kind = DocumentKind::IndorsementMemo;
+            doc.memorandum_for = vec!["ORG/SYMBOL".into()];
+            doc.from = Some(OriginAddress {
+                org_symbol: "ORG/SYMBOL".into(),
+                street_address: None,
+                city_state_zip: None,
+            });
+            doc.paragraphs = vec![
+                Paragraph::new(0, "State the request and the action required of the addressee."),
+                Paragraph::new(
+                    0,
+                    "If you have any questions, please contact [Rank Name] at DSN XXX-XXXX or [email].",
+                ),
+            ];
+            let ind = doc.add_indorsement("ORG/SYMBOL", "ORG/SYMBOL");
+            ind.paragraphs = vec![Paragraph::new(0, "Approved. [Indorser comments or action taken].")];
             doc
         }
         "trip-report" => {
@@ -335,6 +391,17 @@ pub fn expand_template_variables(doc: &mut MfrDocument, author: Option<&PersonRe
             replace_sig(sig);
         }
     }
+    for decision in &mut doc.decision_blocks {
+        if let Some(heading) = &mut decision.heading {
+            replace_in(heading);
+        }
+        if let Some(comments) = &mut decision.comments {
+            replace_in(comments);
+        }
+        if let Some(sig) = &mut decision.signature {
+            replace_sig(sig);
+        }
+    }
 
     doc.updated_at = Utc::now();
 }
@@ -445,7 +512,7 @@ mod tests {
     #[test]
     fn all_builtin_templates_instantiate_cleanly() {
         let catalog = builtin_templates();
-        assert_eq!(catalog.len(), 10);
+        assert_eq!(catalog.len(), 12);
         for spec in &catalog {
             let doc = instantiate_template(&spec.id);
             assert_eq!(doc.kind, spec.kind, "template {} kind mismatch", spec.id);
@@ -455,5 +522,23 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    #[test]
+    fn decision_request_template_seeds_approve_disapprove_block() {
+        let doc = instantiate_template("decision-request-memo");
+        assert_eq!(doc.kind, DocumentKind::DecisionMemo);
+        assert_eq!(doc.subject, "Request for [Action / Approval]");
+        assert_eq!(doc.paragraphs.len(), 4);
+        assert!(doc.paragraphs[0].text.starts_with("Purpose:"));
+        assert!(doc.paragraphs[3].text.starts_with("Recommendation:"));
+        assert_eq!(doc.decision_blocks.len(), 1);
+        assert_eq!(doc.decision_blocks[0].style, DecisionStyle::ApproveDisapprove);
+        assert!(doc.from.is_some());
+
+        let ind = instantiate_template("indorsement-memo");
+        assert_eq!(ind.kind, DocumentKind::IndorsementMemo);
+        assert_eq!(ind.indorsements.len(), 1);
+        assert_eq!(ind.indorsements[0].ordinal_label(), "1st Ind");
     }
 }

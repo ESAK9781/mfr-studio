@@ -2,8 +2,8 @@
 //! clipboard formatter for pasting cleanly into email or Word.
 
 use mfr_core::{
-    DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
-    SignatureBlock, compute_paragraph_labels, format_date,
+    DateFormat, DecisionBlock, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument,
+    Paragraph, SignatureBlock, compute_paragraph_labels, format_date,
 };
 use mfr_layout::LayoutMetrics;
 
@@ -22,9 +22,6 @@ pub const SIGNATURE_COL: usize = 42;
 
 /// Maximum width of the junior (left-margin) dual signature block, leaving a 4-space gutter.
 const DUAL_LEFT_WIDTH: usize = SIGNATURE_COL - 4;
-
-/// Maximum width of the primary (right-side) signature block.
-const SIG_RIGHT_WIDTH: usize = LINE_WIDTH - SIGNATURE_COL;
 
 /// Nominal labels used to estimate indents when a depth is skipped (as in `mfr_layout`).
 const NOMINAL_LABELS: [&str; 7] = ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"];
@@ -46,7 +43,8 @@ impl PlainTextExporter {
             DocumentKind::MfrSeparatePage
             | DocumentKind::OfficialMemo
             | DocumentKind::InTurnMemo
-            | DocumentKind::IndorsementMemo => render_standard_memo(doc),
+            | DocumentKind::IndorsementMemo
+            | DocumentKind::DecisionMemo => render_standard_memo(doc),
         }
     }
 }
@@ -71,7 +69,8 @@ pub fn export_clipboard_text(doc: &MfrDocument) -> String {
         DocumentKind::MfrSeparatePage
         | DocumentKind::OfficialMemo
         | DocumentKind::InTurnMemo
-        | DocumentKind::IndorsementMemo => render_clipboard_standard(doc),
+        | DocumentKind::IndorsementMemo
+        | DocumentKind::DecisionMemo => render_clipboard_standard(doc),
     }
 }
 
@@ -144,10 +143,10 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     if !doc.kind.omits_from_line()
         && let Some(from) = &doc.from
     {
-        let org = from.org_symbol.trim();
+        let org = from.org_symbol.trim().to_uppercase();
         if !org.is_empty() {
             out.push_str("\nFROM:  ");
-            out.push_str(org);
+            out.push_str(&org);
             out.push('\n');
             if let Some(street) = &from.street_address {
                 let s = street.trim();
@@ -212,8 +211,16 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         || doc.dual_signature_left.is_some()
         || doc.authority_line.as_deref().is_some_and(|a| !a.trim().is_empty());
 
-    // Closing elements: Attachments, cc:, DISTRIBUTION:
+    // Closing elements: Attachments, cc:, DISTRIBUTION:, then the AFD, which closes the
+    // basic memorandum ahead of any decision block or indorsement (as in the layout engine).
     push_closing_elements(&mut out, doc, has_sig);
+    push_afd(&mut out, doc, has_sig);
+
+    // Approver decision blocks (request / decision memorandums).
+    let has_closing = has_closing_elements(doc);
+    for (k, decision) in doc.decision_blocks.iter().enumerate() {
+        push_decision_block(&mut out, doc, decision, k > 0 || has_closing);
+    }
 
     // Indorsements (for IndorsementMemo or whenever populated); one that the layout engine
     // starts on a separate page gets a form feed and the p. 183 heading.
@@ -222,19 +229,71 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         push_indorsement(&mut out, doc, ind, separate.contains(&k));
     }
 
-    // Optional Automated File Designator (AFD)
-    push_afd(&mut out, doc, has_sig);
-
     out
+}
+
+/// `true` when the basic memorandum has attachments, `cc:`, `DISTRIBUTION:` or an AFD.
+fn has_closing_elements(doc: &MfrDocument) -> bool {
+    !doc.attachments.is_empty()
+        || !doc.courtesy_copies.is_empty()
+        || doc.distribution.iter().any(|d| !d.trim().is_empty())
+        || doc
+            .automated_file_designator
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty())
+}
+
+/// One approver decision block: optional heading with the date flush right, the
+/// `APPROVE / DISAPPROVE` line (a recorded decision is marked `[X]`), optional comments,
+/// 4 blank signing lines, and the approver signature block at column 42. It starts on the
+/// 3rd line below the closing elements (`after_closing`), else the 2nd line below the text.
+fn push_decision_block(out: &mut String, doc: &MfrDocument, decision: &DecisionBlock, after_closing: bool) {
+    out.push_str(if after_closing { "\n\n" } else { "\n" });
+    let heading = decision.heading.as_deref().map(str::trim).unwrap_or("");
+    let date = decision.date.map(|d| format_date(d, doc.date_format)).unwrap_or_default();
+    if !heading.is_empty() || !date.is_empty() {
+        out.push_str(&left_right_line(heading, &date, LINE_WIDTH));
+        out.push_str("\n\n");
+    }
+    out.push_str(&decision_choice_line(decision));
+    out.push('\n');
+    if let Some(comments) = decision.comments_text() {
+        out.push('\n');
+        for line in wrap_hanging("Comments:  ", 11, comments, LINE_WIDTH) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if let Some(sig) = &decision.signature {
+        push_signature_blocks(out, None, Some(sig));
+    }
+}
+
+/// `APPROVE / DISAPPROVE` with the recorded decision marked `[X]` (plain text has no underline).
+pub(crate) fn decision_choice_line(decision: &DecisionBlock) -> String {
+    let selected = decision.selected_choice();
+    decision
+        .style
+        .choices()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if selected == Some(i) { format!("[X] {c}") } else { (*c).to_string() })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn render_explanatory_note(doc: &MfrDocument) -> String {
     let mut out = String::new();
 
     // Header: `MEMO FOR RECORD` (or `MR ATTACHED` / `MR ON REVERSE`) flush left + short date flush right
+    // `MR ATTACHED` / `MR ON REVERSE` carry no date (p. 188).
     let header = explanatory_header(doc);
-    let short_date = format_date(doc.date, DateFormat::MilitaryShort);
-    out.push_str(&left_right_line(header, &short_date, LINE_WIDTH));
+    if header == "MEMO FOR RECORD" {
+        let short_date = format_date(doc.date, DateFormat::MilitaryShort);
+        out.push_str(&left_right_line(header, &short_date, LINE_WIDTH));
+    } else {
+        out.push_str(header);
+    }
     out.push('\n');
 
     // Optional references
@@ -398,11 +457,24 @@ fn push_signature_blocks(
         out.push_str("\n\n\n\n");
     }
 
+    // AFH 33-337 p. 171: a single signer whose name line does not fit between 4.5" and the
+    // right margin moves the whole block left rather than wrapping the name.
+    let sig_col = match (left, right) {
+        (None, Some(sig)) => {
+            let name_len = sig.name_line.trim().chars().count();
+            if SIGNATURE_COL + name_len > LINE_WIDTH {
+                LINE_WIDTH.saturating_sub(name_len)
+            } else {
+                SIGNATURE_COL
+            }
+        }
+        _ => SIGNATURE_COL,
+    };
     let left_lines = left
         .map(|s| format_signature_lines(s, DUAL_LEFT_WIDTH, any_stamp))
         .unwrap_or_default();
     let right_lines = right
-        .map(|s| format_signature_lines(s, SIG_RIGHT_WIDTH, any_stamp))
+        .map(|s| format_signature_lines(s, LINE_WIDTH - sig_col, any_stamp))
         .unwrap_or_default();
 
     let total_rows = left_lines.len().max(right_lines.len());
@@ -412,7 +484,7 @@ fn push_signature_blocks(
         if r.is_empty() {
             out.push_str(l);
         } else if l.is_empty() {
-            out.push_str(&" ".repeat(SIGNATURE_COL));
+            out.push_str(&" ".repeat(sig_col));
             out.push_str(r);
         } else {
             out.push_str(l);
@@ -556,7 +628,7 @@ fn push_indorsement(out: &mut String, doc: &MfrDocument, ind: &IndorsementBlock,
             out.push('\n');
         }
         out.push('\n');
-        out.push_str(&left_right_line(ind.office_symbol.trim(), &right, LINE_WIDTH));
+        out.push_str(&left_right_line(&ind.office_symbol.trim().to_uppercase(), &right, LINE_WIDTH));
         out.push('\n');
     } else {
         // 2nd line below the previous element (1 blank line, AFH 33-337 p. 182).
@@ -565,7 +637,7 @@ fn push_indorsement(out: &mut String, doc: &MfrDocument, ind: &IndorsementBlock,
         let left = if ind.office_symbol.trim().is_empty() {
             format!("{ord} Ind")
         } else {
-            format!("{ord} Ind, {}", ind.office_symbol.trim())
+            format!("{ord} Ind, {}", ind.office_symbol.trim().to_uppercase())
         };
         out.push_str(&left_right_line(&left, &right, LINE_WIDTH));
         out.push('\n');
@@ -582,7 +654,7 @@ fn push_indorsement(out: &mut String, doc: &MfrDocument, ind: &IndorsementBlock,
     push_signature_blocks(out, None, ind.signature.as_ref());
 }
 
-/// AFD: 2nd line below the last closing element / indorsement (1 blank line), or 3rd line
+/// AFD: 2nd line below the last closing element (1 blank line), or 3rd line
 /// below the signature block when it directly follows the signature (as in the layout).
 fn push_afd(out: &mut String, doc: &MfrDocument, has_sig: bool) {
     if let Some(afd) = &doc.automated_file_designator {
@@ -590,8 +662,7 @@ fn push_afd(out: &mut String, doc: &MfrDocument, has_sig: bool) {
         if !trimmed.is_empty() {
             let prior = !doc.attachments.is_empty()
                 || !doc.courtesy_copies.is_empty()
-                || doc.distribution.iter().any(|d| !d.trim().is_empty())
-                || !doc.indorsements.is_empty();
+                || doc.distribution.iter().any(|d| !d.trim().is_empty());
             out.push_str(if prior || !has_sig { "\n" } else { "\n\n" });
             out.push_str(trimmed);
             out.push('\n');
@@ -643,10 +714,10 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
     if !doc.kind.omits_from_line()
         && let Some(from) = &doc.from
     {
-        let org = from.org_symbol.trim();
+        let org = from.org_symbol.trim().to_uppercase();
         if !org.is_empty() {
             out.push_str("\nFROM:  ");
-            out.push_str(org);
+            out.push_str(&org);
             out.push('\n');
             if let Some(street) = &from.street_address {
                 let s = street.trim();
@@ -756,6 +827,34 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
         }
     }
 
+    // The AFD closes the basic memorandum, ahead of decisions and indorsements.
+    if let Some(afd) = &doc.automated_file_designator {
+        let trimmed = afd.trim();
+        if !trimmed.is_empty() {
+            out.push('\n');
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+
+    for decision in &doc.decision_blocks {
+        out.push('\n');
+        let heading = decision.heading.as_deref().map(str::trim).unwrap_or("");
+        let date = decision.date.map(|d| format_date(d, doc.date_format));
+        match (heading.is_empty(), date) {
+            (false, Some(d)) => out.push_str(&format!("{heading}  ({d})\n")),
+            (false, None) => out.push_str(&format!("{heading}\n")),
+            (true, Some(d)) => out.push_str(&format!("{d}\n")),
+            (true, None) => {}
+        }
+        out.push_str(&decision_choice_line(decision));
+        out.push('\n');
+        if let Some(comments) = decision.comments_text() {
+            out.push_str(&format!("Comments:  {comments}\n"));
+        }
+        push_clipboard_signature(&mut out, decision.signature.as_ref());
+    }
+
     for ind in &doc.indorsements {
         out.push_str("\n---\n\n");
         let ord = format_ordinal(ind.number);
@@ -765,7 +864,7 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
         } else {
             out.push_str(&format!(
                 "{ord} Ind, {}  ({date_str})\n",
-                ind.office_symbol.trim()
+                ind.office_symbol.trim().to_uppercase()
             ));
         }
         if !ind.memorandum_for.trim().is_empty() {
@@ -773,15 +872,6 @@ fn render_clipboard_standard(doc: &MfrDocument) -> String {
         }
         push_clipboard_paragraphs(&mut out, &ind.paragraphs);
         push_clipboard_signature(&mut out, ind.signature.as_ref());
-    }
-
-    if let Some(afd) = &doc.automated_file_designator {
-        let trimmed = afd.trim();
-        if !trimmed.is_empty() {
-            out.push('\n');
-            out.push_str(trimmed);
-            out.push('\n');
-        }
     }
 
     out

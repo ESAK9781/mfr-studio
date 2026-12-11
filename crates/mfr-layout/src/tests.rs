@@ -714,27 +714,32 @@ fn indorsements_render_below_original_with_military_ordinals() {
     let r = layout_document(&doc);
     let lh = r.line_height_pt;
 
-    let memo = texts(&r, ElementKind::MemorandumFor);
+    let memo = texts(&r, ElementKind::IndorsementHeading);
     assert!(memo.contains(&"1st Ind, 374 OG/CCE".to_string()), "{memo:?}");
     assert!(memo.contains(&"2d Ind, 374 OSS/CCE".to_string()), "{memo:?}");
     assert!(memo.contains(&"374 OSS/CCE".to_string()));
-    assert!(texts(&r, ElementKind::Date).contains(&"4 Apr 14".to_string()));
-    let body = texts(&r, ElementKind::ParagraphText);
+    assert!(memo.contains(&"4 Apr 14".to_string()));
+    // Indorsement elements never alias the basic memorandum's.
+    assert!(!texts(&r, ElementKind::MemorandumFor).iter().any(|t| t.contains("Ind")));
+    assert_eq!(texts(&r, ElementKind::Date).len(), 1);
+    let body = texts(&r, ElementKind::IndorsementParagraphText);
+    assert!(!texts(&r, ElementKind::ParagraphText).contains(&"Reviewed.".to_string()));
     assert!(body.contains(&"Please review.".to_string()) && body.contains(&"Reviewed.".to_string()));
     // A single-paragraph indorsement is not numbered.
     assert_eq!(texts(&r, ElementKind::ParagraphLabel), vec!["1.", "2."]);
 
     // 1st Ind starts on the 2nd line below the last element of the original memorandum.
     let main_sig = elements(&r, ElementKind::SignatureBlock)[1].1.y_pt;
-    let ind_head = elements(&r, ElementKind::MemorandumFor)
+    let ind_head = elements(&r, ElementKind::IndorsementHeading)
         .into_iter()
         .find(|(_, e)| e.text.starts_with("1st Ind"))
         .unwrap()
         .1;
     assert!(approx(ind_head.y_pt, main_sig + 2.0 * lh));
-    assert!(elements(&r, ElementKind::SignatureBlock)
+    assert!(elements(&r, ElementKind::IndorsementSignature)
         .iter()
         .any(|(_, e)| e.text == "MACON D. CATCH, Capt, USAF" && approx(e.x_pt, SIGNATURE_X_PT)));
+    assert!(r.signatures.iter().any(|s| s.role == SignatureRole::Indorser(0)));
 }
 
 #[test]
@@ -835,7 +840,7 @@ fn indorsement_signature_never_alone_on_continuation_page() {
         ind.paragraphs = (0..n).map(|_| Paragraph::new(0, "Short line.")).collect();
         ind.signature = Some(signature("PAT Q. MORGAN, Colonel, USAF"));
         let r = layout_document(&doc);
-        let (page, _) = elements(&r, ElementKind::SignatureBlock)
+        let (page, _) = elements(&r, ElementKind::IndorsementSignature)
             .into_iter()
             .find(|(_, e)| e.text.starts_with("PAT"))
             .unwrap();
@@ -843,7 +848,7 @@ fn indorsement_signature_never_alone_on_continuation_page() {
             let text_lines = r.pages[page]
                 .elements
                 .iter()
-                .filter(|e| e.kind == ElementKind::ParagraphText)
+                .filter(|e| e.kind == ElementKind::IndorsementParagraphText)
                 .count();
             assert!(text_lines >= 2, "n={n}: indorsement signature alone on page {page}");
         }
@@ -984,7 +989,7 @@ fn overflow_attachment_list_precedes_indorsements() {
             .find(|(_, e)| e.text == "8 Attachments:")
             .unwrap()
             .0;
-        let ind_page = elements(&r, ElementKind::MemorandumFor)
+        let ind_page = elements(&r, ElementKind::IndorsementHeading)
             .into_iter()
             .find(|(_, e)| e.text.starts_with("1st Ind"))
             .unwrap()
@@ -1020,7 +1025,7 @@ fn separate_page_indorsement_uses_page_183_heading() {
         ind.paragraphs[0].text = "Recommend approval.".into();
         ind.signature = Some(signature("PAT Q. MORGAN, Colonel, USAF"));
         let r = layout_document(&d);
-        let memo = elements(&r, ElementKind::MemorandumFor);
+        let memo = elements(&r, ElementKind::IndorsementHeading);
         if r.separate_page_indorsements.is_empty() {
             assert!(memo.iter().any(|(_, e)| e.text == "1st Ind, 32 AW/CC"), "n={n}");
             continue;
@@ -1037,14 +1042,15 @@ fn separate_page_indorsement_uses_page_183_heading() {
         assert_eq!(office.text, "32 AW/CC");
         let lh = r.line_height_pt;
         assert!(approx(office.y_pt, line1.y_pt + 2.0 * lh));
-        let ind_date = elements(&r, ElementKind::Date)
+        let ind_date = elements(&r, ElementKind::IndorsementHeading)
             .into_iter()
             .find(|(p, e)| *p == page && e.text == "10 Feb 14")
             .unwrap()
             .1;
         assert!(approx(ind_date.y_pt, office.y_pt));
         assert_eq!(ind_date.align, TextAlign::Right);
-        let (_, memo_for) = memo[head + 2];
+        // memo[head + 2] is the date on the office line.
+        let (_, memo_for) = memo[head + 3];
         assert_eq!(memo_for.text, "MEMORANDUM FOR  ");
         assert!(approx(memo_for.y_pt, office.y_pt + 2.0 * lh));
         assert!(!memo.iter().any(|(_, e)| e.text == "1st Ind, 32 AW/CC"));
@@ -1165,4 +1171,202 @@ fn closing_elements_without_signer_start_two_lines_below_text() {
     doc.attachments.clear();
     let r = layout_document(&doc);
     assert!(approx(first(&r, ElementKind::Distribution).y_pt, text + 2.0 * lh));
+}
+
+// ---------------------------------------------------------------------------------------
+// Decision memorandum & AFH 33-337 pass-2 regressions
+// ---------------------------------------------------------------------------------------
+
+fn decision_doc() -> MfrDocument {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Purpose."), Paragraph::new(0, "Recommend approval.")]);
+    doc.set_document_kind(DocumentKind::DecisionMemo, None);
+    doc.signature = Some(signature("JOHN A. DOE, Capt, USAF"));
+    let block = &mut doc.decision_blocks[0];
+    block.signature = Some(signature("JANE R. ROE, Colonel, USAF"));
+    doc
+}
+
+#[test]
+fn decision_block_lays_out_choice_signing_space_and_approver_signature() {
+    let mut doc = decision_doc();
+    let r = layout_document(&doc);
+    let lh = r.line_height_pt;
+    let choice = elements(&r, ElementKind::DecisionChoice);
+    let words: Vec<&str> = choice.iter().map(|(_, e)| e.text.as_str()).collect();
+    assert_eq!(words.join(""), "APPROVE / DISAPPROVE");
+    assert!(choice.iter().all(|(_, e)| !e.underline), "no decision recorded yet");
+    let choice_y = choice[0].1.y_pt;
+    assert!(approx(choice[0].1.x_pt, r.metrics.margins.left_pt));
+
+    // No closing elements: 2nd line below the signature block.
+    let main_sig = elements(&r, ElementKind::SignatureBlock);
+    let last_main = main_sig.last().unwrap().1.y_pt;
+    assert!(approx(choice_y, last_main + 2.0 * lh), "{choice_y} vs {last_main}");
+
+    // 4 blank signing lines, approver block at 4.5".
+    let approver = elements(&r, ElementKind::DecisionSignature);
+    assert_eq!(approver[0].1.text, "JANE R. ROE, Colonel, USAF");
+    assert!(approx(approver[0].1.y_pt, choice_y + 5.0 * lh));
+    assert!(approx(approver[0].1.x_pt, SIGNATURE_X_PT));
+    let rect = r
+        .signatures
+        .iter()
+        .find(|s| s.role == SignatureRole::Approver(0))
+        .expect("approver signature rect");
+    assert!(approx(rect.height_pt, 4.0 * lh));
+    assert!(approx(rect.y_pt + rect.height_pt, approver[0].1.y_pt));
+    assert!(r.signatures.iter().any(|s| s.role == SignatureRole::Primary));
+
+    // With attachments: 3rd line below the closing element.
+    doc.attachments = vec![attachment("Cost Estimate")];
+    let r = layout_document(&doc);
+    let atch = elements(&r, ElementKind::Attachments).last().unwrap().1.y_pt;
+    let choice_y = first(&r, ElementKind::DecisionChoice).y_pt;
+    assert!(approx(choice_y, atch + 3.0 * r.line_height_pt));
+
+    // A recorded decision is underlined; heading/date and comments are laid out.
+    let block = &mut doc.decision_blocks[0];
+    block.outcome = Some(mfr_core::DecisionOutcome::Approved);
+    block.heading = Some("20 FW/CC DECISION".into());
+    block.date = chrono::NaiveDate::from_ymd_opt(2026, 3, 2);
+    block.comments = Some("Fund from FY26 O&M.".into());
+    let r = layout_document(&doc);
+    let choice = elements(&r, ElementKind::DecisionChoice);
+    let approve = choice.iter().find(|(_, e)| e.text == "APPROVE").unwrap().1;
+    assert!(approve.underline);
+    assert!(!choice.iter().find(|(_, e)| e.text == "DISAPPROVE").unwrap().1.underline);
+    assert!(choice.iter().any(|(_, e)| e.text == "Fund from FY26 O&M."));
+    let heads = texts(&r, ElementKind::DecisionHeading);
+    assert_eq!(heads, vec!["20 FW/CC DECISION", "2 March 2026"]);
+}
+
+#[test]
+fn decision_block_is_never_split_from_its_approver_signature() {
+    let mut saw_break = false;
+    for n in 10..60 {
+        let mut doc = decision_doc();
+        doc.auto_fit_font = false;
+        doc.paragraphs = (0..n).map(|_| Paragraph::new(0, "Filler line.")).collect();
+        let r = layout_document(&doc);
+        let (choice_page, _) = elements(&r, ElementKind::DecisionChoice)[0];
+        let rect = r
+            .signatures
+            .iter()
+            .find(|s| s.role == SignatureRole::Approver(0))
+            .unwrap();
+        assert_eq!(rect.page_index, choice_page, "n={n}");
+        let (main_page, _) = elements(&r, ElementKind::SignatureBlock)[0];
+        saw_break |= choice_page > main_page;
+    }
+    assert!(saw_break, "expected a decision block moved to a new page");
+}
+
+#[test]
+fn letterhead_lines_stay_between_the_seals() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.letterhead.organization_line =
+        "HEADQUARTERS AIR FORCE LIFE CYCLE MANAGEMENT CENTER (AFMC) WRIGHT-PATTERSON".into();
+    assert!(doc.letterhead.organization_line.len() > 49);
+    let r = layout_document(&doc);
+    let (lo, hi) = LETTERHEAD_SEAL_CORRIDOR_PT;
+    assert!(approx(lo, 108.0) && approx(hi, 504.0));
+    let org = elements(&r, ElementKind::LetterheadOrganization);
+    assert!(org.len() >= 2, "long organization line wraps: {org:?}");
+    for (_, e) in elements(&r, ElementKind::LetterheadDepartment).iter().chain(&org) {
+        assert!(e.x_pt >= lo - 0.5 && e.x_pt + e.width_pt <= hi + 0.5, "{}", e.text);
+    }
+    // Wrapped lines stack downward and stay above the 1.75" date line.
+    assert!(org[1].1.y_pt > org[0].1.y_pt);
+    assert!(org.last().unwrap().1.y_pt + 10.5 < first(&r, ElementKind::Date).y_pt);
+    // Without seals the full 1" text width is available (fewer, wider lines).
+    doc.letterhead.show_seal = false;
+    let r = layout_document(&doc);
+    let plain = elements(&r, ElementKind::LetterheadOrganization);
+    assert!(plain.len() <= org.len());
+    assert!(plain.iter().any(|(_, e)| e.width_pt > hi - lo));
+    assert!(plain.iter().all(|(_, e)| e.x_pt >= INCH_PT - 0.5));
+}
+
+#[test]
+fn note_mfrs_keep_one_inch_side_margins_with_auto_margins() {
+    for kind in [DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+        let mut doc = doc_with(vec![Paragraph::new(0, "Short note.")]);
+        doc.kind = kind;
+        assert!(doc.auto_margins);
+        let m = compute_layout_metrics(&doc).margins;
+        assert_eq!(m.left_pt, INCH_PT, "{kind:?}");
+        assert_eq!(m.right_pt, INCH_PT, "{kind:?}");
+    }
+}
+
+#[test]
+fn indorsement_heading_is_never_stranded_at_the_bottom_of_a_page() {
+    let mut moved = false;
+    for n in 0..70 {
+        let mut doc = doc_with((0..=n).map(|_| Paragraph::new(0, "Filler line.")).collect());
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.auto_fit_font = false;
+        let ind = doc.add_indorsement("20 og/cc", "20 FW/CC");
+        ind.paragraphs = vec![Paragraph::new(0, text_of_lines(3))];
+        ind.signature = Some(signature("PAT Q. MORGAN, Colonel, USAF"));
+        let r = layout_document(&doc);
+        let head_page = elements(&r, ElementKind::IndorsementHeading)[0].0;
+        let body = elements(&r, ElementKind::IndorsementParagraphText);
+        assert!(
+            body.iter().take(2).all(|(p, _)| *p == head_page),
+            "n={n}: heading on page {head_page}, body on {:?}",
+            body.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+        );
+        if r.separate_page_indorsements == vec![0] {
+            moved = true;
+            assert!(elements(&r, ElementKind::IndorsementHeading)[0].1.text.starts_with("1st Ind to"));
+        }
+    }
+    assert!(moved, "expected an indorsement moved to its own page");
+}
+
+#[test]
+fn from_and_indorsement_office_symbols_render_uppercase() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.kind = DocumentKind::IndorsementMemo;
+    doc.from = Some(OriginAddress {
+        org_symbol: "20 fw/cc".into(),
+        street_address: None,
+        city_state_zip: None,
+    });
+    doc.add_indorsement("20 og/cc", "20 FW/CC").paragraphs[0].text = "Concur.".into();
+    let r = layout_document(&doc);
+    assert!(texts(&r, ElementKind::From).contains(&"20 FW/CC".to_string()));
+    assert!(texts(&r, ElementKind::IndorsementHeading).contains(&"1st Ind, 20 OG/CC".to_string()));
+}
+
+#[test]
+fn metrics_report_the_shifted_long_signature_position() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    doc.auto_margins = false;
+    doc.signature = Some(signature(
+        "BARTHOLOMEW ALEXANDER MONTGOMERY-WESTHALLER III, Lieutenant General, USAF",
+    ));
+    let r = layout_document(&doc);
+    let name = first(&r, ElementKind::SignatureBlock);
+    assert!(name.x_pt < SIGNATURE_X_PT);
+    assert!(approx(r.metrics.signature_x_pt, name.x_pt));
+    doc.signature = Some(signature("JOHN A. DOE"));
+    assert!(approx(compute_layout_metrics(&doc).signature_x_pt, SIGNATURE_X_PT));
+}
+
+#[test]
+fn page2_start_names_the_first_element_on_page_two() {
+    let doc = doc_with(vec![Paragraph::new(0, "Body.")]);
+    assert_eq!(layout_document(&doc).page2_start, None);
+    let mut doc = doc_with((0..40).map(|_| Paragraph::new(0, "Filler line.")).collect());
+    doc.auto_fit_font = false;
+    let r = layout_document(&doc);
+    assert!(r.pages.len() > 1);
+    match r.page2_start {
+        Some(FlowAnchor::BodyParagraph { index, split: false }) => {
+            assert!(index > 0 && index < 40);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }

@@ -52,7 +52,83 @@ const MINOR_WORDS: &[&str] = &[
 /// - Each part of a hyphenated compound is cased on its own (`Self-Inspection`).
 /// - Leading punctuation is skipped and words starting with a digit (`1st`, `36-2903`) are left
 ///   alone, so `(ssgt` never becomes `(ssgt` and `1st` never becomes `1St`.
+///
+/// An entirely ALL-CAPS subject (`REQUEST FOR TDY FUNDING`) is first lowered word by word,
+/// keeping genuine USAF acronyms and office symbols ([`is_known_acronym`], `20 FW/CC`) and
+/// restoring canonical mixed-case abbreviations (`SSGT` -> `SSgt`), so it can be Title Cased
+/// (`Request for TDY Funding`) instead of slipping through as "all acronyms".
 pub fn to_title_case(input: &str) -> String {
+    if is_all_caps_text(input) {
+        let lowered = input
+            .split_whitespace()
+            .map(lower_all_caps_word)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return title_case_words(&lowered);
+    }
+    title_case_words(input)
+}
+
+/// Genuine acronyms / initialisms kept uppercase when an ALL-CAPS subject is Title Cased.
+const KNOWN_ACRONYMS: &[&str] = &[
+    "AAR", "ACC", "AD", "AEF", "AETC", "AF", "AFB", "AFGSC", "AFH", "AFI", "AFMAN", "AFMC",
+    "AFOSI", "AFPC", "AFPD", "AFR", "AFRC", "AFSC", "AFSOC", "AFSPC", "AFTO", "AFTTP", "ALS",
+    "AMC", "ANG", "AOR", "ASAP", "ATO", "CAC", "CC", "CCC", "CCV", "CD", "CES", "CFC", "CMSAF",
+    "COMSEC", "CONUS", "COVID", "CSAF", "CSS", "CUI", "CV", "CY", "DAF", "DD", "DFAS", "DO",
+    "DOD", "DRU", "DSN", "EPB", "EPR", "FOA", "FOUO", "FS", "FSS", "FW", "FY", "GS", "GTC", "HAF",
+    "HQ", "IAW", "ID", "IDT", "IG", "II", "III", "IV", "JAG", "LOA", "LOC", "LOR", "LRS",
+    "MAJCOM", "MDG", "MFR", "MOA", "MOU", "MPF", "MSG", "MXG", "NAF", "NATO", "NCO", "NCOIC",
+    "NLT", "NOTAL", "OCONUS", "OCR", "OG", "OI", "OIC", "OPB", "OPR", "OPSEC", "OSD", "PACAF",
+    "PCA", "PCS", "PIV", "PME", "POC", "PT", "RIF", "ROE", "SAF", "SES", "SFS", "SJA", "SNCO",
+    "SOP", "SUSP", "SUSPENSE", "TDY", "TSP", "UCMJ", "USA", "USAF", "USAFE", "USAFR", "USCG",
+    "USMC", "USN", "USSF", "UTA", "VA", "WG", "WIC",
+];
+
+/// Canonical mixed-case forms restored when an ALL-CAPS subject is lowered (`SSGT` -> `SSgt`).
+const MIXED_CASE_FORMS: &[&str] = &[
+    "SSgt", "TSgt", "MSgt", "SMSgt", "CMSgt", "SrA", "A1C", "DoD", "DoDI", "DoDD", "DoDM",
+];
+
+/// `true` when `word` (ignoring surrounding punctuation) is a known USAF acronym.
+pub fn is_known_acronym(word: &str) -> bool {
+    let core = word.trim_matches(|c: char| !c.is_alphanumeric());
+    KNOWN_ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(core))
+}
+
+/// `true` when `text` has at least two alphabetic words and no lowercase letter.
+fn is_all_caps_text(text: &str) -> bool {
+    let words = text
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .count();
+    words >= 2 && !text.chars().any(char::is_lowercase)
+}
+
+/// Lowers one word of an ALL-CAPS subject unless it is an acronym or office symbol.
+fn lower_all_caps_word(word: &str) -> String {
+    // Office symbols (`FW/CC`, `ACC/A3`) and alphanumeric designators stay verbatim.
+    if word.contains('/') {
+        return word.to_string();
+    }
+    word.split('-')
+        .map(|seg| {
+            let core = seg.trim_matches(|c: char| !c.is_alphanumeric());
+            if core.is_empty() || (core.chars().any(|c| c.is_ascii_digit()) && core != "A1C") {
+                return seg.to_lowercase();
+            }
+            if let Some(form) = MIXED_CASE_FORMS.iter().find(|f| f.eq_ignore_ascii_case(core)) {
+                return seg.replacen(core, form, 1);
+            }
+            if is_known_acronym(core) {
+                return seg.to_string();
+            }
+            seg.to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn title_case_words(input: &str) -> String {
     let words: Vec<&str> = input.split_whitespace().collect();
     let len = words.len();
     let mut force_next = false;
@@ -273,5 +349,27 @@ mod tests {
             to_title_case("format for the official memorandum in USAF"),
             "Format for the Official Memorandum in USAF"
         );
+    }
+
+    #[test]
+    fn all_caps_subject_is_title_cased_preserving_usaf_acronyms() {
+        assert_eq!(
+            to_title_case("REQUEST FOR TDY FUNDING FOR THE USAF CAC OFFICE"),
+            "Request for TDY Funding for the USAF CAC Office"
+        );
+        assert_eq!(
+            to_title_case("MFR OF THE 20 FW/CC STAFF MEETING (SUSPENSE: 1 MAY 2026)"),
+            "MFR of the 20 FW/CC Staff Meeting (SUSPENSE: 1 May 2026)"
+        );
+        assert_eq!(
+            to_title_case("LETTER OF APPRECIATION (SSGT JANE DOE)"),
+            "Letter of Appreciation (SSgt Jane Doe)"
+        );
+        assert_eq!(to_title_case("AFI 36-2903 SELF-INSPECTION"), "AFI 36-2903 Self-Inspection");
+        // All-acronym subjects and mixed-case subjects keep their acronyms untouched.
+        assert_eq!(to_title_case("USAF MFR"), "USAF MFR");
+        assert_eq!(to_title_case("PACAF Work Center Standard"), "PACAF Work Center Standard");
+        assert!(is_known_acronym("(TDY)"));
+        assert!(!is_known_acronym("REQUEST"));
     }
 }

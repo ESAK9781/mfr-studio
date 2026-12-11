@@ -876,9 +876,9 @@ mod tests {
             .unwrap();
         let custom_list = store.list_custom_templates().unwrap();
 
-        // Empty query puts custom templates first, followed by all 10 built-ins
+        // Empty query puts custom templates first, followed by all built-ins
         let all = filter_templates("", &custom_list);
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 1 + mfr_core::builtin_templates().len());
         assert!(all[0].is_custom());
         assert_eq!(all[0].name(), "Safety Brief MFR");
 

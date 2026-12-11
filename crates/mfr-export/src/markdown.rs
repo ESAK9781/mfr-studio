@@ -1,8 +1,8 @@
 //! Structured, CommonMark-compliant Markdown exporter for AFH 33-337 memorandums.
 
 use mfr_core::{
-    DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
-    SignatureBlock, compute_paragraph_labels, format_date,
+    DateFormat, DecisionBlock, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument,
+    Paragraph, SignatureBlock, compute_paragraph_labels, format_date,
 };
 use mfr_layout::LayoutMetrics;
 
@@ -27,7 +27,8 @@ impl MarkdownExporter {
             DocumentKind::MfrSeparatePage
             | DocumentKind::OfficialMemo
             | DocumentKind::InTurnMemo
-            | DocumentKind::IndorsementMemo => render_standard_memo(doc),
+            | DocumentKind::IndorsementMemo
+            | DocumentKind::DecisionMemo => render_standard_memo(doc),
         }
     }
 }
@@ -146,7 +147,8 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
     if !doc.kind.omits_from_line()
         && let Some(from) = &doc.from
     {
-        let org = from.org_symbol.trim();
+        let org_upper = from.org_symbol.trim().to_uppercase();
+        let org = org_upper.as_str();
         if !org.is_empty() {
             let street = from
                 .street_address
@@ -211,18 +213,52 @@ fn render_standard_memo(doc: &MfrDocument) -> String {
         doc.signature.as_ref(),
     );
 
-    // Attachments, cc:, DISTRIBUTION:
+    // Attachments, cc:, DISTRIBUTION:, then the AFD, which closes the basic memorandum
+    // ahead of decision blocks and indorsements (as in the layout engine).
     push_closing_lists(&mut out, doc);
+    push_afd(&mut out, doc);
+
+    // Approver decision blocks
+    for decision in &doc.decision_blocks {
+        push_decision_block(&mut out, decision, doc.date_format);
+    }
 
     // Indorsements
     for ind in &doc.indorsements {
         push_indorsement(&mut out, ind, doc.date_format);
     }
 
-    // Automated File Designator (AFD)
-    push_afd(&mut out, doc);
-
     out
+}
+
+/// One approver decision block: heading, date, the choice line with the recorded decision
+/// marked `[x]` and underlined, comments, and the approver signature block.
+fn push_decision_block(out: &mut String, decision: &DecisionBlock, date_format: DateFormat) {
+    out.push_str("\n---\n\n");
+    let heading = decision.heading.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    out.push_str(&format!("### {}\n\n", esc(heading.unwrap_or("Decision"))));
+    if let Some(date) = decision.date {
+        out.push_str(&format!("- **Date:** {}\n", format_date(date, date_format)));
+    }
+    let selected = decision.selected_choice();
+    let choices: Vec<String> = decision
+        .style
+        .choices()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if selected == Some(i) {
+                format!("[x] <u>{c}</u>")
+            } else {
+                format!("[ ] {c}")
+            }
+        })
+        .collect();
+    out.push_str(&format!("- **Decision:** {}\n", choices.join(" / ")));
+    if let Some(comments) = decision.comments_text() {
+        out.push_str(&format!("- **Comments:** {}\n", esc(comments)));
+    }
+    push_signature_blocks(out, None, decision.signature.as_ref());
 }
 
 fn render_explanatory_note(doc: &MfrDocument) -> String {
@@ -231,7 +267,10 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
     let short_date = format_date(doc.date, DateFormat::MilitaryShort);
 
     out.push_str(&format!("## {}\n\n", esc(header)));
-    out.push_str(&format!("- **Date:** {short_date}\n"));
+    // `MR ATTACHED` / `MR ON REVERSE` carry no date (p. 188).
+    if header == "MEMO FOR RECORD" {
+        out.push_str(&format!("- **Date:** {short_date}\n"));
+    }
     push_references(&mut out, doc);
     out.push_str("\n---\n");
 
@@ -505,7 +544,10 @@ fn push_indorsement(out: &mut String, ind: &IndorsementBlock, date_format: DateF
     if ind.office_symbol.trim().is_empty() {
         out.push_str(&format!("## {ord} Ind\n\n"));
     } else {
-        out.push_str(&format!("## {ord} Ind, {}\n\n", esc(ind.office_symbol.trim())));
+        out.push_str(&format!(
+            "## {ord} Ind, {}\n\n",
+            esc(&ind.office_symbol.trim().to_uppercase())
+        ));
     }
 
     out.push_str(&format!(

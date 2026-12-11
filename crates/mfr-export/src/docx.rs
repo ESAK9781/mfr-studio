@@ -4,11 +4,12 @@
 //! dependencies (pure Rust `std` ZIP + WordprocessingML).
 
 use mfr_core::{
-    DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
-    SealFormat, SealImage, SignatureBlock, compute_paragraph_labels, format_date,
+    DateFormat, DecisionBlock, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument,
+    Paragraph, SealFormat, SealImage, SignatureBlock, compute_paragraph_labels, format_date,
 };
 use mfr_layout::{
-    LayoutMetrics, SEAL_RECT, UNIT_SEAL_RECT, continuation_text_top, layout_document_at, line_height_pt, text_width_pt,
+    FlowAnchor, LETTERHEAD_SEAL_CORRIDOR_PT, LayoutMetrics, SEAL_RECT, UNIT_SEAL_RECT,
+    address_columns, continuation_text_top, layout_document_at, line_height_pt, text_width_pt,
     wrap_text,
 };
 
@@ -56,7 +57,14 @@ impl DocxExporter {
         };
         let rendered = layout_document_at(doc, font_size_pt);
         let page_count = metrics.page_count.max(rendered.metrics.page_count).max(1);
-        let ctx = DocxContext::new(doc, metrics, font_size_pt, page_count);
+        let mut ctx = DocxContext::new(doc, metrics, font_size_pt, page_count);
+        // Where the layout engine starts page 2 (natural overflow): page 1's section is closed
+        // there so pages 2+ take the 1" continuation margins (AFH 33-337 p. 179). A split
+        // paragraph moves to page 2 whole.
+        ctx.natural_break = rendered.page2_start.map(|a| match a {
+            FlowAnchor::BodyParagraph { index, .. } => FlowAnchor::BodyParagraph { index, split: false },
+            other => other,
+        });
 
         let pages = PageBreaks {
             attachments: rendered.attachments_on_separate_page,
@@ -67,7 +75,7 @@ impl DocxExporter {
         let styles_xml = build_styles_xml(&ctx);
         let settings_xml = build_settings_xml();
         let seals = FirstPageSeals::resolve(doc);
-        let header1_xml = build_first_page_header_xml(doc, &seals);
+        let header1_xml = build_first_page_header_xml(doc, &seals, &ctx);
         let header2_xml = build_continuation_header_xml(doc, &ctx);
         let content_types_xml = build_content_types_xml(&seals);
         let root_rels_xml = build_root_rels_xml();
@@ -137,6 +145,8 @@ struct DocxContext {
     page_count: usize,
     /// Set once page 1's section (with widened margins) has been closed by a section break.
     sections_split: std::cell::Cell<bool>,
+    /// Element the layout engine starts page 2 with (see [`FlowAnchor`]).
+    natural_break: Option<FlowAnchor>,
 }
 
 impl DocxContext {
@@ -182,6 +192,56 @@ impl DocxContext {
             sig_indent_twips,
             page_count,
             sections_split: std::cell::Cell::new(false),
+            natural_break: None,
+        }
+    }
+
+    /// `true` once page 1's widened-margin section has been closed: later paragraphs sit on
+    /// continuation pages with 1" margins.
+    fn on_continuation_margins(&self) -> bool {
+        self.sections_split.get() && self.has_widened_margins()
+    }
+
+    /// Signature / authority-line indent (4.5" from the page edge) for the current section.
+    fn sig_indent(&self) -> u32 {
+        if self.on_continuation_margins() {
+            SIGNATURE_X_TWIPS - CONTINUATION_MARGIN_TWIPS
+        } else {
+            self.sig_indent_twips
+        }
+    }
+
+    /// Printable width (twips) of the current section.
+    fn printable_twips(&self) -> u32 {
+        if self.on_continuation_margins() {
+            LETTER_WIDTH_TWIPS - 2 * CONTINUATION_MARGIN_TWIPS
+        } else {
+            self.printable_width_twips
+        }
+    }
+
+    /// Printable width (points) of the current section.
+    fn printable_pt(&self) -> f32 {
+        self.printable_twips() as f32 / TWIPS_PER_PT
+    }
+
+    /// AFH 33-337 p. 171: a single signer whose name line does not fit between 4.5" and the
+    /// right margin moves the whole block left (as in the layout engine).
+    fn shifted_sig_indent(&self, sig: &SignatureBlock) -> u32 {
+        let name_w = self.text_twips(sig.name_line.trim());
+        let indent = self.sig_indent();
+        if indent + name_w > self.printable_twips() {
+            self.printable_twips().saturating_sub(name_w)
+        } else {
+            indent
+        }
+    }
+
+    /// Closes page 1's section right before `anchor` when the layout engine starts page 2
+    /// there (natural overflow), so continuation pages get 1" margins.
+    fn natural_break_before(&self, out: &mut String, anchor: FlowAnchor) {
+        if self.natural_break == Some(anchor) {
+            begin_new_page(out, self);
         }
     }
 
@@ -270,7 +330,8 @@ fn build_document_xml(doc: &MfrDocument, ctx: &DocxContext, pages: &PageBreaks) 
         DocumentKind::MfrSeparatePage
         | DocumentKind::OfficialMemo
         | DocumentKind::InTurnMemo
-        | DocumentKind::IndorsementMemo => build_standard_memo_body(&mut body, doc, ctx, pages),
+        | DocumentKind::IndorsementMemo
+        | DocumentKind::DecisionMemo => build_standard_memo_body(&mut body, doc, ctx, pages),
     }
 
     // WordprocessingML requires a paragraph after a trailing table (the dual-signature table
@@ -327,36 +388,7 @@ fn build_standard_memo_body(out: &mut String, doc: &MfrDocument, ctx: &DocxConte
         recipients
     };
 
-    write_paragraph(
-        out,
-        &ParaSpec {
-            space_before: ctx.one_line(),
-            indent_left: mem_for_tab,
-            hanging: mem_for_tab,
-            tabs: vec![TabStop::left(mem_for_tab)],
-            keep_next: true,
-            ..Default::default()
-        },
-        &[
-            RunSpec::plain("MEMORANDUM FOR"),
-            RunSpec::tab(),
-            RunSpec::plain(recipients[0]),
-        ],
-        ctx,
-    );
-
-    for addr in &recipients[1..] {
-        write_paragraph(
-            out,
-            &ParaSpec {
-                indent_left: mem_for_tab,
-                keep_next: true,
-                ..Default::default()
-            },
-            &[RunSpec::plain(addr)],
-            ctx,
-        );
-    }
+    write_memorandum_for(out, &recipients, mem_for_tab, ctx);
 
     if doc.kind == DocumentKind::InTurnMemo {
         let already_has_in_turn = recipients
@@ -391,11 +423,12 @@ fn build_standard_memo_body(out: &mut String, doc: &MfrDocument, ctx: &DocxConte
         );
     }
 
-    // 4. FROM: (omitted on MFR variants per AFH 33-337 p. 188).
+    // 4. FROM: (omitted on MFR variants per AFH 33-337 p. 188), ORG/SYMBOL in uppercase.
     if !doc.kind.omits_from_line()
         && let Some(from) = &doc.from
     {
-        let org = from.org_symbol.trim();
+        let org_upper = from.org_symbol.trim().to_uppercase();
+        let org = org_upper.as_str();
         if !org.is_empty() {
             let from_tab = ctx.text_twips("FROM:  ");
             write_paragraph(
@@ -460,9 +493,10 @@ fn build_standard_memo_body(out: &mut String, doc: &MfrDocument, ctx: &DocxConte
 
     // 7. Body paragraphs (glue final paragraph to authority/signature block to prevent orphan sig).
     let has_sig_or_auth = has_authority_or_signature(doc);
-    write_body_paragraphs(out, &doc.paragraphs, ctx, has_sig_or_auth);
+    write_body_paragraphs(out, &doc.paragraphs, ctx, has_sig_or_auth, true);
 
     // 8. Optional Authority Line + Signature Block(s).
+    ctx.natural_break_before(out, FlowAnchor::Signature);
     let has_sig_section = write_authority_and_signatures(
         out,
         doc.authority_line.as_deref(),
@@ -494,7 +528,7 @@ fn build_explanatory_note_body(
     write_paragraph(
         out,
         &ParaSpec {
-            tabs: vec![TabStop::right(ctx.printable_width_twips)],
+            tabs: vec![TabStop::right(ctx.printable_twips())],
             keep_next: true,
             ..Default::default()
         },
@@ -505,7 +539,7 @@ fn build_explanatory_note_body(
     write_references(out, doc, ctx);
 
     let has_sig = doc.signature.is_some();
-    write_body_paragraphs(out, &doc.paragraphs, ctx, has_sig);
+    write_body_paragraphs(out, &doc.paragraphs, ctx, has_sig, true);
 
     let has_sig_section = write_authority_and_signatures(
         out,
@@ -563,7 +597,7 @@ fn build_compact_note_body(out: &mut String, doc: &MfrDocument, ctx: &DocxContex
         write_paragraph(
             out,
             &ParaSpec {
-                indent_left: ctx.sig_indent_twips,
+                indent_left: ctx.sig_indent(),
                 keep_next: idx < last,
                 keep_lines: true,
                 ..Default::default()
@@ -660,6 +694,7 @@ fn write_body_paragraphs(
     paragraphs: &[Paragraph],
     ctx: &DocxContext,
     glue_last_to_next: bool,
+    main_body: bool,
 ) {
     if paragraphs.is_empty() {
         return;
@@ -679,6 +714,9 @@ fn write_body_paragraphs(
 
     let last_idx = paragraphs.len() - 1;
     for (idx, (para, label)) in paragraphs.iter().zip(labels).enumerate() {
+        if main_body {
+            ctx.natural_break_before(out, FlowAnchor::BodyParagraph { index: idx, split: false });
+        }
         let depth = usize::from(para.depth).min(6);
         let label_indent = if depth == 0 { 0 } else { text_starts[depth - 1] };
         let text_indent = if label.text.is_empty() {
@@ -690,8 +728,8 @@ fn write_body_paragraphs(
 
         let text = para.text.trim();
         // Estimate line count to avoid splitting short (< 4 lines) paragraphs across pages.
-        let first_line_w_pt = (ctx.printable_width_pt - text_indent as f32 / TWIPS_PER_PT).max(72.0);
-        let est_lines = wrap_text(text, first_line_w_pt, ctx.printable_width_pt, ctx.font_size_pt).len();
+        let first_line_w_pt = (ctx.printable_pt() - text_indent as f32 / TWIPS_PER_PT).max(72.0);
+        let est_lines = wrap_text(text, first_line_w_pt, ctx.printable_pt(), ctx.font_size_pt).len();
         let keep_lines = est_lines < 4;
         let keep_next = glue_last_to_next && idx == last_idx;
 
@@ -755,6 +793,11 @@ fn write_authority_and_signatures(
 ) -> bool {
     let authority = authority_line.map(str::trim).filter(|s| !s.is_empty());
     let has_any_sig = primary.is_some() || dual_left.is_some();
+    // A long single signer's block (and its authority line) moves left (p. 171).
+    let sig_indent = match (dual_left, primary) {
+        (None, Some(sig)) if !compact_explanatory => ctx.shifted_sig_indent(sig),
+        _ => ctx.sig_indent(),
+    };
 
     if !has_any_sig {
         if let Some(auth) = authority {
@@ -763,7 +806,7 @@ fn write_authority_and_signatures(
                 out,
                 &ParaSpec {
                     space_before: ctx.one_line(),
-                    indent_left: ctx.sig_indent_twips,
+                    indent_left: ctx.sig_indent(),
                     keep_lines: true,
                     ..Default::default()
                 },
@@ -782,7 +825,7 @@ fn write_authority_and_signatures(
             out,
             &ParaSpec {
                 space_before: ctx.one_line(),
-                indent_left: ctx.sig_indent_twips,
+                indent_left: sig_indent,
                 keep_next: true,
                 keep_lines: true,
                 ..Default::default()
@@ -805,7 +848,7 @@ fn write_authority_and_signatures(
             write_single_signature_block(
                 out,
                 sig,
-                ctx.sig_indent_twips,
+                sig_indent,
                 blank_lines_before_name,
                 compact_explanatory,
                 ctx,
@@ -907,8 +950,8 @@ fn write_dual_signature_table(
     blank_lines_before_name: u32,
     ctx: &DocxContext,
 ) {
-    let col1_w = ctx.sig_indent_twips.max(1_440);
-    let col2_w = ctx.printable_width_twips.saturating_sub(col1_w).max(1_440);
+    let col1_w = ctx.sig_indent().max(1_440);
+    let col2_w = ctx.printable_twips().saturating_sub(col1_w).max(1_440);
     let total_w = col1_w + col2_w;
     let either_stamped = left_sig.electronic_signed_stamp || right_sig.electronic_signed_stamp;
 
@@ -1051,6 +1094,7 @@ fn write_closing_elements(
 
     // Attachments (3rd line below signature block = 2 blank lines).
     if has_atch {
+        ctx.natural_break_before(out, FlowAnchor::Attachments);
         let gap = if has_sig_section {
             ctx.lines(2)
         } else {
@@ -1079,6 +1123,7 @@ fn write_closing_elements(
 
     // Courtesy copies (`cc:`): 2nd line below Attachments (1 blank line), or 3rd line below sig (2 blank lines).
     if !doc.courtesy_copies.is_empty() {
+        ctx.natural_break_before(out, FlowAnchor::CourtesyCopies);
         let gap = if has_atch || !has_sig_section {
             ctx.one_line()
         } else {
@@ -1117,6 +1162,7 @@ fn write_closing_elements(
     // Distribution (`DISTRIBUTION:`): 2nd line below Attachments/cc: (1 blank line), or 3rd
     // line below sig. Never split: `DISTRIBUTION (listed on next page)` on overflow (p. 173).
     if !doc.distribution.is_empty() {
+        ctx.natural_break_before(out, FlowAnchor::Distribution);
         let prior = has_atch || !doc.courtesy_copies.is_empty();
         let gap = if prior || !has_sig_section {
             ctx.one_line()
@@ -1146,6 +1192,7 @@ fn write_closing_elements(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        ctx.natural_break_before(out, FlowAnchor::FileDesignator);
         let prior = has_atch || !doc.courtesy_copies.is_empty() || !doc.distribution.is_empty();
         let gap = if prior || !has_sig_section {
             ctx.one_line()
@@ -1162,6 +1209,24 @@ fn write_closing_elements(
             &[RunSpec::plain(afd)],
             ctx,
         );
+    }
+
+    // Approver decision blocks (request / decision memorandums), as in the layout engine:
+    // the first on the 3rd line below the closing elements (2nd line below the signature
+    // block when there are none). Explanatory notes never carry them.
+    if doc.kind != DocumentKind::MfrExplanatoryNote {
+        let has_closing = has_atch
+            || !doc.courtesy_copies.is_empty()
+            || !doc.distribution.is_empty()
+            || doc
+                .automated_file_designator
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty());
+        for (k, decision) in doc.decision_blocks.iter().enumerate() {
+            ctx.natural_break_before(out, FlowAnchor::Decision(k));
+            let gap = if k > 0 || has_closing { ctx.lines(2) } else { ctx.one_line() };
+            write_decision_block(out, doc, decision, gap, ctx);
+        }
     }
 
     // Overflow lists on their own continuation pages, right after the basic memorandum and
@@ -1181,9 +1246,164 @@ fn write_closing_elements(
     // Indorsements (`1st Ind`, `2d Ind`, ...) for IndorsementMemo or whenever populated.
     for (k, ind) in doc.indorsements.iter().enumerate() {
         let separate = pages.indorsements.contains(&k);
+        if !separate {
+            ctx.natural_break_before(out, FlowAnchor::Indorsement(k));
+        }
         let page_break = separate && begin_new_page(out, ctx);
         let c = if ctx.sections_split.get() { &cont } else { ctx };
         write_indorsement(out, doc, ind, separate.then_some(page_break), c);
+    }
+}
+
+/// One approver decision block, kept together on one page: optional heading (with the
+/// decision date flush right), the `APPROVE / DISAPPROVE` line (a recorded decision is
+/// underlined), optional comments, 4 blank signing lines, and the approver signature block.
+fn write_decision_block(
+    out: &mut String,
+    doc: &MfrDocument,
+    decision: &DecisionBlock,
+    gap_before: u32,
+    ctx: &DocxContext,
+) {
+    let heading = decision
+        .heading
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("");
+    let date = decision
+        .date
+        .map(|d| format_date(d, doc.date_format))
+        .unwrap_or_default();
+    let mut choice_gap = gap_before;
+    if !heading.is_empty() || !date.is_empty() {
+        write_paragraph(
+            out,
+            &ParaSpec {
+                space_before: gap_before,
+                tabs: vec![TabStop::right(ctx.printable_twips())],
+                keep_next: true,
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain(heading), RunSpec::tab(), RunSpec::plain(&date)],
+            ctx,
+        );
+        choice_gap = ctx.one_line();
+    }
+
+    let selected = decision.selected_choice();
+    let choices = decision.style.choices();
+    let mut runs = Vec::new();
+    for (i, label) in choices.iter().enumerate() {
+        runs.push(if selected == Some(i) {
+            RunSpec::underlined(label)
+        } else {
+            RunSpec::plain(label)
+        });
+        if i + 1 < choices.len() {
+            runs.push(RunSpec::plain(" / "));
+        }
+    }
+    write_paragraph(
+        out,
+        &ParaSpec {
+            space_before: choice_gap,
+            keep_next: true,
+            keep_lines: true,
+            ..Default::default()
+        },
+        &runs,
+        ctx,
+    );
+
+    if let Some(comments) = decision.comments_text() {
+        let tab = ctx.text_twips("Comments:  ");
+        write_paragraph(
+            out,
+            &ParaSpec {
+                space_before: ctx.one_line(),
+                indent_left: tab,
+                hanging: tab,
+                tabs: vec![TabStop::left(tab)],
+                keep_next: decision.signature.is_some(),
+                keep_lines: true,
+                ..Default::default()
+            },
+            &[RunSpec::plain("Comments:"), RunSpec::tab(), RunSpec::plain(comments)],
+            ctx,
+        );
+    }
+
+    if let Some(sig) = &decision.signature {
+        write_single_signature_block(out, sig, ctx.shifted_sig_indent(sig), 4, false, ctx);
+    }
+}
+
+/// `MEMORANDUM FOR` lines. An entry holding 2 or 3 office symbols (separated by a tab or
+/// 2+ spaces) is laid out in tab-aligned columns under the symbols of the first line (AFH
+/// 33-337 pp. 164-165), exactly as in the layout engine; otherwise each entry is one line
+/// aligned under the first address.
+fn write_memorandum_for(out: &mut String, recipients: &[&str], mem_for_tab: u32, ctx: &DocxContext) {
+    let rows: Vec<Vec<&str>> = recipients
+        .iter()
+        .flat_map(|r| {
+            let cols = address_columns(r);
+            if cols.is_empty() {
+                return vec![vec![r.trim()]];
+            }
+            cols.chunks(3).map(<[&str]>::to_vec).collect::<Vec<_>>()
+        })
+        .collect();
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(1);
+    let mut stops = vec![mem_for_tab];
+    if ncols > 1 {
+        let mut widths = vec![0u32; ncols];
+        for row in &rows {
+            for (k, cell) in row.iter().enumerate() {
+                widths[k] = widths[k].max(ctx.text_twips(cell));
+            }
+        }
+        let gap = ctx.text_twips("   ");
+        for k in 1..ncols {
+            stops.push(stops[k - 1] + widths[k - 1] + gap);
+        }
+        if stops[ncols - 1] + widths[ncols - 1] > ctx.printable_twips() {
+            stops.truncate(1);
+        }
+    }
+    let columns = stops.len() > 1;
+    let lines: Vec<Vec<&str>> = if columns {
+        rows
+    } else {
+        // Columns do not fit: each entry as single-spaced text, as in the layout engine.
+        recipients.iter().map(|r| vec![r.trim()]).collect()
+    };
+    for (i, row) in lines.iter().enumerate() {
+        let mut runs = Vec::new();
+        if i == 0 {
+            runs.push(RunSpec::plain("MEMORANDUM FOR"));
+            runs.push(RunSpec::tab());
+        }
+        for (k, cell) in row.iter().enumerate() {
+            if k > 0 {
+                runs.push(RunSpec::tab());
+            }
+            runs.push(RunSpec::plain(cell));
+        }
+        write_paragraph(
+            out,
+            &ParaSpec {
+                space_before: if i == 0 { ctx.one_line() } else { 0 },
+                indent_left: mem_for_tab,
+                hanging: if i == 0 { mem_for_tab } else { 0 },
+                tabs: stops.iter().map(|&p| TabStop::left(p)).collect(),
+                keep_next: true,
+                ..Default::default()
+            },
+            &runs,
+            ctx,
+        );
     }
 }
 
@@ -1352,7 +1572,9 @@ fn write_indorsement(
     ctx: &DocxContext,
 ) {
     let date_str = format_date(ind.date, doc.date_format);
-    let office = ind.office_symbol.trim();
+    // Office symbols are typed in uppercase (AFH 33-337 pp. 166, 182).
+    let office_upper = ind.office_symbol.trim().to_uppercase();
+    let office = office_upper.as_str();
 
     if let Some(page_break_before) = separate_page {
         // `1st Ind to ORIG/SYMBOL, <date>, <Subject>`, then the office and date line below.
@@ -1372,7 +1594,7 @@ fn write_indorsement(
             out,
             &ParaSpec {
                 space_before: ctx.one_line(),
-                tabs: vec![TabStop::right(ctx.printable_width_twips)],
+                tabs: vec![TabStop::right(ctx.printable_twips())],
                 keep_next: true,
                 keep_lines: true,
                 ..Default::default()
@@ -1392,7 +1614,7 @@ fn write_indorsement(
             out,
             &ParaSpec {
                 space_before: ctx.one_line(),
-                tabs: vec![TabStop::right(ctx.printable_width_twips)],
+                tabs: vec![TabStop::right(ctx.printable_twips())],
                 keep_next: true,
                 keep_lines: true,
                 ..Default::default()
@@ -1428,10 +1650,10 @@ fn write_indorsement(
         );
     }
 
-    write_body_paragraphs(out, &ind.paragraphs, ctx, ind.signature.is_some());
+    write_body_paragraphs(out, &ind.paragraphs, ctx, ind.signature.is_some(), false);
 
     if let Some(sig) = &ind.signature {
-        write_single_signature_block(out, sig, ctx.sig_indent_twips, 4, false, ctx);
+        write_single_signature_block(out, sig, ctx.shifted_sig_indent(sig), 4, false, ctx);
     }
 }
 
@@ -1715,8 +1937,20 @@ fn build_header1_rels_xml(seals: &FirstPageSeals) -> String {
 }
 
 /// First-page header (`word/header1.xml`): Computer-Generated AFH 33-337 letterhead on Page 1 only.
-fn build_first_page_header_xml(doc: &MfrDocument, seals: &FirstPageSeals) -> String {
+fn build_first_page_header_xml(doc: &MfrDocument, seals: &FirstPageSeals, ctx: &DocxContext) -> String {
     let mut inner = String::new();
+    // With a seal shown, letterhead lines wrap inside the corridor between the seals
+    // (1.5" .. 7.0" from the left edge), never over either seal (as in the layout engine).
+    let ind = if seals.is_empty() {
+        String::new()
+    } else {
+        let (lo, hi) = LETTERHEAD_SEAL_CORRIDOR_PT;
+        let left = pt_to_twips(lo).saturating_sub(ctx.left_twips);
+        let right = LETTER_WIDTH_TWIPS
+            .saturating_sub(pt_to_twips(hi))
+            .saturating_sub(ctx.right_twips);
+        format!("<w:ind w:left=\"{left}\" w:right=\"{right}\"/>")
+    };
 
     if doc.letterhead.mode == LetterheadMode::ComputerGenerated
         && !matches!(
@@ -1731,7 +1965,7 @@ fn build_first_page_header_xml(doc: &MfrDocument, seals: &FirstPageSeals) -> Str
             inner.push_str(&format!(
                 "<w:p><w:pPr>\
                    <w:spacing w:before=\"{LETTERHEAD_EXTRA_TOP_TWIPS}\" w:after=\"{LETTERHEAD_LINE_GAP_TWIPS}\" w:line=\"240\" w:lineRule=\"auto\"/>\
-                   <w:jc w:val=\"center\"/>\
+                   {ind}<w:jc w:val=\"center\"/>\
                  </w:pPr>\
                  <w:r><w:rPr>\
                    <w:rFonts w:ascii=\"Copperplate Gothic Bold\" w:hAnsi=\"Copperplate Gothic Bold\" w:cs=\"Copperplate Gothic Bold\"/>\
@@ -1751,7 +1985,7 @@ fn build_first_page_header_xml(doc: &MfrDocument, seals: &FirstPageSeals) -> Str
             inner.push_str(&format!(
                 "<w:p><w:pPr>\
                    <w:spacing w:before=\"{before}\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>\
-                   <w:jc w:val=\"center\"/>\
+                   {ind}<w:jc w:val=\"center\"/>\
                  </w:pPr>\
                  <w:r><w:rPr>\
                    <w:rFonts w:ascii=\"Copperplate Gothic Bold\" w:hAnsi=\"Copperplate Gothic Bold\" w:cs=\"Copperplate Gothic Bold\"/>\
@@ -3149,5 +3383,141 @@ mod tests {
         let xml = docx_xml(&doc);
         assert!(xml.contains(">MR ON REVERSE</w:t>"));
         assert!(!xml.contains(">15 Oct 26</w:t>"), "record-copy markers carry no date");
+    }
+
+    // ---- Decision memorandum & AFH 33-337 pass-2 regressions -------------------------
+
+    fn decision_fixture() -> MfrDocument {
+        let mut doc = official_memo_fixture();
+        doc.set_document_kind(DocumentKind::DecisionMemo, None);
+        let d = &mut doc.decision_blocks[0];
+        d.heading = Some("20 FW/CC DECISION".into());
+        d.outcome = Some(mfr_core::DecisionOutcome::Disapproved);
+        d.comments = Some("Resubmit with FY27 funding.".into());
+        d.signature = Some(sig("JANE R. ROE, Colonel, USAF"));
+        doc
+    }
+
+    #[test]
+    fn docx_renders_decision_block_with_underlined_outcome_and_signing_space() {
+        let doc = decision_fixture();
+        let xml = docx_xml(&doc);
+        let choice = xml.find(">APPROVE</w:t>").expect("choice line");
+        assert!(xml[choice..].contains(">DISAPPROVE</w:t>"));
+        // The recorded decision is underlined; the other choice is not.
+        let dis = xml.find(">DISAPPROVE</w:t>").unwrap();
+        let run_start = xml[..dis].rfind("<w:r>").unwrap();
+        assert!(xml[run_start..dis].contains("<w:u w:val=\"single\"/>"));
+        let run_start = xml[..choice].rfind("<w:r>").unwrap();
+        assert!(!xml[run_start..choice].contains("<w:u "));
+        assert!(xml.contains(">20 FW/CC DECISION</w:t>"));
+        assert!(xml.contains(">Resubmit with FY27 funding.</w:t>"));
+        // Approver signature: 4 blank lines before the name, at 4.5", after the AFD.
+        let name = xml.find(">JANE R. ROE, Colonel, USAF</w:t>").unwrap();
+        let para = &xml[xml[..name].rfind("<w:p>").unwrap()..name];
+        let ctx = DocxContext::new(&doc, &compute_layout_metrics(&doc), 12.0, 1);
+        assert!(para.contains(&format!("w:before=\"{}\"", ctx.lines(4))), "{para}");
+        assert!(para.contains(&format!("w:left=\"{}\"", ctx.sig_indent() + ctx.text_twips("JA"))));
+        let afd = xml.find(">AFD: ").unwrap_or(0);
+        assert!(afd < choice, "AFD closes the basic memorandum before the decision");
+    }
+
+    #[test]
+    fn docx_uppercases_from_and_indorsement_office_symbols() {
+        let mut doc = official_memo_fixture();
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.from.as_mut().unwrap().org_symbol = "20 fw/cc".into();
+        doc.add_indorsement("20 og/cc", "20 FW/CC").paragraphs[0].text = "Concur.".into();
+        let xml = docx_xml(&doc);
+        assert!(xml.contains(">20 FW/CC</w:t>"));
+        assert!(!xml.contains("20 fw/cc"));
+        assert!(xml.contains(">1st Ind, 20 OG/CC</w:t>") || xml.contains(">20 OG/CC</w:t>"));
+        assert!(!xml.contains("20 og/cc"));
+        // Short memo: the indorsement follows on page 1 with the p. 182 heading.
+        let mut short = MfrDocument::new_mfr("Short");
+        short.kind = DocumentKind::IndorsementMemo;
+        short.add_indorsement("20 og/cc", "20 FW/CC").paragraphs[0].text = "Concur.".into();
+        assert!(docx_xml(&short).contains(">1st Ind, 20 OG/CC</w:t>"));
+    }
+
+    #[test]
+    fn docx_letterhead_header_is_indented_into_the_seal_corridor() {
+        let mut doc = official_memo_fixture();
+        doc.letterhead.organization_line =
+            "HEADQUARTERS AIR FORCE LIFE CYCLE MANAGEMENT CENTER WRIGHT-PATTERSON AFB".into();
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        let header = zip_text(&files, "word/header1.xml");
+        let m = compute_layout_metrics(&doc);
+        let left = 2_160 - pt_to_twips(m.margins.left_pt);
+        let right = 2_160 - pt_to_twips(m.margins.right_pt);
+        assert_eq!(header.matches(&format!("<w:ind w:left=\"{left}\" w:right=\"{right}\"/>")).count(), 2);
+        doc.letterhead.show_seal = false;
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        assert!(!zip_text(&files, "word/header1.xml").contains("<w:ind "));
+    }
+
+    #[test]
+    fn docx_natural_overflow_switches_page_two_to_one_inch_margins() {
+        let mut doc = MfrDocument::new_mfr("Natural Overflow");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_fit_font = false;
+        doc.memorandum_for = vec!["20 OG/CC".into()];
+        doc.paragraphs = vec![Paragraph::new(0, "Short body text for a short memorandum.")];
+        doc.signature = Some(sig("PAT Q. MORGAN, Colonel, USAF"));
+        let mut n = 5;
+        loop {
+            doc.courtesy_copies = (0..n)
+                .map(|i| CourtesyCopyItem {
+                    id: test_uuid(40).parse().unwrap(),
+                    recipient: format!("{i} OSS/CC"),
+                    note: None,
+                })
+                .collect();
+            if layout_document(&doc).page2_start == Some(mfr_layout::FlowAnchor::CourtesyCopies) {
+                break;
+            }
+            n += 1;
+            assert!(n < 60, "fixture must push cc: to page 2");
+        }
+        assert!(compute_layout_metrics(&doc).margins.left_pt > 72.0);
+        let xml = docx_xml(&doc);
+        let sects: Vec<&str> = xml.split("<w:sectPr>").skip(1).collect();
+        assert_eq!(sects.len(), 2, "page 1 closes with a section break");
+        assert!(sects[1].contains("w:left=\"1440\"") && sects[1].contains("w:right=\"1440\""));
+        assert!(xml.find("<w:sectPr>").unwrap() < xml.find(">cc:</w:t>").unwrap());
+    }
+
+    #[test]
+    fn docx_multi_column_memorandum_for_uses_tab_stops() {
+        let mut doc = official_memo_fixture();
+        doc.memorandum_for = vec!["42 ABW/JA  42 ABW/SE  42 ABW/XP".into(), "42 MSG/CC  42 MDG/CC".into()];
+        let xml = docx_xml(&doc);
+        let first = xml.find(">MEMORANDUM FOR</w:t>").unwrap();
+        let para_end = first + xml[first..].find("</w:p>").unwrap();
+        let para = &xml[xml[..first].rfind("<w:p>").unwrap()..para_end];
+        assert_eq!(para.matches("<w:tab w:val=\"left\"").count(), 3, "{para}");
+        assert_eq!(para.matches("<w:tab/>").count(), 3);
+        assert!(para.contains(">42 ABW/XP</w:t>"));
+        // The second row reuses the same stops.
+        let second = xml.find(">42 MSG/CC</w:t>").unwrap();
+        let p2 = &xml[xml[..second].rfind("<w:p>").unwrap()..second];
+        assert_eq!(p2.matches("<w:tab w:val=\"left\"").count(), 3);
+    }
+
+    #[test]
+    fn docx_long_single_signer_name_moves_block_left() {
+        let mut doc = official_memo_fixture();
+        doc.dual_signature_left = None;
+        doc.authority_line = None;
+        doc.auto_margins = false;
+        let long = "BARTHOLOMEW A. MONTGOMERY-WESTHALLER, Lieutenant General, USAF";
+        doc.signature = Some(sig(long));
+        let xml = docx_xml(&doc);
+        let ctx = DocxContext::new(&doc, &compute_layout_metrics(&doc), 12.0, 1);
+        let name = xml.find(&format!(">{long}</w:t>")).unwrap();
+        let para = &xml[xml[..name].rfind("<w:p>").unwrap()..name];
+        let indent = ctx.printable_twips() - ctx.text_twips(long);
+        assert!(indent < ctx.sig_indent());
+        assert!(para.contains(&format!("w:left=\"{}\"", indent + ctx.text_twips("BA"))), "{para}");
     }
 }

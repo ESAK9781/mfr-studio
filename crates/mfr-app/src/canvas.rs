@@ -376,6 +376,15 @@ pub fn block_for_element(el: &RenderedElement, paragraph: usize, doc: &MfrDocume
         ElementKind::CourtesyCopies => Block::CourtesyCopies,
         ElementKind::Distribution => Block::Distribution,
         ElementKind::FileDesignator | ElementKind::PageNumber => return None,
+        // Indorsement and decision-block elements are distinct from the basic memorandum's
+        // (no aliasing onto its paragraphs/signature); not yet editable on the sheet.
+        ElementKind::IndorsementHeading
+        | ElementKind::IndorsementParagraphLabel
+        | ElementKind::IndorsementParagraphText
+        | ElementKind::IndorsementSignature
+        | ElementKind::DecisionHeading
+        | ElementKind::DecisionChoice
+        | ElementKind::DecisionSignature => return None,
     })
 }
 

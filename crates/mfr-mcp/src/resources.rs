@@ -45,6 +45,7 @@ Use this guide when authoring or reviewing Air Force Memorandums for Record (MFR
 | `OfficialMemo` | Formal intra-Air Force / DoD correspondence requiring action, coordination, or policy direction. | Full `MEMORANDUM FOR`, optional `ATTENTION:`, **requires `FROM:`**, Title Case `SUBJECT:`, optional `FOR THE COMMANDER`, full **2–3 line** signature block, Attachments, `cc:`, `DISTRIBUTION:`. |
 | `InTurnMemo` | Sequential routing to multiple offices in order. | Multiple `MEMORANDUM FOR` addressees with `IN TURN` aligned one line below the last address. |
 | `IndorsementMemo` | Formal forwarding/concurrence/action responses appended to a base memorandum. | Appends `1st Ind`, `2nd Ind`, etc., each with `MEMORANDUM FOR`, body text, and indorser signature block. |
+| `DecisionMemo` | Request / proposal / decision memorandum needing an approver's decision. | Official Memorandum (requires `FROM:`) closing with `decision_blocks`: optional heading/date, `APPROVE / DISAPPROVE` (or `CONCUR / NONCONCUR`), 4 blank signing lines, and the approver signature block at 4.5". |
 
 ---
 

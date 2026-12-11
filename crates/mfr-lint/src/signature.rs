@@ -1,4 +1,4 @@
-//! Closing / signature block rules: `TNQ-SIG-001` .. `TNQ-SIG-007`.
+//! Closing / signature block rules: `TNQ-SIG-001` .. `TNQ-SIG-009`.
 
 use mfr_core::{DateFormat, DocumentKind, MfrDocument, Rank, SignatureBlock};
 use mfr_layout::LayoutMetrics;
@@ -19,15 +19,31 @@ const LEADING_TITLES: &[&str] = &["rev", "fr", "dr"];
 /// Maximum number of lines in a signature block.
 const MAX_SIGNATURE_LINES: usize = 3;
 
+/// Service / component designators that end an Official Memorandum name line.
+const SERVICES: &[&str] = &[
+    "USAF", "USSF", "DAF", "USAFR", "ANG", "USA", "USAR", "ARNG", "USN", "USNR", "USMC",
+    "USMCR", "USCG", "USCGR",
+];
+
 pub(crate) fn check(doc: &MfrDocument, metrics: &LayoutMetrics, out: &mut Vec<Diagnostic>) {
     for sig in [&doc.signature, &doc.dual_signature_left].into_iter().flatten() {
         check_block(sig, out);
         if doc.kind == DocumentKind::MfrSeparatePage {
             check_mfr_two_line_block(sig, out);
         }
+        if !doc.kind.omits_from_line() {
+            check_official_name_line(sig, out);
+        }
     }
-    for sig in doc.indorsements.iter().filter_map(|i| i.signature.as_ref()) {
+    // Indorsers and approvers always sign official (full) signature blocks.
+    for sig in doc
+        .indorsements
+        .iter()
+        .filter_map(|i| i.signature.as_ref())
+        .chain(doc.decision_blocks.iter().filter_map(|d| d.signature.as_ref()))
+    {
         check_block(sig, out);
+        check_official_name_line(sig, out);
     }
     check_dual_order(doc, out);
 
@@ -145,9 +161,86 @@ fn check_block(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `true` for a civilian grade (`GS-13`, `SES`, `NH-03`, `WG-10`, `YA-02`).
+fn is_civilian_grade(part: &str) -> bool {
+    if matches!(Rank::parse(part), Some(Rank::Gs(_) | Rank::Ses)) {
+        return true;
+    }
+    let b = part.trim().as_bytes();
+    b.len() >= 4
+        && b[0].is_ascii_alphabetic()
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b'-'
+        && b[3..].iter().all(u8::is_ascii_digit)
+}
+
+/// TNQ-SIG-008: an Official Memorandum name line reads `NAME, Rank, Service`
+/// (`JOHN A. DOE, Capt, USAF`; civilians `JANE A. DOE, GS-13, DAF` or `JANE A. DOE, DAF`),
+/// and Air Force civilians sign with `DAF`, never `USAF` (AFH 33-337 p. 170).
+fn check_official_name_line(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
+    let parts: Vec<&str> = sig
+        .name_line
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    let service = parts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, p)| SERVICES.contains(&p.to_ascii_uppercase().as_str()));
+    let message = match service {
+        None if parts.len() < 2 => {
+            "Official memorandum signature blocks show rank and service after the name (\"JOHN A. DOE, Capt, USAF\").".to_string()
+        }
+        None => "Add the service after the rank (\"..., Capt, USAF\" or \"..., GS-13, DAF\").".to_string(),
+        Some((idx, svc)) => {
+            let grades = &parts[1..idx];
+            let svc = svc.to_ascii_uppercase();
+            let civilian = grades.iter().any(|g| is_civilian_grade(g));
+            if civilian && matches!(svc.as_str(), "USAF" | "USSF") {
+                format!("Air Force civilians sign with DAF, not {svc} (\"..., GS-13, DAF\").")
+            } else if grades.is_empty() && svc != "DAF" {
+                "Add the rank between the name and the service (\"JOHN A. DOE, Capt, USAF\").".to_string()
+            } else {
+                return;
+            }
+        }
+    };
+    out.push(Diagnostic::new(
+        "TNQ-SIG-008",
+        Severity::Warning,
+        message,
+        "AFH 33-337, p. 170",
+        DiagnosticTarget::Signature,
+        None,
+    ));
+}
+
 /// The Separate-Page MFR uses a *modified* 2-line signature block: `NAME` and `ORG/SYMBOL`
 /// (AFH 33-337 p. 188), never a third organization line.
 fn check_mfr_two_line_block(sig: &SignatureBlock, out: &mut Vec<Diagnostic>) {
+    // TNQ-SIG-009: the modified block's first line is the name alone (no `, Rank, Service`).
+    if sig
+        .name_line
+        .split_once(',')
+        .is_some_and(|(_, rest)| !rest.trim().is_empty())
+    {
+        out.push(Diagnostic::new(
+            "TNQ-SIG-009",
+            Severity::Warning,
+            format!(
+                "A Memorandum for Record signature block shows the name only, without rank and service: \"{}\".",
+                sig.name_line.split(',').next().unwrap_or("").trim().to_uppercase()
+            ),
+            "AFH 33-337, p. 188",
+            DiagnosticTarget::Signature,
+            None,
+        ));
+    }
     if sig
         .organization_line
         .as_deref()
@@ -595,4 +688,76 @@ mod tests {
         assert!(!has(&doc, "TNQ-SIG-001"));
         assert!(!has(&doc, "TNQ-SIG-004"));
     }
+
+    fn rule_ids(doc: &MfrDocument) -> Vec<&'static str> {
+        lint_document(doc, &compute_layout_metrics(doc))
+            .iter()
+            .map(|d| d.rule_id)
+            .collect()
+    }
+
+    fn official_with(name: &str) -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.signature = Some(sig(name, "Commander"));
+        doc
+    }
+
+    #[test]
+    fn sig_008_official_name_line_needs_rank_and_service() {
+        for bad in [
+            "JOHN A. DOE",
+            "JOHN A. DOE, Capt",
+            "JOHN A. DOE, USAF",
+            "JANE A. DOE, GS-13, USAF",
+            "ALEX S. RIVERA, NH-03, USAF",
+        ] {
+            assert!(rule_ids(&official_with(bad)).contains(&"TNQ-SIG-008"), "{bad}");
+        }
+        for good in [
+            "JOHN A. DOE, Capt, USAF",
+            "JANE A. DOE, GS-13, DAF",
+            "JANE A. DOE, DAF",
+            "MARTEL R. WESTHALLER, Colonel, USAF, MC",
+            "ELLEN C. CAMPANA, SES, DAF",
+        ] {
+            assert!(!rule_ids(&official_with(good)).contains(&"TNQ-SIG-008"), "{good}");
+        }
+        // Approver and indorser blocks are official signature blocks too.
+        let mut doc = official_with("JOHN A. DOE, Capt, USAF");
+        doc.add_decision_block(mfr_core::DecisionStyle::ApproveDisapprove).signature =
+            Some(sig("JANE R. ROE", "Commander"));
+        assert!(rule_ids(&doc).contains(&"TNQ-SIG-008"));
+        // MFRs never get this rule.
+        let mut mfr = MfrDocument::new_mfr("Clean Subject");
+        mfr.signature = Some(sig("JOHN A. DOE", "20 FW/CC"));
+        assert!(!rule_ids(&mfr).contains(&"TNQ-SIG-008"));
+    }
+
+    #[test]
+    fn sig_009_mfr_two_line_block_has_no_rank_or_service() {
+        let mut doc = MfrDocument::new_mfr("Clean Subject");
+        doc.signature = Some(sig("JOHN A. DOE, Capt, USAF", "20 FW/CC"));
+        assert!(rule_ids(&doc).contains(&"TNQ-SIG-009"));
+        doc.signature = Some(sig("JOHN A. DOE", "20 FW/CC"));
+        assert!(!rule_ids(&doc).contains(&"TNQ-SIG-009"));
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.signature = Some(sig("JOHN A. DOE, Capt, USAF", "Commander"));
+        assert!(!rule_ids(&doc).contains(&"TNQ-SIG-009"));
+    }
+
+    #[test]
+    fn approver_signature_fixes_apply_to_decision_blocks() {
+        let mut doc = official_with("JOHN A. DOE, Capt, USAF");
+        doc.add_decision_block(mfr_core::DecisionStyle::ConcurNonconcur).signature =
+            Some(sig("JANE R. ROE, Col, USAF", "Commander"));
+        assert!(rule_ids(&doc).contains(&"TNQ-SIG-001"));
+        apply_fix(&mut doc, &FixAction::SpellOutSignatureRank);
+        assert_eq!(
+            doc.decision_blocks[0].signature.as_ref().unwrap().name_line,
+            "JANE R. ROE, Colonel, USAF"
+        );
+        assert!(!rule_ids(&doc).contains(&"TNQ-SIG-001"));
+    }
 }
+

@@ -2671,6 +2671,8 @@ fn kind_short_label(kind: DocumentKind, compact: bool) -> &'static str {
         (DocumentKind::InTurnMemo, _) => "IN TURN",
         (DocumentKind::IndorsementMemo, false) => "Indorsement",
         (DocumentKind::IndorsementMemo, true) => "Ind",
+        (DocumentKind::DecisionMemo, false) => "Decision Memo",
+        (DocumentKind::DecisionMemo, true) => "Decision",
     }
 }
 

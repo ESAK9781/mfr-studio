@@ -304,13 +304,14 @@ pub fn parse_date(raw: &str) -> ToolResult<NaiveDate> {
         .map_err(|_| ToolError::new(format!("invalid date {raw:?}; expected YYYY-MM-DD or \"today\"")))
 }
 
-pub const DOCUMENT_KIND_NAMES: [&str; 6] = [
+pub const DOCUMENT_KIND_NAMES: [&str; 7] = [
     "MfrSeparatePage",
     "MfrExplanatoryNote",
     "MfrCompactNote",
     "OfficialMemo",
     "InTurnMemo",
     "IndorsementMemo",
+    "DecisionMemo",
 ];
 
 pub fn parse_document_kind(raw: &str) -> ToolResult<DocumentKind> {
@@ -321,6 +322,7 @@ pub fn parse_document_kind(raw: &str) -> ToolResult<DocumentKind> {
         "OfficialMemo" => DocumentKind::OfficialMemo,
         "InTurnMemo" => DocumentKind::InTurnMemo,
         "IndorsementMemo" => DocumentKind::IndorsementMemo,
+        "DecisionMemo" => DocumentKind::DecisionMemo,
         other => return Err(ToolError::new(format!("unknown document kind {other:?}"))),
     })
 }

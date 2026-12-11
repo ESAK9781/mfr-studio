@@ -91,7 +91,7 @@ pub(crate) fn memorandum_for_recipients(doc: &MfrDocument) -> Vec<&str> {
 pub(crate) fn separate_page_indorsement_line(doc: &MfrDocument, ind: &IndorsementBlock) -> String {
     let mut parts = Vec::new();
     if let Some(from) = doc.from.as_ref().map(|f| f.org_symbol.trim()).filter(|s| !s.is_empty()) {
-        parts.push(from.to_string());
+        parts.push(from.to_uppercase());
     }
     parts.push(doc.formatted_date());
     let subject = doc.subject.trim();
@@ -1014,7 +1014,29 @@ mod tests {
             ("indorsement", indorsed),
             ("explanatory note", explanatory_note_fixture()),
             ("compact note", compact_note_fixture()),
+            ("decision memo", decision_memo_fixture()),
         ]
+    }
+
+    /// Single-signer decision memo with an AFD, a decided decision block, and a 1st Ind.
+    fn decision_memo_fixture() -> MfrDocument {
+        let mut doc = official_memo_fixture();
+        doc.dual_signature_left = None;
+        doc.set_document_kind(DocumentKind::DecisionMemo, None);
+        let d = &mut doc.decision_blocks[0];
+        d.heading = Some("20 FW/CC DECISION".into());
+        d.date = "2026-10-20".parse().ok();
+        d.signature = Some(SignatureBlock {
+            name_line: "JANE R. ROE, Colonel, USAF".into(),
+            title_or_office_line: "Commander".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc.add_indorsement("20 OG/CC", "20 FW/CC").paragraphs =
+            vec![Paragraph::new(0, "Concur. Recommend approval.")];
+        doc.kind = DocumentKind::DecisionMemo;
+        doc
     }
 
     #[test]
@@ -1147,4 +1169,94 @@ mod tests {
             "MEMORANDUM FOR  79 FS/CC\n                55 FS/CC\n                ATTENTION:  MAJ THOMAS MOORE\n"
         ), "{clip}");
     }
+
+    // ---- Decision memorandum & AFH 33-337 pass-2 regressions -------------------------
+
+    #[test]
+    fn decision_blocks_render_in_text_markdown_and_clipboard_after_the_afd() {
+        let mut doc = decision_memo_fixture();
+        doc.decision_blocks[0].outcome = Some(mfr_core::DecisionOutcome::Approved);
+        doc.decision_blocks[0].comments = Some("Execute in FY27.".into());
+        let t = txt(&doc);
+        let afd = t.find("AFD: ").unwrap();
+        let choice = t.find("[X] APPROVE / DISAPPROVE").expect("decision line");
+        let ind = t.find("1st Ind").unwrap();
+        assert!(afd < choice && choice < ind, "{t}");
+        assert!(t.contains("Comments:  Execute in FY27.\n"));
+        // 4 blank signing lines, approver at column 42.
+        assert!(t.contains(&format!("Execute in FY27.\n\n\n\n\n{}JANE R. ROE, Colonel, USAF\n", " ".repeat(42))), "{t}");
+
+        let m = md(&doc);
+        assert!(m.find("`AFD: ").unwrap() < m.find("### 20 FW/CC DECISION").unwrap());
+        assert!(m.contains("- **Decision:** [x] <u>APPROVE</u> / [ ] DISAPPROVE\n"), "{m}");
+        assert!(m.find("### 20 FW/CC DECISION").unwrap() < m.find("1st Ind").unwrap());
+
+        let c = export_clipboard_text(&doc);
+        assert!(c.find("AFD: ").unwrap() < c.find("[X] APPROVE / DISAPPROVE").unwrap());
+        assert!(c.find("[X] APPROVE").unwrap() < c.find("1st Ind").unwrap());
+    }
+
+    #[test]
+    fn afd_precedes_indorsements_in_text_and_markdown() {
+        let mut doc = official_memo_fixture();
+        doc.kind = DocumentKind::IndorsementMemo;
+        doc.add_indorsement("20 OG/CC", "20 FW/CC").paragraphs[0].text = "Concur.".into();
+        let t = txt(&doc);
+        assert!(t.find("AFD: ").unwrap() < t.find("1st Ind").unwrap(), "{t}");
+        let m = md(&doc);
+        assert!(m.find("`AFD: ").unwrap() < m.find("1st Ind").unwrap(), "{m}");
+    }
+
+    #[test]
+    fn record_copy_markers_carry_no_date_in_text_and_markdown() {
+        let mut doc = explanatory_note_fixture();
+        for marker in ["MR ATTACHED", "MR ON REVERSE"] {
+            doc.memorandum_for = vec![marker.into()];
+            let t = txt(&doc);
+            assert!(t.starts_with(&format!("{marker}\n")), "{t}");
+            assert!(!t.contains("15 Oct 26"), "{t}");
+            let m = md(&doc);
+            assert!(m.starts_with(&format!("## {marker}\n")));
+            assert!(!m.contains("**Date:**"), "{m}");
+        }
+        doc.memorandum_for = vec!["RECORD".into()];
+        assert!(txt(&doc).lines().next().unwrap().ends_with("15 Oct 26"));
+        assert!(md(&doc).contains("- **Date:** 15 Oct 26\n"));
+    }
+
+    #[test]
+    fn plain_text_long_single_signer_name_moves_left_and_from_is_uppercase() {
+        let mut doc = official_memo_fixture();
+        doc.dual_signature_left = None;
+        doc.from.as_mut().unwrap().org_symbol = "20 fw/cc".into();
+        let long = "BARTHOLOMEW A. MONTGOMERY-WESTHALLER, Lieutenant General, USAF";
+        doc.signature.as_mut().unwrap().name_line = long.into();
+        let t = txt(&doc);
+        let line = t.lines().find(|l| l.contains("BARTHOLOMEW")).unwrap();
+        assert_eq!(line.trim_start(), long, "name is never wrapped");
+        assert_eq!(line.len(), plaintext::LINE_WIDTH, "flush with the right margin");
+        assert!(t.contains("\nFROM:  20 FW/CC\n"));
+        assert!(md(&doc).contains("20 FW/CC"));
+    }
+
+    #[test]
+    fn pdf_reserves_signature_fields_for_indorsers_and_approvers() {
+        let mut doc = decision_memo_fixture();
+        doc.indorsements[0].signature = Some(SignatureBlock {
+            name_line: "PAT Q. MORGAN, Colonel, USAF".into(),
+            title_or_office_line: "Commander".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        let pdf = PdfExporter::new().reserve_signature_field(true).render(&doc).unwrap();
+        let raw = String::from_utf8_lossy(&pdf);
+        for name in ["SignaturePrimary", "SignatureApprover1", "SignatureIndorser1"] {
+            assert!(raw.contains(name), "missing {name}");
+        }
+        let r = mfr_layout::layout_document(&doc);
+        assert!(r.signatures.iter().any(|s| s.role == mfr_layout::SignatureRole::Approver(0)));
+        assert!(r.signatures.iter().any(|s| s.role == mfr_layout::SignatureRole::Indorser(0)));
+    }
 }
+

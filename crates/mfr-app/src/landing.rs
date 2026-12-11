@@ -167,6 +167,7 @@ pub fn short_kind_badge(kind: DocumentKind) -> &'static str {
         DocumentKind::OfficialMemo => "Official Memo",
         DocumentKind::InTurnMemo => "IN TURN",
         DocumentKind::IndorsementMemo => "Indorsement",
+        DocumentKind::DecisionMemo => "Decision Memo",
     }
 }
 

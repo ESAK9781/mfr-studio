@@ -23,6 +23,9 @@ pub enum DocumentKind {
     InTurnMemo,
     /// Official Memorandum with indorsement chain (`1st Ind`, `2nd Ind`, ...).
     IndorsementMemo,
+    /// Request / proposal / decision memorandum: an Official Memorandum closing with one or
+    /// more approver decision blocks (`APPROVE / DISAPPROVE`, `CONCUR / NONCONCUR`).
+    DecisionMemo,
 }
 
 impl DocumentKind {
@@ -34,6 +37,7 @@ impl DocumentKind {
             Self::OfficialMemo => "Official Memorandum",
             Self::InTurnMemo => "IN TURN Memorandum",
             Self::IndorsementMemo => "Indorsement Memorandum",
+            Self::DecisionMemo => "Request / Decision Memo",
         }
     }
 
@@ -187,7 +191,7 @@ impl AttachmentItem {
         }
         if let Some(copies) = self.copies.filter(|&c| c > 1) {
             let tag = format!("({copies})");
-            if !out.ends_with(&tag) {
+            if !out.contains(&tag) {
                 tags.push_str(&tag);
             }
         }
@@ -245,6 +249,120 @@ impl IndorsementBlock {
     }
 }
 
+/// Choices offered by a [`DecisionBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecisionStyle {
+    /// `APPROVE / DISAPPROVE` (request, proposal, or waiver approval).
+    ApproveDisapprove,
+    /// `CONCUR / NONCONCUR` (coordination).
+    ConcurNonconcur,
+    /// `CONCUR / CONCUR WITH COMMENT / NONCONCUR` (coordination with comments).
+    ConcurWithComments,
+}
+
+impl DecisionStyle {
+    /// Uppercase choice labels printed on the decision line, in order.
+    pub fn choices(&self) -> &'static [&'static str] {
+        match self {
+            Self::ApproveDisapprove => &["APPROVE", "DISAPPROVE"],
+            Self::ConcurNonconcur => &["CONCUR", "NONCONCUR"],
+            Self::ConcurWithComments => &["CONCUR", "CONCUR WITH COMMENT", "NONCONCUR"],
+        }
+    }
+
+    /// The `APPROVE / DISAPPROVE` style decision line.
+    pub fn choice_line(&self) -> String {
+        self.choices().join(" / ")
+    }
+
+    /// Index into [`Self::choices`] of the label matching a recorded outcome, if any.
+    /// `Concur` on a [`Self::ConcurWithComments`] block with comments selects
+    /// `CONCUR WITH COMMENT`.
+    pub fn choice_index(&self, outcome: DecisionOutcome, has_comments: bool) -> Option<usize> {
+        match (self, outcome) {
+            (Self::ApproveDisapprove, DecisionOutcome::Approved) => Some(0),
+            (Self::ApproveDisapprove, DecisionOutcome::Disapproved) => Some(1),
+            (Self::ConcurNonconcur, DecisionOutcome::Concur) => Some(0),
+            (Self::ConcurNonconcur, DecisionOutcome::Nonconcur) => Some(1),
+            (Self::ConcurWithComments, DecisionOutcome::Concur) => {
+                Some(if has_comments { 1 } else { 0 })
+            }
+            (Self::ConcurWithComments, DecisionOutcome::Nonconcur) => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// Decision recorded by the approving / coordinating official.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecisionOutcome {
+    Approved,
+    Disapproved,
+    Concur,
+    Nonconcur,
+}
+
+impl DecisionOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::Disapproved => "DISAPPROVED",
+            Self::Concur => "CONCUR",
+            Self::Nonconcur => "NONCONCUR",
+        }
+    }
+}
+
+/// Approver decision block closing a request / proposal / decision memorandum: an optional
+/// heading and date, the `APPROVE / DISAPPROVE` (or `CONCUR / NONCONCUR`) line, blank signing
+/// space, and the approver's signature block at 4.5".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionBlock {
+    pub id: Uuid,
+    pub style: DecisionStyle,
+    /// Optional heading (e.g. `20 FW/CC DECISION`).
+    #[serde(default)]
+    pub heading: Option<String>,
+    /// Recorded decision; `None` while the memorandum awaits a decision.
+    #[serde(default)]
+    pub outcome: Option<DecisionOutcome>,
+    /// Date of the decision.
+    #[serde(default)]
+    pub date: Option<NaiveDate>,
+    /// Approver comments (required by `ConcurWithComments` when concurring with comment).
+    #[serde(default)]
+    pub comments: Option<String>,
+    /// Approving official's signature block.
+    #[serde(default)]
+    pub signature: Option<SignatureBlock>,
+}
+
+impl DecisionBlock {
+    /// An empty, undecided block of the given style.
+    pub fn new(style: DecisionStyle) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            style,
+            heading: None,
+            outcome: None,
+            date: None,
+            comments: None,
+            signature: None,
+        }
+    }
+
+    /// Trimmed, non-empty comments.
+    pub fn comments_text(&self) -> Option<&str> {
+        self.comments.as_deref().map(str::trim).filter(|c| !c.is_empty())
+    }
+
+    /// Index of the selected choice in [`DecisionStyle::choices`], if a decision is recorded.
+    pub fn selected_choice(&self) -> Option<usize> {
+        self.outcome
+            .and_then(|o| self.style.choice_index(o, self.comments_text().is_some()))
+    }
+}
+
 /// Canonical representation of an Air Force Memorandum / MFR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfrDocument {
@@ -286,6 +404,11 @@ pub struct MfrDocument {
     /// Indorsements (for `DocumentKind::IndorsementMemo`).
     pub indorsements: Vec<IndorsementBlock>,
 
+    /// Approver decision blocks (for `DocumentKind::DecisionMemo`). Absent in older `.mfr`
+    /// files and SQLite rows, which deserialize to an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_blocks: Vec<DecisionBlock>,
+
     /// Layout overrides
     pub auto_margins: bool,
     pub auto_fit_font: bool,
@@ -321,6 +444,7 @@ impl MfrDocument {
             distribution: Vec::new(),
             automated_file_designator: None,
             indorsements: Vec::new(),
+            decision_blocks: Vec::new(),
             auto_margins: true,
             auto_fit_font: true,
             show_page_numbers_on_two_page: true,
@@ -547,7 +671,24 @@ impl MfrDocument {
             }
         }
 
+        // A decision memorandum always closes with at least one approver decision block.
+        if new_kind == DocumentKind::DecisionMemo && self.decision_blocks.is_empty() {
+            self.decision_blocks
+                .push(DecisionBlock::new(DecisionStyle::ApproveDisapprove));
+        }
+
         self.updated_at = Utc::now();
+    }
+
+    /// Appends an approver [`DecisionBlock`] and ensures `self.kind` is
+    /// [`DocumentKind::DecisionMemo`].
+    pub fn add_decision_block(&mut self, style: DecisionStyle) -> &mut DecisionBlock {
+        self.kind = DocumentKind::DecisionMemo;
+        self.decision_blocks.push(DecisionBlock::new(style));
+        self.updated_at = Utc::now();
+        self.decision_blocks
+            .last_mut()
+            .expect("decision block was just pushed")
     }
 
     /// Appends a sequentially numbered [`IndorsementBlock`] (`1st Ind`, `2nd Ind`, ...)
@@ -879,5 +1020,54 @@ mod tests {
         };
         let back: LetterheadConfig = serde_json::from_str(&serde_json::to_string(&lh).unwrap()).unwrap();
         assert_eq!(back, lh);
+    }
+
+    #[test]
+    fn decision_memo_kind_and_backward_compatible_serde() {
+        assert_eq!(DocumentKind::DecisionMemo.display_name(), "Request / Decision Memo");
+        assert!(!DocumentKind::DecisionMemo.omits_from_line());
+
+        // Documents saved before `decision_blocks` existed still load.
+        let mut doc = MfrDocument::new_mfr("Legacy");
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(!json.contains("decision_blocks"), "empty list is not serialized");
+        let back: MfrDocument = serde_json::from_str(&json).unwrap();
+        assert!(back.decision_blocks.is_empty());
+
+        doc.set_document_kind(DocumentKind::DecisionMemo, None);
+        assert_eq!(doc.decision_blocks.len(), 1);
+        assert!(doc.from.is_some());
+        let block = &mut doc.decision_blocks[0];
+        block.outcome = Some(DecisionOutcome::Approved);
+        block.heading = Some("20 FW/CC DECISION".into());
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: MfrDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, doc);
+
+        let mut other = MfrDocument::new_mfr("X");
+        other.add_decision_block(DecisionStyle::ConcurWithComments).comments = Some("Fund in FY27.".into());
+        assert_eq!(other.kind, DocumentKind::DecisionMemo);
+        assert_eq!(
+            DecisionStyle::ConcurWithComments.choice_line(),
+            "CONCUR / CONCUR WITH COMMENT / NONCONCUR"
+        );
+        let b = &mut other.decision_blocks[0];
+        b.outcome = Some(DecisionOutcome::Concur);
+        assert_eq!(b.selected_choice(), Some(1));
+        b.outcome = Some(DecisionOutcome::Approved);
+        assert_eq!(b.selected_choice(), None);
+    }
+
+    #[test]
+    fn attachment_copy_count_tag_is_never_duplicated() {
+        let item = AttachmentItem {
+            id: Uuid::new_v4(),
+            description: "Roster (2) (sep cover)".into(),
+            classification: None,
+            copies: Some(2),
+            separate_cover: true,
+            notal: false,
+        };
+        assert_eq!(item.formatted_description(), "Roster (2) (sep cover)");
     }
 }

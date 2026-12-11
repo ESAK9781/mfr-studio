@@ -13,8 +13,8 @@
 pub mod text;
 
 use mfr_core::{
-    DateFormat, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument, Paragraph,
-    SignatureBlock, compute_paragraph_labels, format_attention_line, format_date,
+    DateFormat, DecisionBlock, DocumentKind, IndorsementBlock, LetterheadMode, MfrDocument,
+    Paragraph, SignatureBlock, compute_paragraph_labels, format_attention_line, format_date,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,13 @@ pub const UNIT_SEAL_RECT: Rect = Rect {
     width_pt: 1.0 * INCH_PT,
     height_pt: 1.0 * INCH_PT,
 };
+/// Horizontal corridor between the DAF seal and the unit seal (1.5" .. 7.0") that letterhead
+/// lines are wrapped into whenever a seal is shown, so long organization names never overlap
+/// either seal.
+pub const LETTERHEAD_SEAL_CORRIDOR_PT: (f32, f32) = (
+    SEAL_RECT.x_pt + SEAL_RECT.width_pt,
+    UNIT_SEAL_RECT.x_pt,
+);
 /// Continuation-page number: 0.5" from the top, flush right.
 pub const PAGE_NUMBER_TOP_PT: f32 = 0.5 * INCH_PT;
 /// Continuation-page text begins this many lines below the page number.
@@ -170,6 +177,21 @@ pub enum ElementKind {
     Distribution,
     FileDesignator,
     PageNumber,
+    /// Indorsement heading lines (`1st Ind, ORG/SYMBOL` + date, `MEMORANDUM FOR`, or the
+    /// p. 183 separate-page heading).
+    IndorsementHeading,
+    /// Paragraph label inside an indorsement body.
+    IndorsementParagraphLabel,
+    /// Paragraph text inside an indorsement body.
+    IndorsementParagraphText,
+    /// Indorser signature block (and its `//SIGNED//` stamp).
+    IndorsementSignature,
+    /// Decision block heading and/or decision date.
+    DecisionHeading,
+    /// `APPROVE / DISAPPROVE` (or `CONCUR / NONCONCUR`) line and approver comments.
+    DecisionChoice,
+    /// Approver signature block (and its `//SIGNED//` stamp).
+    DecisionSignature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -217,6 +239,10 @@ pub enum SignatureRole {
     Primary,
     /// Junior signer at the left margin (dual signatures).
     Junior,
+    /// Signer of indorsement `n` (index into `doc.indorsements`).
+    Indorser(usize),
+    /// Approving official of decision block `n` (index into `doc.decision_blocks`).
+    Approver(usize),
 }
 
 /// The blank signing space directly above a signature block's name line
@@ -247,6 +273,28 @@ pub struct RenderedDocument {
     /// Indices (into `doc.indorsements`) of indorsements that start on a separate page and
     /// therefore carry the full AFH 33-337 p. 183 separate-page heading.
     pub separate_page_indorsements: Vec<usize>,
+    /// The document element that starts page 2 (`None` for 1-page documents). Flow-based
+    /// renderers (DOCX) use it to switch to the 1" continuation margins exactly where the
+    /// layout engine breaks the page.
+    pub page2_start: Option<FlowAnchor>,
+}
+
+/// Identifies the document element a laid-out block came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowAnchor {
+    Heading,
+    /// Body paragraph `n` of the basic memorandum (`split` when it continues from page 1).
+    BodyParagraph { index: usize, split: bool },
+    Signature,
+    Attachments,
+    CourtesyCopies,
+    Distribution,
+    FileDesignator,
+    /// Attachment or distribution list moved to its own page.
+    OverflowList,
+    Decision(usize),
+    /// Indorsement `n` (heading, body, or signature).
+    Indorsement(usize),
 }
 
 /// Computes layout metrics for a document (thin wrapper over [`layout_document`]).
@@ -272,14 +320,15 @@ pub fn layout_document(doc: &MfrDocument) -> RenderedDocument {
 /// effect of a proposed font size.
 pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocument {
     let estimated_body_lines = count_body_lines(doc);
-    let mut margins = if doc.auto_margins {
+    // Explanatory / Compact Note MFRs are written on a record copy, not a fresh memo: they
+    // keep the record copy's standard 1" margins (AFH 33-337 p. 188) whatever their length.
+    let mut margins = if doc.auto_margins && !is_note(doc.kind) {
         PageMargins::for_line_count(estimated_body_lines)
     } else {
         PageMargins::standard()
     };
     if is_note(doc.kind) {
-        // Explanatory / Compact Note MFRs are written on a record copy, not a fresh memo:
-        // no letterhead and no 1.75" date position, so they start at the 1" top margin.
+        // No letterhead and no 1.75" date position: they start at the 1" top margin.
         margins.top_to_date_pt = NOTE_TOP_PT;
     }
     let ctx = Ctx {
@@ -376,6 +425,22 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
         }
     }
 
+    let page2_start = pag.placements.iter().find(|p| p.page == 1).map(|p| {
+        let anchor = blocks[p.block].anchor;
+        match anchor {
+            FlowAnchor::BodyParagraph { index, .. } => FlowAnchor::BodyParagraph {
+                index,
+                split: p.line > 0,
+            },
+            other => other,
+        }
+    });
+    // AFH 33-337 p. 171: a long single signer's block moves left; report the real position.
+    let signature_x_pt = signatures
+        .iter()
+        .find(|s| s.role == SignatureRole::Primary)
+        .map_or(SIGNATURE_X_PT, |s| s.x_pt);
+
     let page_count = pages.len();
     let numbered = page_count >= 3 || (page_count == 2 && doc.show_page_numbers_on_two_page);
     if numbered {
@@ -396,7 +461,7 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
             estimated_body_lines,
             page_count,
             signature_orphaned: pag.orphan_detected,
-            signature_x_pt: SIGNATURE_X_PT,
+            signature_x_pt,
         },
         line_height_pt: ctx.lh,
         signatures,
@@ -404,6 +469,7 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
         lines_pulled_for_signature: pag.pulled,
         distribution_on_separate_page: pag.distribution_overflow,
         separate_page_indorsements: pag.separate_indorsements,
+        page2_start,
     }
 }
 
@@ -448,22 +514,27 @@ fn add_letterhead(doc: &MfrDocument, page: &mut RenderedPage) {
             LETTERHEAD_LINE2_SIZE_PT,
         ),
     ];
+    // With a seal shown, every letterhead line stays inside the corridor between the seals.
+    let seals = doc.letterhead.show_seal || doc.letterhead.unit_seal_path.is_some();
+    let (corridor_l, corridor_r) = LETTERHEAD_SEAL_CORRIDOR_PT;
+    let max_width = if seals { corridor_r - corridor_l } else { LETTER_WIDTH_PT - 2.0 * INCH_PT };
     for (kind, text, size) in lines {
-        let text = text.to_uppercase();
-        let width = copperplate_width_estimate_pt(&text, size);
-        page.elements.push(RenderedElement {
-            kind,
-            x_pt: (LETTER_WIDTH_PT - width) / 2.0,
-            y_pt: y,
-            baseline_y_pt: y + size * FONT_ASCENT_FACTOR,
-            width_pt: width,
-            font_size_pt: size,
-            font: FontFace::CopperplateGothicBold,
-            align: TextAlign::Center,
-            underline: false,
-            text,
-        });
-        y += size + LETTERHEAD_LINE_GAP_PT;
+        for text in wrap_letterhead(&text.to_uppercase(), max_width, size) {
+            let width = copperplate_width_estimate_pt(&text, size);
+            page.elements.push(RenderedElement {
+                kind,
+                x_pt: (LETTER_WIDTH_PT - width) / 2.0,
+                y_pt: y,
+                baseline_y_pt: y + size * FONT_ASCENT_FACTOR,
+                width_pt: width,
+                font_size_pt: size,
+                font: FontFace::CopperplateGothicBold,
+                align: TextAlign::Center,
+                underline: false,
+                text,
+            });
+            y += size + LETTERHEAD_LINE_GAP_PT;
+        }
     }
     if doc.letterhead.show_seal {
         page.seal = Some(SEAL_RECT);
@@ -471,6 +542,29 @@ fn add_letterhead(doc: &MfrDocument, page: &mut RenderedPage) {
     if doc.letterhead.unit_seal_path.is_some() {
         page.unit_seal = Some(UNIT_SEAL_RECT);
     }
+}
+
+/// Greedy word wrap of a letterhead line (Copperplate Gothic metrics) to `max_width`.
+/// A single word wider than the corridor stays on its own line.
+pub fn wrap_letterhead(text: &str, max_width: f32, size: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if cur.is_empty() || copperplate_width_estimate_pt(&candidate, size) <= max_width {
+            cur = candidate;
+        } else {
+            lines.push(std::mem::replace(&mut cur, word.to_string()));
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------------------
@@ -516,6 +610,8 @@ enum BlockKind {
     Heading,
     Paragraph,
     Signature,
+    /// An approver decision block (kept whole, never split across pages).
+    Decision,
     Attachments,
     Distribution,
     /// An attachment or distribution list moved to its own page.
@@ -549,6 +645,10 @@ struct Block {
     page1_width: bool,
     /// The same block wrapped for the 1" continuation-page margins.
     cont: Option<Box<Block>>,
+    /// Document element this block renders.
+    anchor: FlowAnchor,
+    /// Indorsement heading: lines of its first body block that must share its page.
+    keep_with_next_lines: usize,
 }
 
 impl Block {
@@ -566,7 +666,14 @@ impl Block {
             new_page: false,
             page1_width: false,
             cont: None,
+            anchor: FlowAnchor::Heading,
+            keep_with_next_lines: 0,
         }
+    }
+
+    fn anchored(mut self, anchor: FlowAnchor) -> Self {
+        self.anchor = anchor;
+        self
     }
 }
 
@@ -641,10 +748,10 @@ fn build_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
         DocumentKind::MfrCompactNote => return compact_note_blocks(doc, ctx),
         DocumentKind::MfrExplanatoryNote => {
             let mut blocks = vec![explanatory_heading_block(doc, ctx)];
-            blocks.extend(body_blocks(&doc.paragraphs, ctx));
+            blocks.extend(main_body_blocks(&doc.paragraphs, ctx));
             let sig = note_signoff_block(doc, ctx, false);
             let has_sig = sig.is_some();
-            blocks.extend(sig);
+            blocks.extend(sig.map(|b| b.anchored(FlowAnchor::Signature)));
             closing_blocks(doc, ctx, has_sig, &mut blocks);
             return blocks;
         }
@@ -652,17 +759,28 @@ fn build_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
     }
 
     let mut blocks = vec![heading_block(doc, ctx)];
-    blocks.extend(body_blocks(&doc.paragraphs, ctx));
+    blocks.extend(main_body_blocks(&doc.paragraphs, ctx));
 
     let sig = signature_block(
         doc.authority_line.as_deref(),
         doc.signature.as_ref(),
         doc.dual_signature_left.as_ref(),
         ctx,
+        SigSpec::MAIN,
     );
     let has_sig = sig.is_some();
-    blocks.extend(sig);
+    blocks.extend(sig.map(|b| b.anchored(FlowAnchor::Signature)));
+    let before_closing = blocks.len();
     closing_blocks(doc, ctx, has_sig, &mut blocks);
+    let has_closing = blocks.len() > before_closing;
+
+    // Approver decision blocks: the first on the 3rd line below the closing elements (2nd
+    // line below the signature block when there are none), each later one on the 3rd line
+    // below the previous decision.
+    for (k, decision) in doc.decision_blocks.iter().enumerate() {
+        let gap = if k > 0 || has_closing { 2 } else { 1 };
+        blocks.push(decision_block(doc, k, decision, ctx, gap));
+    }
 
     // Indorsements: each begins on the 2nd line below the last element of the original
     // memorandum (or the previous indorsement), AFH 33-337 p. 182.
@@ -672,13 +790,117 @@ fn build_blocks(doc: &MfrDocument, ctx: &Ctx) -> Vec<Block> {
     blocks
 }
 
+/// Element kinds of one body (basic memorandum or indorsement).
+#[derive(Clone, Copy)]
+struct TextKinds {
+    label: ElementKind,
+    text: ElementKind,
+}
+
+impl TextKinds {
+    const BODY: Self = Self {
+        label: ElementKind::ParagraphLabel,
+        text: ElementKind::ParagraphText,
+    };
+    const INDORSEMENT: Self = Self {
+        label: ElementKind::IndorsementParagraphLabel,
+        text: ElementKind::IndorsementParagraphText,
+    };
+}
+
 /// Body paragraphs, the first one on the 2nd line below the preceding element.
-fn body_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
-    let mut body = paragraph_blocks(paragraphs, ctx);
+fn body_blocks(paragraphs: &[Paragraph], ctx: &Ctx, kinds: TextKinds) -> Vec<Block> {
+    let mut body = paragraph_blocks_as(paragraphs, ctx, kinds);
     if let Some(first) = body.first_mut() {
         first.gap_before = 1;
     }
     body
+}
+
+/// The basic memorandum's body paragraphs, anchored to their paragraph index.
+fn main_body_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
+    body_blocks(paragraphs, ctx, TextKinds::BODY)
+        .into_iter()
+        .enumerate()
+        .map(|(index, b)| b.anchored(FlowAnchor::BodyParagraph { index, split: false }))
+        .collect()
+}
+
+/// One approver decision block (request / proposal / decision memorandum): optional heading
+/// and date, the `APPROVE / DISAPPROVE` line (a recorded decision is underlined), optional
+/// comments, 4 blank signing lines, and the approver signature block at 4.5". The block is
+/// indivisible, so the approver signature never stands apart from its decision line.
+fn decision_block(
+    doc: &MfrDocument,
+    index: usize,
+    decision: &DecisionBlock,
+    ctx: &Ctx,
+    gap_before: usize,
+) -> Block {
+    let mut lines = Vec::new();
+    let heading = decision
+        .heading
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    let date = decision.date.map(|d| format_date(d, doc.date_format));
+    match (heading, date) {
+        (Some(h), Some(d)) => {
+            lines.extend(heading_with_date(ctx, ElementKind::DecisionHeading, h, d));
+        }
+        (Some(h), None) => lines.extend(ctx.flush(ElementKind::DecisionHeading, h)),
+        (None, Some(d)) => lines.extend(heading_with_date(ctx, ElementKind::DecisionHeading, "", d)),
+        (None, None) => {}
+    }
+    if !lines.is_empty() {
+        lines.push(blank());
+    }
+
+    let selected = decision.selected_choice();
+    let mut choice = FlowLine::default();
+    let mut x = ctx.left;
+    let choices = decision.style.choices();
+    for (i, label) in choices.iter().enumerate() {
+        let mut piece = ctx.piece(ElementKind::DecisionChoice, *label, x);
+        piece.underline = selected == Some(i);
+        x += piece.width;
+        choice.pieces.push(piece);
+        if i + 1 < choices.len() {
+            let sep = ctx.piece(ElementKind::DecisionChoice, " / ", x);
+            x += sep.width;
+            choice.pieces.push(sep);
+        }
+    }
+    lines.push(choice);
+
+    if let Some(comments) = decision.comments_text() {
+        lines.push(blank());
+        lines.extend(ctx.hanging(ElementKind::DecisionChoice, "Comments:  ", comments));
+    }
+
+    let mut block = Block::new(BlockKind::Decision, gap_before, Vec::new());
+    if let Some(sig) = &decision.signature {
+        let sig_x = shifted_signature_x(ctx, sig);
+        // 4 blank signing lines (the last one carries an optional //SIGNED// stamp).
+        lines.extend([blank(), blank(), blank()]);
+        let mut stamp = blank();
+        if sig.electronic_signed_stamp {
+            stamp
+                .pieces
+                .push(ctx.piece(ElementKind::DecisionSignature, "//SIGNED//", sig_x));
+        }
+        lines.push(stamp);
+        block.name_line = Some(lines.len());
+        lines.extend(
+            signature_rows(ctx, ElementKind::DecisionSignature, sig, sig_x, ctx.right_edge)
+                .into_iter()
+                .map(|p| FlowLine { pieces: vec![p] }),
+        );
+        block.sig_columns = vec![(SignatureRole::Approver(index), sig_x, ctx.right_edge - sig_x)];
+        block.signing_space_lines = 4;
+    }
+    block.lines = lines;
+    block.anchored(FlowAnchor::Decision(index))
 }
 
 /// Attachments, `cc:`, `DISTRIBUTION:` and the AFD, spaced per AFH 33-337 pp. 171-173:
@@ -690,7 +912,7 @@ fn closing_blocks(doc: &MfrDocument, ctx: &Ctx, has_sig: bool, blocks: &mut Vec<
         a.gap_before = 1;
     }
     let has_atch = attachments.is_some();
-    blocks.extend(attachments);
+    blocks.extend(attachments.map(|b| b.anchored(FlowAnchor::Attachments)));
 
     let after_closing_gap = |prior: bool| if prior || !has_sig { 1 } else { 2 };
     if !doc.courtesy_copies.is_empty() {
@@ -702,11 +924,10 @@ fn closing_blocks(doc: &MfrDocument, ctx: &Ctx, has_sig: bool, blocks: &mut Vec<
             };
             lines.extend(ctx.flush(ElementKind::CourtesyCopies, &text));
         }
-        blocks.push(Block::new(
-            BlockKind::Closing,
-            after_closing_gap(has_atch),
-            lines,
-        ));
+        blocks.push(
+            Block::new(BlockKind::Closing, after_closing_gap(has_atch), lines)
+                .anchored(FlowAnchor::CourtesyCopies),
+        );
     }
     if !doc.distribution.is_empty() {
         let mut lines = ctx.flush(ElementKind::Distribution, "DISTRIBUTION:");
@@ -720,7 +941,7 @@ fn closing_blocks(doc: &MfrDocument, ctx: &Ctx, has_sig: bool, blocks: &mut Vec<
             ElementKind::Distribution,
             "DISTRIBUTION (listed on next page)",
         ));
-        blocks.push(block);
+        blocks.push(block.anchored(FlowAnchor::Distribution));
     }
     if let Some(afd) = doc
         .automated_file_designator
@@ -729,11 +950,10 @@ fn closing_blocks(doc: &MfrDocument, ctx: &Ctx, has_sig: bool, blocks: &mut Vec<
     {
         let prior = has_atch || !doc.courtesy_copies.is_empty() || !doc.distribution.is_empty();
         let gap = if prior || !has_sig { 1 } else { 2 };
-        blocks.push(Block::new(
-            BlockKind::Closing,
-            gap,
-            ctx.flush(ElementKind::FileDesignator, afd),
-        ));
+        blocks.push(
+            Block::new(BlockKind::Closing, gap, ctx.flush(ElementKind::FileDesignator, afd))
+                .anchored(FlowAnchor::FileDesignator),
+        );
     }
 }
 
@@ -863,12 +1083,12 @@ fn note_signoff_block(doc: &MfrDocument, ctx: &Ctx, with_date: bool) -> Option<B
 
 /// Text before the date on an indorsement heading line, flush left with the date flush right
 /// on the same line (or on its own line below when they do not fit together).
-fn heading_with_date(ctx: &Ctx, heading: &str, date_text: String) -> Vec<FlowLine> {
-    let mut date = ctx.piece(ElementKind::Date, date_text, 0.0);
+fn heading_with_date(ctx: &Ctx, kind: ElementKind, heading: &str, date_text: String) -> Vec<FlowLine> {
+    let mut date = ctx.piece(kind, date_text, 0.0);
     date.x = ctx.right_edge - date.width;
     date.align = TextAlign::Right;
     let date_w = date.width;
-    let mut lines = ctx.aligned(ElementKind::MemorandumFor, ctx.left, heading);
+    let mut lines = ctx.aligned(kind, ctx.left, heading);
     if heading.is_empty() {
         lines = vec![FlowLine { pieces: vec![date] }];
     } else if ctx.left + ctx.width(heading) + ctx.width("  ") + date_w <= ctx.right_edge {
@@ -889,31 +1109,47 @@ fn indorsement_blocks(
     ind: &IndorsementBlock,
     ctx: &Ctx,
 ) -> Vec<Block> {
-    let office = ind.office_symbol.trim();
+    // Office symbols are typed in uppercase (AFH 33-337 pp. 165-166, 182).
+    let office = ind.office_symbol.trim().to_uppercase();
     let heading = if office.is_empty() {
         ind.ordinal_label()
     } else {
         format!("{}, {office}", ind.ordinal_label())
     };
-    let mut lines = heading_with_date(ctx, &heading, format_date(ind.date, doc.date_format));
+    let kind = ElementKind::IndorsementHeading;
+    let mut lines = heading_with_date(ctx, kind, &heading, format_date(ind.date, doc.date_format));
     let mut alt = separate_page_indorsement_heading(doc, ind, ctx);
     if !ind.memorandum_for.trim().is_empty() {
-        let memo_for = ctx.hanging(
-            ElementKind::MemorandumFor,
-            "MEMORANDUM FOR  ",
-            ind.memorandum_for.trim(),
-        );
+        let memo_for = ctx.hanging(kind, "MEMORANDUM FOR  ", ind.memorandum_for.trim());
         for l in [&mut lines, &mut alt] {
             l.push(blank());
             l.extend(memo_for.iter().cloned());
         }
     }
-    let mut head = Block::new(BlockKind::Heading, 1, lines);
+    let anchor = FlowAnchor::Indorsement(index);
+    let mut head = Block::new(BlockKind::Heading, 1, lines).anchored(anchor);
     head.separate_alt = Some(alt);
     head.indorsement = Some(index);
+    let body: Vec<Block> = body_blocks(&ind.paragraphs, ctx, TextKinds::INDORSEMENT)
+        .into_iter()
+        .map(|b| b.anchored(anchor))
+        .collect();
+    // Never strand the heading: keep at least 2 lines of the first paragraph (a paragraph
+    // under 4 lines is never split, so all of it) on the heading's page.
+    head.keep_with_next_lines = body.first().map_or(0, |b| {
+        let n = b.lines.len();
+        if n < 4 { n } else { 2 }
+    });
+    let spec = SigSpec {
+        kind: ElementKind::IndorsementSignature,
+        stamp_kind: ElementKind::IndorsementSignature,
+        role: SignatureRole::Indorser(index),
+    };
     let mut blocks = vec![head];
-    blocks.extend(body_blocks(&ind.paragraphs, ctx));
-    blocks.extend(signature_block(None, ind.signature.as_ref(), None, ctx));
+    blocks.extend(body);
+    blocks.extend(
+        signature_block(None, ind.signature.as_ref(), None, ctx, spec).map(|b| b.anchored(anchor)),
+    );
     blocks
 }
 
@@ -927,7 +1163,7 @@ fn separate_page_indorsement_heading(
 ) -> Vec<FlowLine> {
     let mut parts = Vec::new();
     if let Some(from) = doc.from.as_ref().map(|f| f.org_symbol.trim()).filter(|s| !s.is_empty()) {
-        parts.push(from.to_string());
+        parts.push(from.to_uppercase());
     }
     parts.push(doc.formatted_date());
     let subject = doc.subject.trim();
@@ -935,11 +1171,13 @@ fn separate_page_indorsement_heading(
         parts.push(subject.to_string());
     }
     let line1 = format!("{} to {}", ind.ordinal_label(), parts.join(", "));
-    let mut lines = ctx.flush(ElementKind::MemorandumFor, &line1);
+    let kind = ElementKind::IndorsementHeading;
+    let mut lines = ctx.flush(kind, &line1);
     lines.push(blank());
     lines.extend(heading_with_date(
         ctx,
-        ind.office_symbol.trim(),
+        kind,
+        &ind.office_symbol.trim().to_uppercase(),
         format_date(ind.date, doc.date_format),
     ));
     lines
@@ -994,7 +1232,8 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
         lines.push(blank());
         let label = "FROM:  ";
         let x = ctx.left + ctx.width(label);
-        lines.extend(ctx.hanging(ElementKind::From, label, &from.org_symbol));
+        // The originator's ORG/SYMBOL is typed in uppercase (AFH 33-337 p. 166).
+        lines.extend(ctx.hanging(ElementKind::From, label, &from.org_symbol.to_uppercase()));
         for extra in [&from.street_address, &from.city_state_zip]
             .into_iter()
             .flatten()
@@ -1021,7 +1260,7 @@ fn heading_block(doc: &MfrDocument, ctx: &Ctx) -> Block {
 }
 
 /// Splits one `MEMORANDUM FOR` entry into office-symbol columns (tab or 2+ spaces apart).
-fn address_columns(entry: &str) -> Vec<&str> {
+pub fn address_columns(entry: &str) -> Vec<&str> {
     entry
         .split('\t')
         .flat_map(|part| part.split("  "))
@@ -1135,6 +1374,10 @@ const NOMINAL_LABELS: [&str; 7] = ["1.", "a.", "(1)", "(a)", "1", "a", "[1]"];
 /// One block per body paragraph. The label of depth `d` aligns under the first character of
 /// the depth `d - 1` text; every line after the first wraps flush with the left margin.
 fn paragraph_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
+    paragraph_blocks_as(paragraphs, ctx, TextKinds::BODY)
+}
+
+fn paragraph_blocks_as(paragraphs: &[Paragraph], ctx: &Ctx, kinds: TextKinds) -> Vec<Block> {
     let labels = compute_paragraph_labels(paragraphs);
     let mut text_starts = [0.0_f32; 7];
     let mut x = ctx.left;
@@ -1167,9 +1410,9 @@ fn paragraph_blocks(paragraphs: &[Paragraph], ctx: &Ctx) -> Vec<Block> {
                 .enumerate()
                 .map(|(i, t)| {
                     let x = if i == 0 { text_x } else { ctx.left };
-                    let mut line = line_of(ctx, ElementKind::ParagraphText, t, x);
+                    let mut line = line_of(ctx, kinds.text, t, x);
                     if i == 0 && !label.text.is_empty() {
-                        let mut lp = ctx.piece(ElementKind::ParagraphLabel, &label.text, label_x);
+                        let mut lp = ctx.piece(kinds.label, &label.text, label_x);
                         lp.underline = label.underlined;
                         line.pieces.insert(0, lp);
                     }
@@ -1202,11 +1445,39 @@ fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, ri
     rows
 }
 
+/// Element kinds and signing role of a (primary) signature block.
+#[derive(Clone, Copy)]
+struct SigSpec {
+    kind: ElementKind,
+    stamp_kind: ElementKind,
+    role: SignatureRole,
+}
+
+impl SigSpec {
+    const MAIN: Self = Self {
+        kind: ElementKind::SignatureBlock,
+        stamp_kind: ElementKind::SignedStamp,
+        role: SignatureRole::Primary,
+    };
+}
+
+/// AFH 33-337 p. 171: a name line too long to fit between 4.5" and the right margin moves
+/// the whole (single) signature block left rather than wrapping the name.
+fn shifted_signature_x(ctx: &Ctx, sig: &SignatureBlock) -> f32 {
+    let name_w = ctx.width(sig.name_line.trim());
+    if SIGNATURE_X_PT + name_w > ctx.right_edge {
+        (ctx.right_edge - name_w).max(ctx.left)
+    } else {
+        SIGNATURE_X_PT
+    }
+}
+
 fn signature_block(
     authority: Option<&str>,
     signature: Option<&SignatureBlock>,
     dual_signature_left: Option<&SignatureBlock>,
     ctx: &Ctx,
+    spec: SigSpec,
 ) -> Option<Block> {
     // The authority line is always uppercase (`FOR THE COMMANDER`, AFH 33-337 p. 170).
     let authority = authority
@@ -1224,14 +1495,7 @@ fn signature_block(
     // AFH 33-337 p. 171: a name line too long to fit between 4.5" and the right margin moves
     // the whole (single) signature block left rather than wrapping the name.
     let sig_x = match (signature, dual_signature_left) {
-        (Some(sig), None) => {
-            let name_w = ctx.width(sig.name_line.trim());
-            if SIGNATURE_X_PT + name_w > ctx.right_edge {
-                (ctx.right_edge - name_w).max(ctx.left)
-            } else {
-                SIGNATURE_X_PT
-            }
-        }
+        (Some(sig), None) => shifted_signature_x(ctx, sig),
         _ => SIGNATURE_X_PT,
     };
 
@@ -1262,10 +1526,10 @@ fn signature_block(
         if sig.electronic_signed_stamp {
             stamp
                 .pieces
-                .push(ctx.piece(ElementKind::SignedStamp, "//SIGNED//", sig_x));
+                .push(ctx.piece(spec.stamp_kind, "//SIGNED//", sig_x));
         }
-        primary_rows = signature_rows(ctx, ElementKind::SignatureBlock, sig, sig_x, ctx.right_edge);
-        columns.insert(0, (SignatureRole::Primary, sig_x, ctx.right_edge - sig_x));
+        primary_rows = signature_rows(ctx, spec.kind, sig, sig_x, ctx.right_edge);
+        columns.insert(0, (spec.role, sig_x, ctx.right_edge - sig_x));
     }
     lines.push(stamp);
 
@@ -1394,6 +1658,16 @@ fn paginate(blocks: &mut Vec<Block>, cap_first: usize, cap_cont: usize) -> Pagin
             blocks[i].gap_before
         };
         let avail = cap(page).saturating_sub(used + gap);
+        // An indorsement heading never ends a page without (the start of) its text: move
+        // the whole indorsement to a new page, where it takes the p. 183 heading.
+        if start == 0 && used > 0 && blocks[i].keep_with_next_lines > 0 {
+            let next_gap = blocks.get(i + 1).map_or(0, |b| b.gap_before);
+            if remaining + next_gap + blocks[i].keep_with_next_lines > avail {
+                page += 1;
+                used = 0;
+                continue;
+            }
+        }
         let place = |count: usize, placements: &mut Vec<Placement>, used: &mut usize| {
             let row0 = *used + gap;
             for k in 0..count {
@@ -1437,6 +1711,25 @@ fn paginate(blocks: &mut Vec<Block>, cap_first: usize, cap_cont: usize) -> Pagin
                     orphan_detected = true;
                 }
                 let m = pull_count(&placements, blocks, i, page);
+                // Pulling the start of an indorsement's text would strand its heading: move
+                // the whole indorsement to a new page instead (p. 183 heading).
+                let first_moved = (m > 0)
+                    .then(|| placements.len().checked_sub(m).map(|k| placements[k]))
+                    .flatten();
+                if let Some(fm) = first_moved
+                    && fm.line == 0
+                    && fm.block > 0
+                    && blocks[fm.block - 1].keep_with_next_lines > 0
+                    && let Some(head_pl) = placements.iter().find(|p| p.block == fm.block - 1)
+                {
+                    let head = fm.block - 1;
+                    page = head_pl.page + 1;
+                    placements.retain(|p| p.block < head);
+                    used = 0;
+                    i = head;
+                    start = 0;
+                    continue;
+                }
                 if m > 0 {
                     let moved = placements.split_off(placements.len() - m);
                     page = moved[0].page + 1;
@@ -1514,7 +1807,8 @@ fn paginate(blocks: &mut Vec<Block>, cap_first: usize, cap_cont: usize) -> Pagin
                         }
                         None => std::mem::replace(&mut blocks[i].lines, alt),
                     };
-                    let mut list_block = Block::new(BlockKind::OverflowList, 0, list);
+                    let mut list_block =
+                        Block::new(BlockKind::OverflowList, 0, list).anchored(FlowAnchor::OverflowList);
                     list_block.new_page = true;
                     blocks.insert(list_insert_at, list_block);
                     list_insert_at += 1;
