@@ -29,9 +29,9 @@ use mfr_core::{
     MfrDocument, OriginAddress, PersonRecord, ReferenceItem, SignatureBlock,
 };
 use mfr_layout::{
-    DUAL_SIGNATURE_GUTTER_PT, ElementKind, FontFace, LETTER_HEIGHT_PT, LETTER_WIDTH_PT, PageMargins,
-    RenderedDocument, RenderedElement, SIGNATURE_X_PT, TextAlign, line_height_pt,
-    single_signature_x_pt, text_width_pt,
+    DUAL_SIGNATURE_GUTTER_PT, ElementKind, FontFace, INCH_PT, LETTER_HEIGHT_PT, LETTER_WIDTH_PT,
+    PageMargins, RenderedDocument, RenderedElement, SIGNATURE_X_PT, TextAlign,
+    dual_signature_columns_pt, line_height_pt, single_signature_x_pt, text_width_pt,
 };
 use mfr_lint::{Diagnostic, DiagnosticTarget, Severity, apply_fix};
 use uuid::Uuid;
@@ -509,10 +509,10 @@ pub fn block_for_element(el: &RenderedElement, paragraph: usize, doc: &MfrDocume
             Block::Paragraph(doc.paragraphs.get(paragraph)?.id)
         }
         ElementKind::AuthorityLine => Block::Authority,
-        // A lone signer's block may sit left of 4.5" (long name), so only a dual layout tells
-        // the junior stamp from the primary one.
+        // Junior stamp always sits at the left margin (<= 1.5"), whereas the primary column
+        // (even when shifted left for a long name in a dual layout) starts well past 2.25".
         ElementKind::SignedStamp
-            if doc.dual_signature_left.is_some() && el.x_pt < SIGNATURE_X_PT - 1.0 =>
+            if doc.dual_signature_left.is_some() && el.x_pt < 2.25 * INCH_PT =>
         {
             Block::JuniorSignature
         }
@@ -911,13 +911,26 @@ pub fn overlay_rows(
             vec![OverlayRow::input(f(Field::Authority), x, right_edge)]
         }
         Block::Signature | Block::JuniorSignature => {
-            // Exactly the columns the layout prints: the primary one runs from its (possibly
-            // shifted) x to the right margin, the junior one from the left margin to the
-            // gutter before 4.5", so editing never overflows the paper or the other signer.
+            // Exactly the columns the layout prints: primary runs from its (possibly shifted)
+            // x to the right margin, junior from the left margin to the gutter before primary,
+            // so editing matches viewing and never overflows the paper or the other signer.
+            let note = matches!(
+                doc.kind,
+                mfr_core::DocumentKind::MfrExplanatoryNote | mfr_core::DocumentKind::MfrCompactNote
+            );
+            let (junior_right, primary_x, primary_right) = match (&doc.dual_signature_left, &doc.signature) {
+                (Some(j), Some(p)) if !note => dual_signature_columns_pt(j, p, left, right_edge, size),
+                (None, Some(p)) if !note => (
+                    SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT,
+                    single_signature_x_pt(&p.name_line, left, right_edge, size),
+                    right_edge,
+                ),
+                _ => (SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT, SIGNATURE_X_PT, right_edge),
+            };
             let (x, right) = if block == Block::Signature {
-                (signature_column_x(doc, left, right_edge, size), right_edge)
+                (primary_x, primary_right)
             } else {
-                (left, SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT)
+                (left, junior_right)
             };
             block
                 .inputs(doc)
@@ -954,6 +967,9 @@ fn signature_column_x(doc: &MfrDocument, left: f32, right_edge: f32, size: f32) 
     );
     match (&doc.signature, &doc.dual_signature_left) {
         (Some(sig), None) if !note => single_signature_x_pt(&sig.name_line, left, right_edge, size),
+        (Some(primary), Some(junior)) if !note => {
+            dual_signature_columns_pt(junior, primary, left, right_edge, size).1
+        }
         _ => SIGNATURE_X_PT,
     }
 }
@@ -2487,18 +2503,29 @@ impl DocumentCanvas {
                 )
             })
             .when_some(self.signature_pills(f, p.block, cx), |el, pills| {
-                // Contextual pill bar in the blank signing space just above the name line,
-                // aligned with the block's left edge.
-                el.child(
-                    pills
-                        .absolute()
-                        .top(px(-(CTRL_PX + 9.0)))
-                        .left(px(GUTTER_PX + x0 * s - 6.0)),
-                )
+                // Contextual pill bar in the blank signing space directly above the signature
+                // focus ring. Bottom-padded to bridge into the focus ring (zero dead hover/click
+                // gap), and right-aligned for right-side signatures so it never clips off the
+                // sheet or viewport edge.
+                let right_side = !matches!(p.block, Block::JuniorSignature);
+                let mut wrapper = div()
+                    .id("sig-pills-wrapper")
+                    .absolute()
+                    .top(px(-(CTRL_PX + 10.0)))
+                    .pb(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                if right_side {
+                    let right_inset = (GUTTER_PX + (LETTER_WIDTH_PT - x1) * s - 6.0).max(8.0);
+                    wrapper = wrapper.right(px(right_inset));
+                } else {
+                    let left_inset = (GUTTER_PX + x0 * s - 6.0).max(8.0);
+                    wrapper = wrapper.left(px(left_inset));
+                }
+                el.child(wrapper.child(pills))
             })
     }
 
-    /// `[Pick Person] · [//SIGNED//] · [+ Dual Signer | ⇄ Swap L/R] · [Save to People] · [× Remove]`
+    /// `[Right/Left Signer] · [Pick Person] · [//SIGNED//] · [+ Add Left Signer | ⇄ Swap L/R] · [Save to People] · [×]`
     /// for the active signature block (primary, dual, or indorsement signer).
     fn signature_pills(&self, f: &Frame, block: Block, cx: &mut Context<Self>) -> Option<Div> {
         let t = f.theme;
@@ -2509,9 +2536,32 @@ impl DocumentCanvas {
             Block::IndSignature(i) => indorsement(doc, i)?.signature.as_ref(),
             _ => return None,
         }?;
+        let slot_label = match block {
+            Block::Signature => "Right Signer",
+            Block::JuniorSignature => "Left Signer",
+            Block::IndSignature(_) => "Indorsement Signer",
+            _ => return None,
+        };
         let pill = |id: &'static str, label: &'static str, on: bool| gutter_button(id, label, on, t).w_auto().px(px(7.0));
         let sep = || div().text_size(px(11.0)).text_color(t.text_muted.opacity(0.6)).child("\u{00b7}");
         let mut items: Vec<gpui::AnyElement> = Vec::new();
+
+        // Clear slot indicator badge
+        items.push(
+            div()
+                .flex_none()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(t.accent.opacity(0.12))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .text_color(t.accent)
+                .child(slot_label)
+                .into_any_element(),
+        );
+        items.push(sep().into_any_element());
 
         // Pick Person
         let pick = pill("sig-pick", "Pick Person", self.person_menu.is_some()).on_click(cx.listener(
@@ -2547,7 +2597,7 @@ impl DocumentCanvas {
                 .into_any_element(),
         );
 
-        // + Dual Signer / ⇄ Swap L/R (basic memorandum only)
+        // + Add Left Signer / ⇄ Swap L/R (basic memorandum only)
         if matches!(block, Block::Signature | Block::JuniorSignature) {
             items.push(sep().into_any_element());
             let dual = doc.dual_signature_left.is_some();
@@ -2564,7 +2614,7 @@ impl DocumentCanvas {
                     this.activate(other, None, false, window, cx);
                 }))
             } else {
-                pill("sig-dual", "+ Dual Signer", false)
+                pill("sig-dual", "+ Add Left Signer", false)
                     .on_click(cx.listener(|this, _, window, cx| this.insert_block(Block::JuniorSignature, window, cx)))
             };
             items.push(btn.into_any_element());
@@ -2586,7 +2636,7 @@ impl DocumentCanvas {
         // × Remove
         items.push(sep().into_any_element());
         items.push(
-            pill("sig-del", "\u{00d7} Remove", false)
+            pill("sig-del", "\u{00d7}", false)
                 .on_click(cx.listener(move |this, _, window, cx| this.remove_block(block, window, cx)))
                 .into_any_element(),
         );
@@ -2600,11 +2650,14 @@ impl DocumentCanvas {
                 .flex()
                 .items_center()
                 .gap(px(3.0))
-                .p(px(2.0))
+                .px(px(4.0))
+                .py(px(3.0))
                 .rounded(px(6.0))
-                .bg(t.bg_elevated.opacity(0.92))
+                .bg(t.bg_elevated.opacity(0.96))
                 .border_1()
-                .border_color(t.border)
+                .border_color(t.border_strong())
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(items)
                 .when_some(menu, |el, menu| el.child(menu)),
         )
@@ -3288,14 +3341,20 @@ mod tests {
         let m = r.metrics.margins;
         let size = r.metrics.font_size_pt;
         let right = LETTER_WIDTH_PT - m.right_pt;
-        let primary = overlay_rows(Block::Signature, &doc, &els_for(&r, &map, Block::Signature), m.left_pt, right, size);
-        let junior = overlay_rows(Block::JuniorSignature, &doc, &els_for(&r, &map, Block::JuniorSignature), m.left_pt, right, size);
-        assert!(primary.iter().all(|r| (r.input_x - SIGNATURE_X_PT).abs() < 1e-3 && r.right <= right + 1e-3));
+        let primary_els = els_for(&r, &map, Block::Signature);
+        let junior_els = els_for(&r, &map, Block::JuniorSignature);
+        let primary = overlay_rows(Block::Signature, &doc, &primary_els, m.left_pt, right, size);
+        let junior = overlay_rows(Block::JuniorSignature, &doc, &junior_els, m.left_pt, right, size);
+        let printed_primary_x = primary_els[0].x_pt;
+        assert!(primary.iter().all(|r| (r.input_x - printed_primary_x).abs() < 1e-3 && r.right <= right + 1e-3));
         assert!(junior.iter().all(|r| (r.input_x - m.left_pt).abs() < 1e-3));
         let junior_right = junior.iter().map(|r| r.right).fold(0.0, f32::max);
-        assert!(junior_right + 18.0 <= SIGNATURE_X_PT + 1e-3, "0.25\" gutter before 4.5\"");
-        // The stamp left of 4.5" in a dual layout still belongs to the junior signer.
-        assert!(els_for(&r, &map, Block::JuniorSignature).iter().any(|e| e.kind == ElementKind::SignedStamp));
+        assert!(
+            junior_right + DUAL_SIGNATURE_GUTTER_PT <= printed_primary_x + 1e-3,
+            "0.25\" gutter between junior and primary columns"
+        );
+        // The stamp at the left margin in a dual layout still belongs to the junior signer.
+        assert!(junior_els.iter().any(|e| e.kind == ElementKind::SignedStamp));
     }
 
     #[test]

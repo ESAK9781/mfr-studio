@@ -35,8 +35,9 @@ use crate::modals::palette::{
     resolve_mcp_binary_path,
 };
 use crate::modals::people::{
-    InsertTarget, PeopleModal, PeopleModalEvent, apply_person_to_document,
+    InsertTarget, PeopleModal, PeopleModalEvent, SignatureSlotsSummary, apply_person_to_document,
     has_unsaved_signature_person, person_draft_from_signature, rank_and_filter_people,
+    swap_dual_signatures,
 };
 use crate::modals::settings::{SettingsModal, SettingsModalEvent, SettingsTab};
 use crate::modals::templates::{
@@ -793,7 +794,8 @@ impl WorkspaceView {
         };
         let theme = self.theme;
         let people = self.cached_people.clone();
-        let modal = cx.new(|cx| PeopleModal::new(theme, people, target, unsaved_draft, cx));
+        let slots = SignatureSlotsSummary::from_document(&self.document);
+        let modal = cx.new(|cx| PeopleModal::new(theme, people, target, unsaved_draft, slots, cx));
         let modal_focus = modal.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(&modal, window, |this, _modal, event, window, cx| {
             this.handle_people_modal_event(event, window, cx);
@@ -818,7 +820,8 @@ impl WorkspaceView {
         let draft = person_draft_from_signature(sig, self.document.from.as_ref());
         let theme = self.theme;
         let people = self.cached_people.clone();
-        let modal = cx.new(|cx| PeopleModal::open_with_draft(theme, people, draft, cx));
+        let slots = SignatureSlotsSummary::from_document(&self.document);
+        let modal = cx.new(|cx| PeopleModal::open_with_draft(theme, people, draft, slots, cx));
         let modal_focus = modal.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(&modal, window, |this, _modal, event, window, cx| {
             this.handle_people_modal_event(event, window, cx);
@@ -868,7 +871,11 @@ impl WorkspaceView {
             PeopleModalEvent::Close => {
                 self.close_people_modal(window, cx);
             }
-            PeopleModalEvent::InsertPerson { person, target } => {
+            PeopleModalEvent::InsertPerson {
+                person,
+                target,
+                keep_open,
+            } => {
                 let status = apply_person_to_document(
                     &mut self.document,
                     person,
@@ -877,8 +884,34 @@ impl WorkspaceView {
                 );
                 self.record_person_use(person.id);
                 self.recompute();
-                self.people_status = Some(status);
-                self.close_people_modal(window, cx);
+                self.people_status = Some(status.clone());
+                if *keep_open {
+                    let slots = SignatureSlotsSummary::from_document(&self.document);
+                    if let Some(modal) = &self.people_modal {
+                        modal.update(cx, |m, cx| {
+                            m.sync_signature_slots(slots, Some(status));
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                } else {
+                    self.close_people_modal(window, cx);
+                }
+            }
+            PeopleModalEvent::SwapSignatures => {
+                if swap_dual_signatures(&mut self.document) {
+                    self.recompute();
+                    let msg = "Swapped Left and Right signature blocks.".to_string();
+                    self.people_status = Some(msg.clone());
+                    let slots = SignatureSlotsSummary::from_document(&self.document);
+                    if let Some(modal) = &self.people_modal {
+                        modal.update(cx, |m, cx| {
+                            m.sync_signature_slots(slots, Some(msg));
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }
             }
             PeopleModalEvent::SavePerson { person } => {
                 if let Some(store) = &self.store {
@@ -2401,7 +2434,7 @@ impl WorkspaceView {
                 })
                 .child(block_row(
                     "ins-dual-sig",
-                    "Dual Signature",
+                    "Left Signature (Dual)",
                     Block::JuniorSignature,
                     None,
                     doc.signature.is_some(),

@@ -1541,3 +1541,98 @@ fn page2_start_names_the_first_element_on_page_two() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn signature_wrapping_never_splits_multi_word_ranks_or_orphans_branch() {
+    // Indivisible ranks and trailing branches stay intact even in narrow dual-signature columns.
+    let cases = [
+        ("BESTIN D. BLUE, Lt Col, USAF", &["Lt Col", "USAF"][..]),
+        ("JANE A. SMITH, 2d Lt, USAF", &["2d Lt", "USAF"][..]),
+        ("ALEX R. MERCER, 1st Lt, USSF", &["1st Lt", "USSF"][..]),
+        ("MARTEL R. WESTHALLER, Brig Gen, USAF", &["Brig Gen", "USAF"][..]),
+        ("PATRICIA K. HENDERSON, Brigadier General, USAF", &["Brigadier General"][..]),
+        ("ROBERT L. WASHINGTON, GS-15, DAF", &["GS-15, DAF"][..]),
+    ];
+    for (name, must_keep) in cases {
+        let wrapped = wrap_signature_text(name, 165.0, 155.0, 12.0);
+        assert!(!wrapped.is_empty());
+        for token in must_keep {
+            assert!(
+                wrapped.iter().any(|l| l.contains(token)),
+                "token {token:?} was split across lines in {wrapped:?} for {name:?}"
+            );
+        }
+        // Never orphan `, USAF` / `USAF` / `DAF` / `USSF` alone on a line.
+        for line in &wrapped {
+            let t = line.trim();
+            assert!(
+                !matches!(t, "USAF" | "DAF" | "USSF" | "Col" | "Lt" | "Gen"),
+                "orphan token {t:?} in {wrapped:?} for {name:?}"
+            );
+            assert!(
+                !line.contains('\u{a0}'),
+                "non-breaking space leaked into rendered output: {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_long_signature_shifts_left_to_stay_on_one_line_even_on_short_memo() {
+    let mut doc = doc_with(vec![Paragraph::new(0, "Short memo body.")]);
+    doc.kind = DocumentKind::OfficialMemo;
+    doc.auto_margins = true; // 1.5" side margins -> right_edge = 7.0"
+    let long_name = "ELIZABETH A. MONTGOMERY, Brigadier General, USAF";
+    doc.signature = Some(SignatureBlock {
+        name_line: long_name.into(),
+        title_or_office_line: "Commander".into(),
+        organization_line: None,
+        electronic_signed_stamp: false,
+        person_id: None,
+    });
+    let r = layout_document(&doc);
+    let rows = elements(&r, ElementKind::SignatureBlock);
+    assert_eq!(rows[0].1.text, long_name, "name_line must stay on one unbroken line");
+    assert!(rows[0].1.x_pt < SIGNATURE_X_PT);
+    assert!(rows[0].1.x_pt >= r.metrics.margins.left_pt - EPS);
+    assert!(rows[0].1.x_pt + rows[0].1.width_pt <= LETTER_WIDTH_PT - r.metrics.margins.right_pt + EPS);
+}
+
+#[test]
+fn dual_signatures_balance_columns_cleanly_without_rank_splits() {
+    for auto_margins in [false, true] {
+        let mut doc = doc_with(vec![Paragraph::new(0, "Short memo body.")]);
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_margins = auto_margins;
+        doc.dual_signature_left = Some(SignatureBlock {
+            name_line: "BESTIN D. BLUE, Lt Col, USAF".into(),
+            title_or_office_line: "Director of Operations".into(),
+            organization_line: Some("79th Fighter Squadron".into()),
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        doc.signature = Some(SignatureBlock {
+            name_line: "MARGARETTE D. LEWIS, Colonel, USAF".into(),
+            title_or_office_line: "Commander, 20th Fighter Wing".into(),
+            organization_line: None,
+            electronic_signed_stamp: false,
+            person_id: None,
+        });
+        let r = layout_document(&doc);
+        assert_signature_geometry(&r, &format!("dual auto_margins={auto_margins}"));
+        let right_texts = texts(&r, ElementKind::SignatureBlock);
+        let left_texts = texts(&r, ElementKind::JuniorSignatureBlock);
+        for line in right_texts.iter().chain(left_texts.iter()) {
+            let t = line.trim();
+            assert!(
+                !matches!(t, "USAF" | "Col" | "Lt"),
+                "awkward orphan line {t:?} in auto_margins={auto_margins}: left={left_texts:?} right={right_texts:?}"
+            );
+        }
+        // On 1" margins, balanced columns let both names stay on a single unbroken line.
+        if !auto_margins {
+            assert_eq!(left_texts[0], "BESTIN D. BLUE, Lt Col, USAF");
+            assert_eq!(right_texts[0], "MARGARETTE D. LEWIS, Colonel, USAF");
+        }
+    }
+}

@@ -16,7 +16,7 @@ use gpui::{
 };
 use mfr_core::{
     Branch, CourtesyCopyItem, MfrDocument, OriginAddress, Paragraph, PersonRecord, Rank,
-    SignatureBlock, order_dual_signatures,
+    SignatureBlock,
 };
 use mfr_sign::{SigningCertificate, default_provider, parse_dod_cn};
 use mfr_store::frecency_score;
@@ -53,8 +53,8 @@ impl InsertTarget {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Signature => "Signature",
-            Self::DualSignature => "Dual Sig",
+            Self::Signature => "Right Sig (Senior)",
+            Self::DualSignature => "Left Sig (Junior)",
             Self::IndorsementSignature(_) => "Indorsement Sig",
             Self::DecisionSignature(_) => "Decision Sig",
             Self::MemorandumFor => "MEMO FOR",
@@ -105,6 +105,32 @@ impl InsertTarget {
     }
 }
 
+/// Snapshot of who currently occupies the document's Left (Junior) and Right (Senior)
+/// signature slots, displayed live inside [`PeopleModal`] so the user always knows which
+/// slot they are assigning to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureSlotsSummary {
+    pub left: Option<String>,
+    pub right: Option<String>,
+}
+
+impl SignatureSlotsSummary {
+    pub fn from_document(doc: &MfrDocument) -> Self {
+        let fmt = |sig: &SignatureBlock| {
+            let name = sig.name_line.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        };
+        Self {
+            left: doc.dual_signature_left.as_ref().and_then(fmt),
+            right: doc.signature.as_ref().and_then(fmt),
+        }
+    }
+}
+
 /// Events emitted by [`PeopleModal`] back to [`crate::workspace::WorkspaceView`].
 #[derive(Debug, Clone)]
 pub enum PeopleModalEvent {
@@ -112,7 +138,11 @@ pub enum PeopleModalEvent {
     InsertPerson {
         person: PersonRecord,
         target: InsertTarget,
+        /// When `true`, keep the modal open after assigning (used by quick `Set Left` /
+        /// `Set Right` buttons so both signers can be assigned in one pass).
+        keep_open: bool,
     },
+    SwapSignatures,
     SavePerson {
         person: PersonRecord,
     },
@@ -543,11 +573,17 @@ pub fn rank_and_filter_people<'a>(
 }
 
 /// Applies `person` to `doc` according to `target`, returning a concise status message.
+///
+/// Signature slot targeting is strictly explicit and deterministic:
+/// - [`InsertTarget::Signature`] ONLY sets `doc.signature` (Right / Senior) and never modifies
+///   `doc.dual_signature_left`.
+/// - [`InsertTarget::DualSignature`] ONLY sets `doc.dual_signature_left` (Left / Junior) and
+///   never clobbers or swaps `doc.signature`.
 pub fn apply_person_to_document(
     doc: &mut MfrDocument,
     person: &PersonRecord,
     target: InsertTarget,
-    cached_people: &[PersonRecord],
+    _cached_people: &[PersonRecord],
 ) -> String {
     match target {
         InsertTarget::Signature => {
@@ -559,53 +595,22 @@ pub fn apply_person_to_document(
             sig.electronic_signed_stamp = had_stamp;
             doc.signature = Some(sig);
             format!(
-                "Inserted {} into Signature Block",
+                "Set Right Signature (Senior): {}",
                 person.display_rank_and_name()
             )
         }
         InsertTarget::DualSignature => {
-            let existing_primary = doc.signature.as_ref().and_then(|sig| {
-                sig.person_id
-                    .and_then(|id| cached_people.iter().find(|p| p.id == id))
-                    .or_else(|| {
-                        cached_people.iter().find(|p| {
-                            sig.name_line
-                                .to_uppercase()
-                                .starts_with(&p.uppercase_full_name())
-                        })
-                    })
-            });
-
-            if let Some(other) = existing_primary
-                && other.id != person.id
-            {
-                let (junior_left, senior_right) = order_dual_signatures(other, person);
-                let had_stamp = doc
-                    .signature
-                    .as_ref()
-                    .is_some_and(|s| s.electronic_signed_stamp);
-                let mut right_sig = senior_right.to_signature_block(doc.kind);
-                right_sig.electronic_signed_stamp = had_stamp;
-                doc.dual_signature_left = Some(junior_left.to_signature_block(doc.kind));
-                doc.signature = Some(right_sig);
-                format!(
-                    "Dual Signature: {} (left) · {} (right)",
-                    junior_left.display_rank_and_name(),
-                    senior_right.display_rank_and_name()
-                )
-            } else if doc.signature.is_none() {
-                doc.signature = Some(person.to_signature_block(doc.kind));
-                format!(
-                    "Inserted {} into Signature Block",
-                    person.display_rank_and_name()
-                )
-            } else {
-                doc.dual_signature_left = Some(person.to_signature_block(doc.kind));
-                format!(
-                    "Inserted {} into Left Dual Signature",
-                    person.display_rank_and_name()
-                )
-            }
+            let had_stamp = doc
+                .dual_signature_left
+                .as_ref()
+                .is_some_and(|s| s.electronic_signed_stamp);
+            let mut sig = person.to_signature_block(doc.kind);
+            sig.electronic_signed_stamp = had_stamp;
+            doc.dual_signature_left = Some(sig);
+            format!(
+                "Set Left Signature (Junior): {}",
+                person.display_rank_and_name()
+            )
         }
         InsertTarget::IndorsementSignature(idx) => {
             if let Some(ind) = doc.indorsements.get_mut(idx) {
@@ -986,6 +991,7 @@ pub struct PeopleModal {
     status: Option<(String, StatusKind)>,
     cac_loading: bool,
     unsaved_sig_draft: Option<PersonDraft>,
+    signature_slots: SignatureSlotsSummary,
     focus_handle: FocusHandle,
 }
 
@@ -1006,6 +1012,7 @@ impl PeopleModal {
         people: Vec<PersonRecord>,
         initial_target: InsertTarget,
         unsaved_sig_draft: Option<PersonDraft>,
+        signature_slots: SignatureSlotsSummary,
         cx: &mut Context<Self>,
     ) -> Self {
         let colors = Self::input_colors(theme);
@@ -1051,6 +1058,7 @@ impl PeopleModal {
                         cx.emit(PeopleModalEvent::InsertPerson {
                             person,
                             target: this.target,
+                            keep_open: false,
                         });
                     }
                 }
@@ -1073,6 +1081,7 @@ impl PeopleModal {
             status: None,
             cac_loading: false,
             unsaved_sig_draft,
+            signature_slots,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -1099,12 +1108,27 @@ impl PeopleModal {
         theme: Theme,
         people: Vec<PersonRecord>,
         draft: PersonDraft,
+        signature_slots: SignatureSlotsSummary,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut modal = Self::new(theme, people, InsertTarget::Signature, None, cx);
+        let mut modal = Self::new(
+            theme,
+            people,
+            InsertTarget::Signature,
+            None,
+            signature_slots,
+            cx,
+        );
         modal.mode = ModalMode::EditForm(Box::new(draft));
         modal.active_field = FormField::FirstName;
         modal
+    }
+
+    pub fn sync_signature_slots(&mut self, slots: SignatureSlotsSummary, status: Option<String>) {
+        self.signature_slots = slots;
+        if let Some(msg) = status {
+            self.status = Some((msg, StatusKind::Success));
+        }
     }
 
     pub fn sync_people(&mut self, people: Vec<PersonRecord>, theme: Theme) {
@@ -1265,6 +1289,7 @@ impl PeopleModal {
                         cx.emit(PeopleModalEvent::InsertPerson {
                             person,
                             target: self.target,
+                            keep_open: false,
                         });
                     }
                 }
@@ -1558,6 +1583,10 @@ impl PeopleModal {
                                 )
                             }),
                     )
+                    .when(
+                        matches!(self.target, InsertTarget::Signature | InsertTarget::DualSignature),
+                        |el| el.child(self.render_signature_slot_switcher(cx)),
+                    )
                     .child(
                         // Target slot selector pills
                         div()
@@ -1716,6 +1745,154 @@ impl PeopleModal {
             )
     }
 
+    fn render_signature_slot_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let is_left = self.target == InsertTarget::DualSignature;
+        let is_right = self.target == InsertTarget::Signature;
+        let left_val = self
+            .signature_slots
+            .left
+            .as_deref()
+            .unwrap_or("Empty — click a person");
+        let right_val = self
+            .signature_slots
+            .right
+            .as_deref()
+            .unwrap_or("Empty — click a person");
+        let can_swap = self.signature_slots.left.is_some() || self.signature_slots.right.is_some();
+
+        let slot_card = |id: &'static str,
+                         title: &'static str,
+                         current: String,
+                         has_value: bool,
+                         active: bool,
+                         target: InsertTarget,
+                         cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if active { t.accent_border() } else { t.border })
+                .bg(if active { t.accent_soft() } else { t.bg_input })
+                .cursor_pointer()
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(t.bg_hover).border_color(t.border_strong())
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.target = target;
+                    cx.notify();
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { t.accent } else { t.text_primary })
+                                .child(title),
+                        )
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(t.accent)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_accent)
+                                    .child("ACTIVE"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if has_value { t.text_muted } else { t.text_faint() })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(current),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child("Assigning to signature slot (click a slot or use Set Left / Set Right below):"),
+                    )
+                    .when(can_swap, |el| {
+                        el.child(
+                            div()
+                                .id("people-swap-sig-slots")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .bg(t.bg_panel)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(11.0))
+                                .text_color(t.text_primary)
+                                .hover(move |s| s.bg(t.bg_hover).border_color(t.border_strong()))
+                                .cursor_pointer()
+                                .child("\u{21c4} Swap L/R")
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    cx.emit(PeopleModalEvent::SwapSignatures);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_stretch()
+                    .gap_2()
+                    .child(slot_card(
+                        "sig-slot-left",
+                        "Left Signature (Junior)",
+                        left_val.to_string(),
+                        self.signature_slots.left.is_some(),
+                        is_left,
+                        InsertTarget::DualSignature,
+                        cx,
+                    ))
+                    .child(slot_card(
+                        "sig-slot-right",
+                        "Right Signature (Senior)",
+                        right_val.to_string(),
+                        self.signature_slots.right.is_some(),
+                        is_right,
+                        InsertTarget::Signature,
+                        cx,
+                    )),
+            )
+    }
+
     fn render_person_row(
         &self,
         idx: usize,
@@ -1724,7 +1901,10 @@ impl PeopleModal {
     ) -> impl IntoElement {
         let t = self.theme;
         let is_selected = idx == self.selected_index;
+        let is_sig_mode = matches!(self.target, InsertTarget::Signature | InsertTarget::DualSignature);
         let person_for_insert = person.clone();
+        let person_for_left = person.clone();
+        let person_for_right = person.clone();
         let person_for_edit = person.clone();
         let person_id = person.id;
         let is_default = person.is_default_author;
@@ -1765,6 +1945,7 @@ impl PeopleModal {
                 cx.emit(PeopleModalEvent::InsertPerson {
                     person: person_for_insert.clone(),
                     target: this.target,
+                    keep_open: false,
                 });
             }))
             .child(
@@ -1811,6 +1992,64 @@ impl PeopleModal {
                     .items_center()
                     .gap(px(4.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(is_sig_mode, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("set-left-{}", person.id)))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded_sm()
+                                .bg(t.bg_panel)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .hover(move |s| {
+                                    s.bg(t.accent_soft())
+                                        .text_color(t.accent)
+                                        .border_color(t.accent_border())
+                                })
+                                .cursor_pointer()
+                                .child("Set Left")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.target = InsertTarget::DualSignature;
+                                    cx.emit(PeopleModalEvent::InsertPerson {
+                                        person: person_for_left.clone(),
+                                        target: InsertTarget::DualSignature,
+                                        keep_open: true,
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("set-right-{}", person.id)))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded_sm()
+                                .bg(t.bg_panel)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .hover(move |s| {
+                                    s.bg(t.accent_soft())
+                                        .text_color(t.accent)
+                                        .border_color(t.accent_border())
+                                })
+                                .cursor_pointer()
+                                .child("Set Right")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.target = InsertTarget::Signature;
+                                    cx.emit(PeopleModalEvent::InsertPerson {
+                                        person: person_for_right.clone(),
+                                        target: InsertTarget::Signature,
+                                        keep_open: true,
+                                    });
+                                })),
+                        )
+                    })
                     .when(!is_default, |el| {
                         el.child(
                             div()
@@ -2620,5 +2859,38 @@ mod tests {
             }),
         });
         assert!(has_unsaved_signature_person(&doc, &cached));
+    }
+
+    #[test]
+    fn explicit_left_and_right_signature_targets_never_clobber_each_other() {
+        let now = Utc::now();
+        let capt = sample_person("Bestin", "Blue", Rank::Capt, "79 FS/DO", true, 2, Some(now));
+        let col = sample_person("Margarette", "Lewis", Rank::Col, "20 FW/CC", false, 1, Some(now));
+        let maj = sample_person("Jordan", "Vance", Rank::Maj, "20 CS/CC", false, 1, Some(now));
+        let cached = vec![capt.clone(), col.clone(), maj.clone()];
+
+        let mut doc = MfrDocument::new_mfr("Explicit Slot Assignment");
+        doc.kind = mfr_core::DocumentKind::OfficialMemo;
+        // Set Right first to Capt (junior)
+        apply_person_to_document(&mut doc, &capt, InsertTarget::Signature, &cached);
+        assert!(doc.signature.as_ref().unwrap().name_line.starts_with("BESTIN D. BLUE"));
+        assert!(doc.dual_signature_left.is_none());
+
+        // Set Left to Col (senior) — MUST NOT silently swap or clobber doc.signature!
+        apply_person_to_document(&mut doc, &col, InsertTarget::DualSignature, &cached);
+        assert!(doc.dual_signature_left.as_ref().unwrap().name_line.starts_with("MARGARETTE D. LEWIS"));
+        assert!(doc.signature.as_ref().unwrap().name_line.starts_with("BESTIN D. BLUE"));
+
+        // Update Right to Maj — MUST NOT touch doc.dual_signature_left!
+        apply_person_to_document(&mut doc, &maj, InsertTarget::Signature, &cached);
+        assert!(doc.signature.as_ref().unwrap().name_line.starts_with("JORDAN D. VANCE"));
+        assert!(doc.dual_signature_left.as_ref().unwrap().name_line.starts_with("MARGARETTE D. LEWIS"));
+
+        // Set Left when Right is None — MUST NOT write into doc.signature!
+        doc.signature = None;
+        doc.dual_signature_left = None;
+        apply_person_to_document(&mut doc, &capt, InsertTarget::DualSignature, &cached);
+        assert!(doc.dual_signature_left.as_ref().unwrap().name_line.starts_with("BESTIN D. BLUE"));
+        assert!(doc.signature.is_none());
     }
 }

@@ -1228,14 +1228,15 @@ mod tests {
                         .unwrap_or_else(|| panic!("{:?} missing/misplaced in the PDF", e.text));
                     let w = text_width_pt(&e.text, e.font_size_pt);
                     assert!(x + w <= right + 0.01, "{:?} overflows the right margin", e.text);
+                    let primary_x = rendered.metrics.signature_x_pt;
                     if is_junior {
                         assert!(
-                            x + w + mfr_layout::DUAL_SIGNATURE_GUTTER_PT <= 4.5 * INCH_PT + 0.01,
+                            x + w + mfr_layout::DUAL_SIGNATURE_GUTTER_PT <= primary_x + 0.01,
                             "junior {:?} collides with the senior column",
                             e.text
                         );
                     } else {
-                        assert!(*x >= 4.5 * INCH_PT - 0.01, "senior {:?} starts left of 4.5\"", e.text);
+                        assert!(*x >= primary_x - 0.01, "senior {:?} starts left of primary column", e.text);
                     }
                     seen += 1;
                 }

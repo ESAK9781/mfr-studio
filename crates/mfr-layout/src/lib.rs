@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub use text::{
     FONT_ASCENT_FACTOR, LINE_HEIGHT_FACTOR, copperplate_width_estimate_pt, line_height_pt,
-    text_width_pt, wrap_text,
+    text_width_pt, wrap_signature_text, wrap_text,
 };
 
 /// US Letter dimensions in typographic points (`1 inch = 72 pt`).
@@ -1437,7 +1437,44 @@ pub fn single_signature_x_pt(name_line: &str, left: f32, right_edge: f32, font_s
     }
 }
 
-/// Signature block rows at `x`, wrapping long lines under the 3rd character of the line above.
+/// Column geometry `(junior_right, primary_x, primary_right)` for dual signatures.
+///
+/// Places the primary (senior) column at `4.5"` when its `name_line` fits between `4.5"` and
+/// `right_edge`. When `primary`'s `name_line` would otherwise wrap (for example on short memos
+/// with `1.5"` margins or with a long rank/name), shifts the split point left toward a balanced
+/// 50/50 split — always preserving [`DUAL_SIGNATURE_GUTTER_PT`] between the columns and never
+/// starving the junior column below its own `name_line` (capped at half the printable width).
+/// Shared by the layout engine, DOCX exporter, and inline canvas editor.
+pub fn dual_signature_columns_pt(
+    junior: &SignatureBlock,
+    primary: &SignatureBlock,
+    left: f32,
+    right_edge: f32,
+    font_size_pt: f32,
+) -> (f32, f32, f32) {
+    let primary_name_w = text_width_pt(primary.name_line.trim(), font_size_pt);
+    let default_primary_x = SIGNATURE_X_PT;
+    if default_primary_x + primary_name_w <= right_edge + 0.01 {
+        return (
+            default_primary_x - DUAL_SIGNATURE_GUTTER_PT,
+            default_primary_x,
+            right_edge,
+        );
+    }
+    let printable = (right_edge - left).max(DUAL_SIGNATURE_GUTTER_PT + 2.0 * font_size_pt);
+    let balanced_left_w = (printable - DUAL_SIGNATURE_GUTTER_PT) / 2.0;
+    let junior_name_w = text_width_pt(junior.name_line.trim(), font_size_pt);
+    let min_left_w = junior_name_w.max(1.75 * INCH_PT).min(balanced_left_w);
+    let min_primary_x = left + min_left_w + DUAL_SIGNATURE_GUTTER_PT;
+    let primary_x = (right_edge - primary_name_w)
+        .max(min_primary_x)
+        .min(default_primary_x);
+    let junior_right = primary_x - DUAL_SIGNATURE_GUTTER_PT;
+    (junior_right, primary_x, right_edge)
+}
+
+/// Signature block rows at `x`, wrapping long lines under the 3rd character of the line above
+/// while keeping indivisible military tokens (`Lt Col`, `2d Lt`, `, USAF`, etc.) together.
 fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, right: f32) -> Vec<Piece> {
     let mut rows = Vec::new();
     let texts = [
@@ -1448,7 +1485,7 @@ fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, ri
     for text in texts.into_iter().flatten().map(str::trim).filter(|t| !t.is_empty()) {
         let indent: String = text.chars().take(2).collect();
         let cont_x = x + ctx.width(&indent);
-        for (i, t) in wrap_text(text, right - x, right - cont_x, ctx.size)
+        for (i, t) in wrap_signature_text(text, right - x, right - cont_x, ctx.size)
             .into_iter()
             .enumerate()
         {
@@ -1500,11 +1537,22 @@ fn signature_block(
         });
     }
 
-    // AFH 33-337 p. 171: a name line too long to fit between 4.5" and the right margin moves
-    // the whole (single) signature block left rather than wrapping the name.
-    let sig_x = match (signature, dual_signature_left) {
-        (Some(sig), None) => shifted_signature_x(ctx, sig),
-        _ => SIGNATURE_X_PT,
+    // AFH 33-337 p. 171: a single signer whose name line does not fit between 4.5" and the right
+    // margin shifts left; dual signatures keep balanced columns when the right name is long.
+    let (junior_right, sig_x, primary_right) = match (signature, dual_signature_left) {
+        (Some(sig), None) => (
+            SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT,
+            shifted_signature_x(ctx, sig),
+            ctx.right_edge,
+        ),
+        (Some(primary), Some(junior)) => {
+            dual_signature_columns_pt(junior, primary, ctx.left, ctx.right_edge, ctx.size)
+        }
+        _ => (
+            SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT,
+            SIGNATURE_X_PT,
+            ctx.right_edge,
+        ),
     };
 
     let mut lines = Vec::new();
@@ -1518,7 +1566,6 @@ fn signature_block(
 
     // Line directly above the name line: optional //SIGNED// stamp.
     let junior_x = ctx.left;
-    let junior_right = SIGNATURE_X_PT - DUAL_SIGNATURE_GUTTER_PT;
     let mut stamp = blank();
     let mut columns = Vec::new();
     let mut primary_rows = Vec::new();
@@ -1536,8 +1583,8 @@ fn signature_block(
                 .pieces
                 .push(ctx.piece(spec.stamp_kind, "//SIGNED//", sig_x));
         }
-        primary_rows = signature_rows(ctx, spec.kind, sig, sig_x, ctx.right_edge);
-        columns.insert(0, (spec.role, sig_x, ctx.right_edge - sig_x));
+        primary_rows = signature_rows(ctx, spec.kind, sig, sig_x, primary_right);
+        columns.insert(0, (spec.role, sig_x, primary_right - sig_x));
     }
     lines.push(stamp);
 

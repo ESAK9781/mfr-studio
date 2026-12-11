@@ -10,7 +10,7 @@ use mfr_core::{
 use mfr_layout::{
     FlowAnchor, LETTERHEAD_SEAL_CORRIDOR_PT, LayoutMetrics, SEAL_RECT, UNIT_SEAL_RECT,
     address_columns, continuation_text_top, layout_document_at, line_height_pt,
-    single_signature_x_pt, text_width_pt, wrap_text,
+    dual_signature_columns_pt, single_signature_x_pt, text_width_pt, wrap_text,
 };
 
 use crate::{
@@ -971,7 +971,18 @@ fn write_dual_signature_table(
     blank_lines_before_name: u32,
     ctx: &DocxContext,
 ) {
-    let col1_w = ctx.sig_indent().max(1_440);
+    let (left_twips, right_twips) = if ctx.on_continuation_margins() {
+        (CONTINUATION_MARGIN_TWIPS, CONTINUATION_MARGIN_TWIPS)
+    } else {
+        (ctx.left_twips, ctx.right_twips)
+    };
+    let left_pt = left_twips as f32 / TWIPS_PER_PT;
+    let right_pt = (LETTER_WIDTH_TWIPS - right_twips) as f32 / TWIPS_PER_PT;
+    let (_, primary_x_pt, _) =
+        dual_signature_columns_pt(left_sig, right_sig, left_pt, right_pt, ctx.font_size_pt);
+    let col1_w = pt_to_twips(primary_x_pt)
+        .saturating_sub(left_twips)
+        .max(1_440);
     let col2_w = ctx.printable_twips().saturating_sub(col1_w).max(1_440);
     let total_w = col1_w + col2_w;
     let either_stamped = left_sig.electronic_signed_stamp || right_sig.electronic_signed_stamp;
@@ -3487,11 +3498,12 @@ mod tests {
             let mut doc = stress_docx(GENERAL, auto, false);
             doc.dual_signature_left = Some(long_sig(GENERAL));
             let xml = docx_xml(&doc);
-            let m = mfr_layout::compute_layout_metrics(&doc).margins;
+            let metrics = mfr_layout::compute_layout_metrics(&doc);
+            let m = metrics.margins;
             let (left, right) = (pt_to_twips(m.left_pt), pt_to_twips(m.right_pt));
             let printable = LETTER_WIDTH_TWIPS - left - right;
-            let col1 = SIGNATURE_X_TWIPS - left;
-            assert!(xml.contains(&format!("<w:gridCol w:w=\"{col1}\"/>")), "col 1 ends at 4.5\"");
+            let col1 = pt_to_twips(metrics.signature_x_pt) - left;
+            assert!(xml.contains(&format!("<w:gridCol w:w=\"{col1}\"/>")), "col 1 matches balanced split");
             assert!(xml.contains(&format!("<w:gridCol w:w=\"{}\"/>", printable - col1)));
             // Junior cell reserves the 0.25" gutter so its text can never touch column 2.
             assert!(xml.contains(&format!(

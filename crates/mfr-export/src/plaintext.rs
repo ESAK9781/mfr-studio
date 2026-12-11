@@ -530,11 +530,14 @@ fn format_signature_lines(
 }
 
 /// Wraps a single signature block line per AFH 33-337 p. 170:
-/// overflow continuation lines indent under the 3rd character (2-space indent).
+/// overflow continuation lines indent under the 3rd character (2-space indent),
+/// keeping indivisible military tokens (`Lt Col`, `2d Lt`, `Brig Gen`, `, USAF`, `, DAF`) together.
 fn wrap_signature_line(text: &str, max_width: usize) -> Vec<String> {
     // Words wider than the column (no break opportunity) are split so nothing ever spills
     // past the right margin or into the neighboring dual-signature column.
     let max_width = max_width.max(4);
+    let cont_max = max_width.saturating_sub(2).max(2);
+    let tokens = bind_plaintext_sig_tokens(text, cont_max);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut cur_len = 0usize;
@@ -543,7 +546,7 @@ fn wrap_signature_line(text: &str, max_width: usize) -> Vec<String> {
         cur.push_str("  ");
         *cur_len = 2;
     };
-    for word in text.split_whitespace() {
+    for word in tokens {
         let wlen = word.chars().count();
         let sep = usize::from(cur_len > 0 && !cur.trim().is_empty());
         if !cur.trim().is_empty() && cur_len + sep + wlen > max_width {
@@ -565,6 +568,76 @@ fn wrap_signature_line(text: &str, max_width: usize) -> Vec<String> {
         lines.push(cur);
     }
     lines
+}
+
+fn bind_plaintext_sig_tokens(text: &str, max_group_chars: usize) -> Vec<String> {
+    const RANKS: &[&[&str]] = &[
+        &["2d", "Lt"],
+        &["1st", "Lt"],
+        &["Lt", "Col"],
+        &["Brig", "Gen"],
+        &["Maj", "Gen"],
+        &["Lt", "Gen"],
+        &["Second", "Lieutenant"],
+        &["First", "Lieutenant"],
+        &["Lieutenant", "Colonel"],
+        &["Brigadier", "General"],
+        &["Major", "General"],
+        &["Lieutenant", "General"],
+    ];
+    fn strip_p(s: &str) -> &str {
+        s.trim_end_matches([',', '.', ';', ':'])
+    }
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let mut groups: Vec<String> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let mut matched = 0;
+        for &phrase in RANKS {
+            let n = phrase.len();
+            if i + n <= raw.len()
+                && (0..n).all(|k| {
+                    let w = if k + 1 == n { strip_p(raw[i + k]) } else { raw[i + k] };
+                    w.eq_ignore_ascii_case(phrase[k])
+                })
+            {
+                let cand = raw[i..i + n].join(" ");
+                if cand.chars().count() <= max_group_chars {
+                    groups.push(cand);
+                    matched = n;
+                    break;
+                }
+            }
+        }
+        if matched > 0 {
+            i += matched;
+        } else {
+            groups.push(raw[i].to_string());
+            i += 1;
+        }
+    }
+    let mut out: Vec<String> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let is_branch = matches!(
+            strip_p(&g).to_ascii_uppercase().as_str(),
+            "USAF" | "USSF" | "USAFR" | "ANG" | "DAF" | "USA" | "USN" | "USMC" | "USCG"
+                | "MC" | "DC" | "NC" | "BSC" | "MSC" | "CH"
+        );
+        let is_suffix = matches!(
+            strip_p(&g).to_ascii_uppercase().as_str(),
+            "JR" | "SR" | "II" | "III" | "IV" | "V"
+        );
+        if let Some(prev) = out.last_mut() {
+            let bind = (prev.ends_with(',') && is_branch) || (!prev.ends_with(',') && is_suffix);
+            if bind && prev.chars().count() + 1 + g.chars().count() <= max_group_chars {
+                prev.push(' ');
+                prev.push_str(&g);
+                continue;
+            }
+        }
+        out.push(g);
+    }
+    out
 }
 
 /// Column of a lone signature block and its authority line: 42 (4.5"), or further left when

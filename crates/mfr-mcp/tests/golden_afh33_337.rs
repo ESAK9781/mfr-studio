@@ -103,7 +103,10 @@ fn dual_signature_variants_are_lint_clean_and_paginate() {
         let junior = r.signatures.iter().find(|s| s.role == SignatureRole::Junior).unwrap();
         let senior = r.signatures.iter().find(|s| s.role == SignatureRole::Primary).unwrap();
         assert!(junior.x_pt < senior.x_pt, "{label}: junior belongs at the left margin");
-        assert!((senior.x_pt - 324.0).abs() < 0.01, "{label}: senior block at 4.5\"");
+        assert!(
+            senior.x_pt <= 324.0 + 0.01 && senior.x_pt >= junior.x_pt + junior.width_pt - 0.01,
+            "{label}: senior block at or left of 4.5\" without colliding with junior"
+        );
         assert!(junior.x_pt + junior.width_pt <= senior.x_pt, "{label}: dual rects must not overlap");
     }
 }

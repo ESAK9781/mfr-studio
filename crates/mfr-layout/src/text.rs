@@ -123,6 +123,204 @@ pub fn wrap_text(
     lines
 }
 
+/// Wraps a signature block line while keeping indivisible military tokens together
+/// (multi-word ranks like `Lt Col`, `2d Lt`, `Brig Gen`, `Brigadier General`, trailing
+/// `, USAF` / `, DAF` branch/credential tags, and name suffixes like `III` / `Jr.`),
+/// and avoiding awkward 1-word orphan last lines when a balanced split fits cleanly.
+///
+/// Returned lines use normal ASCII spaces (no `\u{a0}` leaks) and strictly respect
+/// `first_width_pt` / `rest_width_pt`.
+pub fn wrap_signature_text(
+    text: &str,
+    first_width_pt: f32,
+    rest_width_pt: f32,
+    font_size_pt: f32,
+) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let min_width = font_size_pt;
+    let first = first_width_pt.max(min_width);
+    let rest = rest_width_pt.max(min_width);
+
+    // Fast path: already fits on a single line.
+    if !trimmed.contains('\n') && text_width_pt(trimmed, font_size_pt) <= first + FIT_EPSILON {
+        return vec![trimmed.to_string()];
+    }
+
+    let bound = bind_signature_tokens(trimmed, rest, font_size_pt);
+    let mut lines = wrap_text(&bound, first, rest, font_size_pt);
+    rebalance_signature_orphan(&mut lines, rest, font_size_pt);
+    for line in &mut lines {
+        if line.contains('\u{a0}') {
+            *line = line.replace('\u{a0}', " ");
+        }
+    }
+    lines
+}
+
+/// Multi-word military rank phrases that must never be split across lines.
+const MULTI_WORD_RANKS: &[&[&str]] = &[
+    &["2d", "Lt"],
+    &["1st", "Lt"],
+    &["Lt", "Col"],
+    &["Brig", "Gen"],
+    &["Maj", "Gen"],
+    &["Lt", "Gen"],
+    &["Second", "Lieutenant"],
+    &["First", "Lieutenant"],
+    &["Lieutenant", "Colonel"],
+    &["Brigadier", "General"],
+    &["Major", "General"],
+    &["Lieutenant", "General"],
+    &["Airman", "Basic"],
+    &["Airman", "First", "Class"],
+    &["Senior", "Airman"],
+    &["Staff", "Sergeant"],
+    &["Technical", "Sergeant"],
+    &["Master", "Sergeant"],
+    &["Senior", "Master", "Sergeant"],
+    &["Chief", "Master", "Sergeant"],
+    &["Chief", "Warrant", "Officer"],
+];
+
+fn strip_punct(s: &str) -> &str {
+    s.trim_end_matches([',', '.', ';', ':'])
+}
+
+fn is_branch_or_cred(word: &str) -> bool {
+    matches!(
+        strip_punct(word).to_ascii_uppercase().as_str(),
+        "USAF"
+            | "USSF"
+            | "USAFR"
+            | "ANG"
+            | "DAF"
+            | "USA"
+            | "USN"
+            | "USMC"
+            | "USCG"
+            | "MC"
+            | "DC"
+            | "NC"
+            | "BSC"
+            | "MSC"
+            | "CH"
+    )
+}
+
+fn is_name_suffix(word: &str) -> bool {
+    matches!(
+        strip_punct(word).to_ascii_uppercase().as_str(),
+        "JR" | "SR" | "II" | "III" | "IV" | "V"
+    )
+}
+
+/// Replaces spaces inside indivisible signature tokens with `\u{a0}` (non-breaking space,
+/// same AFM width as `' '`) whenever the bound group fits within `max_group_width_pt`.
+fn bind_signature_tokens(text: &str, max_group_width_pt: f32, font_size_pt: f32) -> String {
+    text.split('\n')
+        .map(|seg| bind_signature_segment(seg, max_group_width_pt, font_size_pt))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn bind_signature_segment(seg: &str, max_group_width_pt: f32, font_size_pt: f32) -> String {
+    let raw: Vec<&str> = seg.split_whitespace().collect();
+    if raw.len() <= 1 {
+        return seg.to_string();
+    }
+
+    // Pass 1: merge multi-word ranks into single non-breaking tokens (when they fit).
+    let mut groups: Vec<String> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let mut matched_len = 0usize;
+        for &phrase in MULTI_WORD_RANKS {
+            let n = phrase.len();
+            if i + n <= raw.len()
+                && (0..n).all(|k| {
+                    let word = if k + 1 == n {
+                        strip_punct(raw[i + k])
+                    } else {
+                        raw[i + k]
+                    };
+                    word.eq_ignore_ascii_case(phrase[k])
+                })
+            {
+                let candidate = raw[i..i + n].join("\u{a0}");
+                if text_width_pt(&candidate, font_size_pt) <= max_group_width_pt + FIT_EPSILON {
+                    groups.push(candidate);
+                    matched_len = n;
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            i += matched_len;
+        } else {
+            groups.push(raw[i].to_string());
+            i += 1;
+        }
+    }
+
+    // Pass 2: bind name suffixes (`III`, `Jr.`) to the preceding word, and bind trailing
+    // branch / credential tags (`USAF`, `DAF`, `MC`, `BSC`, ...) to the preceding comma-ending
+    // token so `, USAF` / `, DAF` is never orphaned on its own line.
+    let mut merged: Vec<String> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let should_bind = merged.last().is_some_and(|prev| {
+            let suffix_bind = !prev.ends_with(',') && is_name_suffix(&g);
+            let branch_bind = prev.ends_with(',') && is_branch_or_cred(&g);
+            suffix_bind || branch_bind
+        });
+        if should_bind && let Some(prev) = merged.last_mut() {
+            let candidate = format!("{prev}\u{a0}{g}");
+            if text_width_pt(&candidate, font_size_pt) <= max_group_width_pt + FIT_EPSILON {
+                *prev = candidate;
+                continue;
+            }
+        }
+        merged.push(g);
+    }
+
+    merged.join(" ")
+}
+
+/// If the final wrapped line has a single short word (or the preceding line ends with a
+/// dangling connector like `of`/`for`/`and`/`the`), pull the last word of the preceding
+/// line down onto the final line when it still fits within `rest_width_pt`.
+fn rebalance_signature_orphan(lines: &mut [String], rest_width_pt: f32, font_size_pt: f32) {
+    if lines.len() < 2 {
+        return;
+    }
+    let last_idx = lines.len() - 1;
+    let last_words = lines[last_idx].split(' ').count();
+    if last_words != 1 {
+        return;
+    }
+    let prev = &lines[last_idx - 1];
+    let Some(split_pos) = prev.rfind(' ') else {
+        return;
+    };
+    let prev_head = &prev[..split_pos];
+    // Never leave the previous line empty or with a single dangling preposition.
+    if !prev_head.contains(' ') {
+        return;
+    }
+    let moved_word = &prev[split_pos + 1..];
+    // Don't pull a comma-terminated name chunk (e.g. `LEWIS,`) down onto the rank line.
+    if moved_word.ends_with(',') {
+        return;
+    }
+    let new_last = format!("{moved_word} {}", lines[last_idx]);
+    if text_width_pt(&new_last, font_size_pt) <= rest_width_pt + FIT_EPSILON {
+        lines[last_idx - 1] = prev_head.to_string();
+        lines[last_idx] = new_last;
+    }
+}
+
 /// Splits a line into `(preceding_whitespace, word)` pairs; trailing whitespace is dropped.
 fn tokens(s: &str) -> Vec<(&str, &str)> {
     let bytes = s.as_bytes();
