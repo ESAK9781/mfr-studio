@@ -171,7 +171,10 @@ impl Field {
             Block::Attachments => Field::Attachments,
             Block::CourtesyCopies => Field::CourtesyCopies,
             Block::Distribution => Field::Distribution,
-            Block::Paragraph(_) => return None,
+            Block::Paragraph(_)
+            | Block::IndHeading(_)
+            | Block::IndParagraph(..)
+            | Block::IndSignature(_) => return None,
         })
     }
 
