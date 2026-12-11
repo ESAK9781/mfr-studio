@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px};
 use mfr_core::{DateFormat, DocumentKind, LetterheadMode, builtin_templates};
 use mfr_lint::FixAction;
 
@@ -9,6 +9,12 @@ use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 /// Executable action dispatched by the Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
+    OpenMfrFile,
+    SaveMfrFile,
+    SaveMfrFileAs,
+    OpenPeopleModal,
+    UndoDocument,
+    RedoDocument,
     OpenRecentLibrary,
     OpenTemplateGallery,
     SaveAsTemplate,
@@ -16,6 +22,7 @@ pub enum PaletteAction {
     CopyMcpConfig,
     SetDocumentKind(DocumentKind),
     SetLetterheadMode(LetterheadMode),
+    CycleLetterheadMode,
     ToggleSeal,
     ToggleAutoMargins,
     ToggleAutoFitFont,
@@ -95,12 +102,60 @@ impl PaletteState {
 pub fn command_catalog() -> Vec<PaletteCommand> {
     let mut cmds = vec![
         PaletteCommand {
+            id: "open-mfr-file".into(),
+            title: "Open .mfr File...".into(),
+            category: "File",
+            shortcut: Some("Cmd/Ctrl+O"),
+            keywords: "open file mfr json load disk".into(),
+            action: PaletteAction::OpenMfrFile,
+        },
+        PaletteCommand {
             id: "open-recent-library".into(),
             title: "Open Recent MFRs / Search Library...".into(),
             category: "Library",
-            shortcut: Some("Cmd/Ctrl+O"),
+            shortcut: Some("Cmd/Ctrl+Shift+O"),
             keywords: "open recent library search documents switch mfr".into(),
             action: PaletteAction::OpenRecentLibrary,
+        },
+        PaletteCommand {
+            id: "save-mfr-file".into(),
+            title: "Save .mfr File".into(),
+            category: "File",
+            shortcut: Some("Cmd/Ctrl+S"),
+            keywords: "save mfr file disk write".into(),
+            action: PaletteAction::SaveMfrFile,
+        },
+        PaletteCommand {
+            id: "save-mfr-file-as".into(),
+            title: "Save As .mfr...".into(),
+            category: "File",
+            shortcut: Some("Cmd/Ctrl+Shift+S"),
+            keywords: "save as mfr file export copy disk".into(),
+            action: PaletteAction::SaveMfrFileAs,
+        },
+        PaletteCommand {
+            id: "open-people-modal".into(),
+            title: "People / Signature Block Picker...".into(),
+            category: "People",
+            shortcut: Some("Cmd/Ctrl+Shift+P"),
+            keywords: "people directory signature block insert author rank".into(),
+            action: PaletteAction::OpenPeopleModal,
+        },
+        PaletteCommand {
+            id: "undo-document".into(),
+            title: "Undo Last Document Change".into(),
+            category: "Edit",
+            shortcut: Some("Cmd/Ctrl+Z"),
+            keywords: "undo revert history back".into(),
+            action: PaletteAction::UndoDocument,
+        },
+        PaletteCommand {
+            id: "redo-document".into(),
+            title: "Redo Document Change".into(),
+            category: "Edit",
+            shortcut: Some("Cmd/Ctrl+Shift+Z"),
+            keywords: "redo restore history forward".into(),
+            action: PaletteAction::RedoDocument,
         },
         PaletteCommand {
             id: "copy-mcp-config".into(),
@@ -197,6 +252,14 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
             shortcut: None,
             keywords: "letterhead plain bond none".into(),
             action: PaletteAction::SetLetterheadMode(LetterheadMode::PlainBond),
+        },
+        PaletteCommand {
+            id: "letterhead-cycle".into(),
+            title: "Letterhead: Cycle Mode (Computer -> Reserve -> Plain)".into(),
+            category: "Format",
+            shortcut: None,
+            keywords: "letterhead cycle switch mode".into(),
+            action: PaletteAction::CycleLetterheadMode,
         },
         PaletteCommand {
             id: "toggle-seal".into(),
@@ -312,10 +375,10 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "toggle-preview".into(),
-            title: "Toggle Live US Letter Preview".into(),
+            title: "Toggle Structured Field Panel".into(),
             category: "View",
             shortcut: Some("Cmd/Ctrl+\\"),
-            keywords: "preview split pane wysiwyg page".into(),
+            keywords: "field panel structured form preview split pane".into(),
             action: PaletteAction::TogglePreview,
         },
         PaletteCommand {
@@ -507,7 +570,7 @@ pub fn render_command_palette<V: 'static>(
     state: &PaletteState,
     theme: Theme,
     on_dismiss: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_execute: impl Fn(&mut V, PaletteAction, &mut Context<V>) + Clone + 'static,
+    on_execute: impl Fn(&mut V, PaletteAction, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let matches = state.filtered_commands();
@@ -639,8 +702,8 @@ pub fn render_command_palette<V: 'static>(
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    exec(this, action.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    exec(this, action.clone(), window, cx);
                                 }))
                                 .child(
                                     div()
@@ -790,5 +853,23 @@ mod tests {
         // Verify Windows backslash escaping produces valid JSON.
         let win_json = build_mcp_config_json(r#"C:\Tools\mfr-mcp.exe"#);
         assert!(win_json.contains(r#"C:\\Tools\\mfr-mcp.exe"#));
+    }
+
+    #[test]
+    fn palette_shortcuts_match_global_bindings() {
+        let catalog = command_catalog();
+        let shortcut_for = |id: &str| {
+            catalog
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.shortcut)
+        };
+        assert_eq!(shortcut_for("open-mfr-file"), Some("Cmd/Ctrl+O"));
+        assert_eq!(shortcut_for("open-recent-library"), Some("Cmd/Ctrl+Shift+O"));
+        assert_eq!(shortcut_for("save-mfr-file"), Some("Cmd/Ctrl+S"));
+        assert_eq!(shortcut_for("save-mfr-file-as"), Some("Cmd/Ctrl+Shift+S"));
+        assert_eq!(shortcut_for("open-people-modal"), Some("Cmd/Ctrl+Shift+P"));
+        assert_eq!(shortcut_for("undo-document"), Some("Cmd/Ctrl+Z"));
+        assert_eq!(shortcut_for("redo-document"), Some("Cmd/Ctrl+Shift+Z"));
     }
 }
