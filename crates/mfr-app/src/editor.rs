@@ -475,6 +475,17 @@ pub fn backspace_at_start(doc: &mut MfrDocument, idx: usize) -> Option<FocusTarg
     })
 }
 
+/// Word / Google Docs `Backspace` at offset 0 on the paper: a subparagraph first outdents one
+/// level (live Tongue & Quill renumbering, caret stays put); a top-level paragraph merges into
+/// the previous one (or is deleted when empty).
+pub fn backspace_paragraph(doc: &mut MfrDocument, idx: usize) -> Option<FocusTarget> {
+    let p = doc.paragraphs.get(idx)?;
+    if p.depth > 0 {
+        return outdent(doc, idx, 0);
+    }
+    backspace_at_start(doc, idx)
+}
+
 /// `Delete` at end of text: merges the next paragraph into this one.
 pub fn delete_at_end(doc: &mut MfrDocument, idx: usize) -> Option<FocusTarget> {
     let len = doc.paragraphs.get(idx)?.text.len();
@@ -1324,6 +1335,18 @@ mod tests {
         assert_eq!(shape(&d), vec![(0, "A"), (1, "deep")]);
         assert_eq!(t, FocusTarget { index: 0, offset: 1 });
         assert!(backspace_at_start(&mut d, 0).is_none());
+    }
+
+    #[test]
+    fn backspace_outdents_subparagraph_before_merging() {
+        let mut d = doc_with(&[(0, "One"), (1, "sub")]);
+        let t = backspace_paragraph(&mut d, 1).unwrap();
+        assert_eq!(shape(&d), vec![(0, "One"), (0, "sub")]);
+        assert_eq!(t, FocusTarget { index: 1, offset: 0 });
+        let t = backspace_paragraph(&mut d, 1).unwrap();
+        assert_eq!(shape(&d), vec![(0, "One sub")]);
+        assert_eq!(t, FocusTarget { index: 0, offset: 4 });
+        assert!(backspace_paragraph(&mut d, 0).is_none());
     }
 
     #[test]
