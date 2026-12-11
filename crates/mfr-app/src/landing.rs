@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    Context, Entity, FontWeight, Hsla, SharedString, Subscription, Window, div, prelude::*, px,
-    rgba,
+    Context, Entity, FontWeight, Hsla, ScrollHandle, SharedString, Subscription, Window, div, point,
+    prelude::*, px, rgba,
 };
 use mfr_core::{DocumentKind, MfrDocument, TemplateSpec, builtin_templates};
 use mfr_layout::compute_layout_metrics;
@@ -20,7 +20,7 @@ use mfr_store::CustomTemplate;
 use uuid::Uuid;
 
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut};
 use crate::workspace::{WorkspaceView, search_library_documents};
 
 /// Compact AFH 33-337 compliance status for a recent document row.
@@ -62,6 +62,7 @@ pub struct DocMetricsSummary {
 /// Interactive state owned by [`WorkspaceView`] for the Landing Page.
 pub struct LandingState {
     pub search_input: Entity<TextInput>,
+    pub template_strip_scroll: ScrollHandle,
     _search_sub: Subscription,
     /// Memoized `(page_count, word_count, compliance)` keyed by `(doc.id, doc.updated_at)`.
     metrics_cache: HashMap<(Uuid, DateTime<Utc>), DocMetricsSummary>,
@@ -98,9 +99,18 @@ impl LandingState {
         );
         Self {
             search_input,
+            template_strip_scroll: ScrollHandle::new(),
             _search_sub: search_sub,
             metrics_cache: HashMap::new(),
         }
+    }
+
+    pub fn scroll_templates_by(&self, delta_x: f32) {
+        let mut offset = self.template_strip_scroll.offset();
+        let max_x = f32::from(self.template_strip_scroll.max_offset().x).max(0.0);
+        let next_x = (f32::from(offset.x) + delta_x).clamp(-max_x, 0.0);
+        offset.x = px(next_x);
+        self.template_strip_scroll.set_offset(point(offset.x, offset.y));
     }
 
     pub fn query(&self, cx: &Context<WorkspaceView>) -> String {
@@ -267,7 +277,13 @@ pub fn render_landing(
                         .flex()
                         .flex_col()
                         .gap(px(28.0))
-                        .child(render_templates_section(&templates, &custom_templates, t, cx))
+                        .child(render_templates_section(
+                            &templates,
+                            &custom_templates,
+                            &ws.landing.template_strip_scroll,
+                            t,
+                            cx,
+                        ))
                         .child(render_recent_section(
                             &doc_rows,
                             total_docs,
@@ -334,9 +350,8 @@ fn render_landing_navbar(
                 .child(
                     div()
                         .flex_none()
-                        .pb(px(1.0))
-                        .text_size(px(13.0))
-                        .text_color(t.text_muted)
+                        .text_size(px(12.0))
+                        .text_color(t.text_muted.opacity(0.85))
                         .child("\u{2315}"),
                 )
                 .child(
@@ -437,9 +452,13 @@ fn render_brand_mark(t: Theme) -> impl IntoElement {
 fn render_templates_section(
     templates: &[TemplateSpec],
     custom_templates: &[CustomTemplate],
+    strip_scroll: &ScrollHandle,
     t: Theme,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
+    let total_templates = templates.len() + custom_templates.len();
+    let gallery_label = format!("Template Gallery {}", format_shortcut("Cmd/Ctrl+N"));
+
     div()
         .w_full()
         .flex()
@@ -473,7 +492,7 @@ fn render_templates_section(
                                 .border_color(t.border)
                                 .text_size(px(10.0))
                                 .text_color(t.text_muted)
-                                .child(format!("{}", templates.len() + custom_templates.len())),
+                                .child(format!("{total_templates}")),
                         ),
                 )
                 .child(
@@ -481,6 +500,62 @@ fn render_templates_section(
                         .flex()
                         .items_center()
                         .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .id("landing-strip-left")
+                                        .size(px(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.bg_panel)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .hover(move |s| {
+                                            s.bg(t.bg_hover)
+                                                .border_color(t.border_strong())
+                                                .text_color(t.text_primary)
+                                        })
+                                        .cursor_pointer()
+                                        .child("\u{2039}")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.landing.scroll_templates_by(392.0);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("landing-strip-right")
+                                        .size(px(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.bg_panel)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .hover(move |s| {
+                                            s.bg(t.bg_hover)
+                                                .border_color(t.border_strong())
+                                                .text_color(t.text_primary)
+                                        })
+                                        .cursor_pointer()
+                                        .child("\u{203a}")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.landing.scroll_templates_by(-392.0);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("landing-all-templates")
@@ -491,9 +566,9 @@ fn render_templates_section(
                                 .text_color(t.text_muted)
                                 .hover(move |s| s.bg(t.bg_hover).text_color(t.text_primary))
                                 .cursor_pointer()
-                                .child("Template Gallery \u{2318}N")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_template_gallery();
+                                .child(gallery_label)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_template_gallery_in(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -521,51 +596,88 @@ fn render_templates_section(
         )
         .child(
             div()
-                .id("landing-template-strip")
+                .relative()
                 .w_full()
-                .overflow_x_scroll()
-                .pb_2()
-                .flex()
-                .gap_3()
-                .children(templates.iter().map(|tpl| {
-                    let id = tpl.id.clone();
-                    render_template_card(
-                        SharedString::from(format!("landing-tpl-{}", tpl.id)),
-                        &tpl.name,
-                        &tpl.description,
-                        tpl.kind,
-                        false,
-                        tpl.id == "mfr-meeting"
-                            || tpl.id == "trip-report"
-                            || tpl.id == "after-action-report",
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.load_template(&id);
-                        cx.notify();
-                    }))
-                }))
-                .children(custom_templates.iter().map(|tpl| {
-                    let id = tpl.id;
-                    let desc = if tpl.description.trim().is_empty() {
-                        "Saved custom template".to_string()
-                    } else {
-                        tpl.description.clone()
-                    };
-                    render_template_card(
-                        SharedString::from(format!("landing-custom-tpl-{id}")),
-                        &tpl.name,
-                        &desc,
-                        tpl.document.kind,
-                        true,
-                        tpl.document.paragraphs.len() > 1,
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.load_custom_template(id);
-                        cx.notify();
-                    }))
-                })),
+                .child(
+                    div()
+                        .id("landing-template-strip")
+                        .track_scroll(strip_scroll)
+                        .w_full()
+                        .overflow_x_scroll()
+                        .pb_2()
+                        .pr(px(36.0))
+                        .flex()
+                        .gap_3()
+                        .children(templates.iter().map(|tpl| {
+                            let id = tpl.id.clone();
+                            render_template_card(
+                                SharedString::from(format!("landing-tpl-{}", tpl.id)),
+                                &tpl.name,
+                                &tpl.description,
+                                tpl.kind,
+                                false,
+                                tpl.id == "mfr-meeting"
+                                    || tpl.id == "trip-report"
+                                    || tpl.id == "after-action-report",
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_template(&id);
+                                cx.notify();
+                            }))
+                        }))
+                        .children(custom_templates.iter().map(|tpl| {
+                            let id = tpl.id;
+                            let desc = if tpl.description.trim().is_empty() {
+                                "Saved custom template".to_string()
+                            } else {
+                                tpl.description.clone()
+                            };
+                            render_template_card(
+                                SharedString::from(format!("landing-custom-tpl-{id}")),
+                                &tpl.name,
+                                &desc,
+                                tpl.document.kind,
+                                true,
+                                tpl.document.paragraphs.len() > 1,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_custom_template(id);
+                                cx.notify();
+                            }))
+                        })),
+                )
+                // Subtle right-edge scroll affordance button for mouse users
+                .child(
+                    div()
+                        .id("landing-strip-edge-next")
+                        .absolute()
+                        .top(px(40.0))
+                        .right(px(4.0))
+                        .size(px(28.0))
+                        .rounded_full()
+                        .bg(t.bg_elevated.opacity(0.92))
+                        .border_1()
+                        .border_color(t.border_strong())
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(t.text_primary)
+                        .hover(move |s| {
+                            s.bg(t.bg_hover)
+                                .border_color(t.accent_border())
+                                .text_color(t.accent)
+                        })
+                        .cursor_pointer()
+                        .child("\u{203a}")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.landing.scroll_templates_by(-392.0);
+                            cx.notify();
+                        })),
+                ),
         )
 }
 
@@ -655,7 +767,7 @@ fn render_template_card(
                         .text_size(px(11.0))
                         .line_height(px(14.0))
                         .text_color(t.text_muted)
-                        .child(subtitle.to_string()),
+                        .child(clamp_card_description(subtitle, 52)),
                 )
                 .child(
                     div()
@@ -1172,6 +1284,7 @@ fn render_recent_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.accent)
                         .hover(move |s| s.bg(t.accent).text_color(t.on_accent))
+                        .cursor_pointer()
                         .child("Open")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1191,6 +1304,7 @@ fn render_recent_row(
                         .text_xs()
                         .text_color(t.text_muted)
                         .hover(move |s| s.text_color(t.text_primary).border_color(t.accent.opacity(0.5)))
+                        .cursor_pointer()
                         .child("Duplicate")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1210,6 +1324,7 @@ fn render_recent_row(
                         .text_xs()
                         .text_color(t.text_muted)
                         .hover(move |s| s.text_color(t.error).border_color(t.error.opacity(0.5)))
+                        .cursor_pointer()
                         .child("Delete")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1218,6 +1333,22 @@ fn render_recent_row(
                         })),
                 ),
         )
+}
+
+/// Truncates a template card description cleanly at a word boundary with `\u{2026}` so
+/// 2-line cards never clip text mid-word or mid-sentence.
+pub fn clamp_card_description(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let budget = max_chars.saturating_sub(1);
+    let prefix: String = normalized.chars().take(budget).collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if idx > budget / 2 => prefix[..idx].trim_end_matches([',', '.', ';', ':']),
+        _ => prefix.trim_end_matches([',', '.', ';', ':']),
+    };
+    format!("{trimmed}\u{2026}")
 }
 
 fn nav_button(id: &'static str, label: &'static str, t: Theme) -> gpui::Stateful<gpui::Div> {
@@ -1301,5 +1432,15 @@ mod tests {
         );
         assert_eq!(parse_cli_mfr_arg(["mfr-app", "--version"]), None);
         assert_eq!(parse_cli_mfr_arg(["mfr-app", "notes.txt"]), None);
+    }
+
+    #[test]
+    fn clamp_card_description_adds_clean_word_boundary_ellipsis() {
+        assert_eq!(clamp_card_description("Short text", 52), "Short text");
+        let long = "Standard AFH 33-337 memorandum with FROM:, Authority Line, and full 3-line signature block.";
+        let clamped = clamp_card_description(long, 52);
+        assert!(clamped.ends_with('\u{2026}'));
+        assert!(clamped.chars().count() <= 52);
+        assert!(!clamped.contains(",\u{2026}"));
     }
 }

@@ -171,7 +171,10 @@ impl Field {
             Block::Attachments => Field::Attachments,
             Block::CourtesyCopies => Field::CourtesyCopies,
             Block::Distribution => Field::Distribution,
-            Block::Paragraph(_) => return None,
+            Block::Paragraph(_)
+            | Block::IndHeading(_)
+            | Block::IndParagraph(..)
+            | Block::IndSignature(_) => return None,
         })
     }
 
@@ -875,7 +878,7 @@ impl EditorPane {
                 move |this, _, _, cx| {
                     this.update_workspace(cx, |ws| {
                         let author = ws.cached_people.iter().find(|p| p.is_default_author).cloned();
-                        ws.document.set_document_kind(kind, author.as_ref());
+                        ws.document.set_document_kind_with_roster(kind, author.as_ref(), &ws.cached_people);
                     });
                     this.force_sync_fields(cx);
                 },
@@ -1041,6 +1044,10 @@ impl EditorPane {
             .signature
             .as_ref()
             .is_some_and(|s| s.electronic_signed_stamp);
+        let dual_stamped = doc
+            .dual_signature_left
+            .as_ref()
+            .is_some_and(|s| s.electronic_signed_stamp);
         let controls = chips([
             chip("sig-toggle", if has_sig { "Remove signature" } else { "+ Signature" }, false, t)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1073,7 +1080,19 @@ impl EditorPane {
                     });
                     this.force_sync_fields(cx);
                 })),
-        ]);
+        ])
+        .when(has_dual, |el| {
+            el.child(
+                chip("dual-swap", "Swap Left ↔ Right", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.update_doc(cx, |d| {
+                            crate::modals::people::swap_dual_signatures(d);
+                        });
+                        this.force_sync_fields(cx);
+                    },
+                )),
+            )
+        });
         div()
             .flex()
             .flex_col()
@@ -1085,10 +1104,28 @@ impl EditorPane {
                     .child(self.field_row(Field::SigOrg, t, window, cx))
             })
             .when(has_dual, |el| {
-                el.child(sub_header("Junior signer (left margin)", t))
-                    .child(self.field_row(Field::DualName, t, window, cx))
-                    .child(self.field_row(Field::DualTitle, t, window, cx))
-                    .child(self.field_row(Field::DualOrg, t, window, cx))
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(sub_header("Junior signer (left margin)", t))
+                        .child(
+                            chip("dual-sig-stamp", "//SIGNED//", dual_stamped, t).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_doc(cx, |d| {
+                                        let s = sig_mut(&mut d.dual_signature_left);
+                                        s.electronic_signed_stamp = !s.electronic_signed_stamp;
+                                    });
+                                    this.force_sync_fields(cx);
+                                }),
+                            ),
+                        ),
+                )
+                .child(self.field_row(Field::DualName, t, window, cx))
+                .child(self.field_row(Field::DualTitle, t, window, cx))
+                .child(self.field_row(Field::DualOrg, t, window, cx))
             })
     }
 }

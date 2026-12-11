@@ -28,7 +28,7 @@ use crate::mfr_file::{
 use crate::modals::palette::{build_mcp_config_json, resolve_mcp_binary_path};
 use crate::modals::people::rank_and_filter_people;
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
-use crate::theme::Theme;
+use crate::theme::{Theme, format_shortcut, render_footer_hint, render_keycap};
 
 /// Selectable branches for the inline Person Add/Edit form.
 const SELECTABLE_BRANCHES: &[Branch] = &[
@@ -1203,10 +1203,10 @@ impl SettingsModal {
                         let id = person.id;
                         let person_for_edit = person.clone();
                         let heading = format!(
-                            "{} {}, {:?}",
+                            "{}, {}, {}",
                             person.uppercase_full_name(),
                             person.rank_signature_display(),
-                            person.branch
+                            person.branch.as_str()
                         );
                         let sub_parts: Vec<String> = [
                             (!person.duty_title.is_empty()).then(|| person.duty_title.clone()),
@@ -1425,22 +1425,34 @@ impl SettingsModal {
                         .items_center()
                         .gap_2()
                         .child(
-                            secondary_button("settings-save-mfr", "Save .mfr (⌘S)", t)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsModalEvent::SaveMfrFile);
-                                })),
+                            secondary_button(
+                                "settings-save-mfr",
+                                format!("Save .mfr ({})", format_shortcut("Cmd/Ctrl+S")),
+                                t,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsModalEvent::SaveMfrFile);
+                            })),
                         )
                         .child(
-                            secondary_button("settings-save-as-mfr", "Save As .mfr… (⇧⌘S)", t)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsModalEvent::SaveMfrFileAs);
-                                })),
+                            secondary_button(
+                                "settings-save-as-mfr",
+                                format!("Save As .mfr… ({})", format_shortcut("Cmd/Ctrl+Shift+S")),
+                                t,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsModalEvent::SaveMfrFileAs);
+                            })),
                         )
                         .child(
-                            secondary_button("settings-open-mfr", "Open .mfr… (⌘O)", t)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsModalEvent::OpenMfrFile);
-                                })),
+                            secondary_button(
+                                "settings-open-mfr",
+                                format!("Open .mfr… ({})", format_shortcut("Cmd/Ctrl+O")),
+                                t,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsModalEvent::OpenMfrFile);
+                            })),
                         ),
                 ),
             )
@@ -1456,12 +1468,12 @@ impl Render for SettingsModal {
             .id("settings-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000088))
+            .p(px(20.0))
+            .bg(t.backdrop())
             .occlude()
             .flex()
             .justify_center()
-            .items_start()
-            .pt(px(56.0))
+            .items_center()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
@@ -1480,10 +1492,12 @@ impl Render for SettingsModal {
                 div()
                     .id("settings-dialog")
                     .w(px(720.0))
-                    .max_h(px(640.0))
+                    .max_w_full()
+                    .h(px(580.0))
+                    .max_h_full()
                     .bg(t.bg_elevated)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(t.border_strong())
                     .rounded(px(10.0))
                     .shadow_lg()
                     .flex()
@@ -1629,17 +1643,15 @@ impl Render for SettingsModal {
                     .child(
                         div()
                             .px_5()
-                            .py_2()
+                            .py(px(8.0))
                             .bg(t.bg_panel)
                             .border_t_1()
-                            .border_color(t.border)
+                            .border_color(t.border_subtle())
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
-                            .text_color(t.text_muted)
-                            .child("Esc Close")
-                            .child("Cmd/Ctrl+,"),
+                            .child(render_footer_hint("Esc", "Close", t))
+                            .child(render_keycap(format_shortcut("Cmd/Ctrl+,"), t)),
                     ),
             )
     }

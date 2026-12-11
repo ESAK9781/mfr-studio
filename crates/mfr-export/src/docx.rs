@@ -9,8 +9,8 @@ use mfr_core::{
 };
 use mfr_layout::{
     FlowAnchor, LETTERHEAD_SEAL_CORRIDOR_PT, LayoutMetrics, SEAL_RECT, UNIT_SEAL_RECT,
-    address_columns, continuation_text_top, layout_document_at, line_height_pt, text_width_pt,
-    wrap_text,
+    address_columns, continuation_text_top, layout_document_at, line_height_pt,
+    single_signature_x_pt, text_width_pt, wrap_text,
 };
 
 use crate::{
@@ -225,18 +225,6 @@ impl DocxContext {
         self.printable_twips() as f32 / TWIPS_PER_PT
     }
 
-    /// AFH 33-337 p. 171: a single signer whose name line does not fit between 4.5" and the
-    /// right margin moves the whole block left (as in the layout engine).
-    fn shifted_sig_indent(&self, sig: &SignatureBlock) -> u32 {
-        let name_w = self.text_twips(sig.name_line.trim());
-        let indent = self.sig_indent();
-        if indent + name_w > self.printable_twips() {
-            self.printable_twips().saturating_sub(name_w)
-        } else {
-            indent
-        }
-    }
-
     /// Closes page 1's section right before `anchor` when the layout engine starts page 2
     /// there (natural overflow), so continuation pages get 1" margins.
     fn natural_break_before(&self, out: &mut String, anchor: FlowAnchor) {
@@ -292,6 +280,22 @@ impl DocxContext {
 
     fn one_line(&self) -> u32 {
         self.line_height_twips
+    }
+
+    /// Indent (from the left margin) of a lone signature block and its authority line:
+    /// 4.5", or further left when the name line would not fit on one line before the right
+    /// margin (AFH 33-337 p. 171). Same rule as the layout engine.
+    /// Uses the current section's margins (1" once page 1's section has been closed).
+    fn single_signature_indent(&self, name_line: &str) -> u32 {
+        let (left, right) = if self.on_continuation_margins() {
+            (CONTINUATION_MARGIN_TWIPS, CONTINUATION_MARGIN_TWIPS)
+        } else {
+            (self.left_twips, self.right_twips)
+        };
+        let left_pt = left as f32 / TWIPS_PER_PT;
+        let right_pt = (LETTER_WIDTH_TWIPS - right) as f32 / TWIPS_PER_PT;
+        let x_pt = single_signature_x_pt(name_line, left_pt, right_pt, self.font_size_pt);
+        pt_to_twips(x_pt).saturating_sub(left)
     }
 
     fn lines(&self, n: u32) -> u32 {
@@ -503,7 +507,6 @@ fn build_standard_memo_body(out: &mut String, doc: &MfrDocument, ctx: &DocxConte
         doc.dual_signature_left.as_ref(),
         doc.signature.as_ref(),
         ctx,
-        false,
     );
 
     // 9. Closing elements (Attachments, cc:, DISTRIBUTION:, AFD, overflow list pages, Indorsements).
@@ -541,13 +544,12 @@ fn build_explanatory_note_body(
     let has_sig = doc.signature.is_some();
     write_body_paragraphs(out, &doc.paragraphs, ctx, has_sig, true);
 
-    let has_sig_section = write_authority_and_signatures(
+    let has_sig_section = write_note_signoff(
         out,
-        None,
-        None,
+        doc.dual_signature_left.as_ref(),
         doc.signature.as_ref(),
+        None,
         ctx,
-        true,
     );
 
     write_closing_elements(out, doc, ctx, has_sig_section, pages);
@@ -581,31 +583,71 @@ fn build_compact_note_body(out: &mut String, doc: &MfrDocument, ctx: &DocxContex
 
     // Last name, then the `DD Mmm` date, immediately below the text at 4.5" (as in the layout).
     let short_date = doc.date.format("%-d %b").to_string();
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(sig) = &doc.signature {
-        if sig.electronic_signed_stamp {
-            lines.push("//SIGNED//".into());
-        }
-        let last_name = extract_last_name(&sig.name_line);
-        if !last_name.is_empty() {
-            lines.push(last_name);
-        }
+    write_note_signoff(
+        out,
+        doc.dual_signature_left.as_ref(),
+        doc.signature.as_ref(),
+        Some(&short_date),
+        ctx,
+    );
+}
+
+/// Last-name sign-off of the note MFRs (AFH 33-337 p. 188), directly below the text: an
+/// optional `//SIGNED//` row, the last name(s) and, for compact notes, the `DD Mmm` date.
+/// The primary signer sits at 4.5"; an optional junior signer signs at the left margin on
+/// the same rows. Returns `true` when anything was written.
+fn write_note_signoff(
+    out: &mut String,
+    junior: Option<&SignatureBlock>,
+    primary: Option<&SignatureBlock>,
+    date: Option<&str>,
+    ctx: &DocxContext,
+) -> bool {
+    let name_of = |s: Option<&SignatureBlock>| s.map(|s| extract_last_name(&s.name_line));
+    let stamped = |s: Option<&SignatureBlock>| s.is_some_and(|s| s.electronic_signed_stamp);
+    // (junior text, primary text) per row.
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if stamped(junior) || stamped(primary) {
+        let stamp = |s: Option<&SignatureBlock>| {
+            if stamped(s) { "//SIGNED//".to_string() } else { String::new() }
+        };
+        rows.push((stamp(junior), stamp(primary)));
     }
-    lines.push(short_date);
-    let last = lines.len() - 1;
-    for (idx, line) in lines.iter().enumerate() {
-        write_paragraph(
-            out,
-            &ParaSpec {
-                indent_left: ctx.sig_indent(),
-                keep_next: idx < last,
-                keep_lines: true,
-                ..Default::default()
+    if junior.is_some() || primary.is_some() {
+        rows.push((name_of(junior).unwrap_or_default(), name_of(primary).unwrap_or_default()));
+    }
+    if let Some(date) = date {
+        rows.push((
+            if junior.is_some() { date.to_string() } else { String::new() },
+            if primary.is_some() || junior.is_none() { date.to_string() } else { String::new() },
+        ));
+    }
+    let last = rows.len().saturating_sub(1);
+    for (idx, (j, p)) in rows.iter().enumerate() {
+        let spec = ParaSpec {
+            indent_left: if junior.is_none() { ctx.sig_indent() } else { 0 },
+            tabs: if junior.is_some() && primary.is_some() {
+                vec![TabStop::left(ctx.sig_indent())]
+            } else {
+                Vec::new()
             },
-            &[RunSpec::plain(line)],
-            ctx,
-        );
+            keep_next: idx < last,
+            keep_lines: true,
+            ..Default::default()
+        };
+        let mut runs: Vec<RunSpec<'_>> = Vec::new();
+        if junior.is_some() {
+            runs.push(RunSpec::plain(j));
+        }
+        if junior.is_some() && primary.is_some() {
+            runs.push(RunSpec::tab());
+        }
+        if primary.is_some() || junior.is_none() {
+            runs.push(RunSpec::plain(p));
+        }
+        write_paragraph(out, &spec, &runs, ctx);
     }
+    !rows.is_empty()
 }
 
 fn write_references(out: &mut String, doc: &MfrDocument, ctx: &DocxContext) {
@@ -789,13 +831,13 @@ fn write_authority_and_signatures(
     dual_left: Option<&SignatureBlock>,
     primary: Option<&SignatureBlock>,
     ctx: &DocxContext,
-    compact_explanatory: bool,
 ) -> bool {
     let authority = authority_line.map(str::trim).filter(|s| !s.is_empty());
     let has_any_sig = primary.is_some() || dual_left.is_some();
-    // A long single signer's block (and its authority line) moves left (p. 171).
+    // A lone signer whose name line is too long moves the whole block (and the authority
+    // line) left of 4.5" (p. 171); with dual signatures the columns stay at 1.0" / 4.5".
     let sig_indent = match (dual_left, primary) {
-        (None, Some(sig)) if !compact_explanatory => ctx.shifted_sig_indent(sig),
+        (None, Some(sig)) => ctx.single_signature_indent(&sig.name_line),
         _ => ctx.sig_indent(),
     };
 
@@ -806,7 +848,7 @@ fn write_authority_and_signatures(
                 out,
                 &ParaSpec {
                     space_before: ctx.one_line(),
-                    indent_left: ctx.sig_indent(),
+                    indent_left: sig_indent,
                     keep_lines: true,
                     ..Default::default()
                 },
@@ -835,34 +877,19 @@ fn write_authority_and_signatures(
         );
     }
 
-    // Standard memos: 5th line below last text / authority line (4 blank lines before name,
-    // or 3 blank lines before //SIGNED//). Explanatory notes: last name only, on the line
-    // immediately below the text (p. 188).
-    let blank_lines_before_name = if compact_explanatory { 0 } else { 4 };
+    // 5th line below last text / authority line (4 blank lines before name, or 3 blank lines
+    // before //SIGNED//).
+    let blank_lines_before_name = 4;
 
     match (dual_left, primary) {
         (Some(left_sig), Some(right_sig)) => {
             write_dual_signature_table(out, left_sig, right_sig, blank_lines_before_name, ctx);
         }
         (None, Some(sig)) => {
-            write_single_signature_block(
-                out,
-                sig,
-                sig_indent,
-                blank_lines_before_name,
-                compact_explanatory,
-                ctx,
-            );
+            write_single_signature_block(out, sig, sig_indent, blank_lines_before_name, ctx);
         }
         (Some(sig), None) => {
-            write_single_signature_block(
-                out,
-                sig,
-                0,
-                blank_lines_before_name,
-                compact_explanatory,
-                ctx,
-            );
+            write_single_signature_block(out, sig, 0, blank_lines_before_name, ctx);
         }
         (None, None) => {}
     }
@@ -870,12 +897,7 @@ fn write_authority_and_signatures(
     true
 }
 
-fn signature_lines(sig: &SignatureBlock, compact_explanatory: bool) -> Vec<String> {
-    // AFH 33-337 p. 188: explanatory notes are signed with the last name only.
-    if compact_explanatory {
-        let last = extract_last_name(&sig.name_line);
-        return if last.is_empty() { Vec::new() } else { vec![last] };
-    }
+fn signature_lines(sig: &SignatureBlock) -> Vec<String> {
     let mut lines = Vec::new();
     for line in [
         Some(sig.name_line.trim()),
@@ -897,10 +919,9 @@ fn write_single_signature_block(
     sig: &SignatureBlock,
     base_indent_twips: u32,
     blank_lines_before_name: u32,
-    compact_explanatory: bool,
     ctx: &DocxContext,
 ) {
-    let lines = signature_lines(sig, compact_explanatory);
+    let lines = signature_lines(sig);
     let mut next_before = ctx.lines(blank_lines_before_name);
 
     if sig.electronic_signed_stamp {
@@ -1011,7 +1032,7 @@ fn write_dual_cell_paragraphs(
     blank_lines_before_name: u32,
     ctx: &DocxContext,
 ) {
-    let lines = signature_lines(sig, false);
+    let lines = signature_lines(sig);
     let mut next_before = ctx.lines(blank_lines_before_name);
 
     if align_with_stamp_row {
@@ -1336,7 +1357,7 @@ fn write_decision_block(
     }
 
     if let Some(sig) = &decision.signature {
-        write_single_signature_block(out, sig, ctx.shifted_sig_indent(sig), 4, false, ctx);
+        write_single_signature_block(out, sig, ctx.single_signature_indent(&sig.name_line), 4, ctx);
     }
 }
 
@@ -1653,7 +1674,7 @@ fn write_indorsement(
     write_body_paragraphs(out, &ind.paragraphs, ctx, ind.signature.is_some(), false);
 
     if let Some(sig) = &ind.signature {
-        write_single_signature_block(out, sig, ctx.shifted_sig_indent(sig), 4, false, ctx);
+        write_single_signature_block(out, sig, ctx.single_signature_indent(&sig.name_line), 4, ctx);
     }
 }
 
@@ -3383,6 +3404,122 @@ mod tests {
         let xml = docx_xml(&doc);
         assert!(xml.contains(">MR ON REVERSE</w:t>"));
         assert!(!xml.contains(">15 Oct 26</w:t>"), "record-copy markers carry no date");
+    }
+
+    // ---- Long / dual signature stress matrix ------------------------------------------
+
+    const GENERAL: &str = "MARTEL R. WESTHALLER III, Brigadier General, USAF, MC";
+
+    fn long_sig(name: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line:
+                "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration"
+                    .into(),
+            organization_line: Some(
+                "Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia".into(),
+            ),
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    /// `(left, hanging)` indent twips of the `<w:p>` that contains `text` (`None` when absent).
+    fn para_indent(xml: &str, text: &str) -> Option<(u32, u32)> {
+        let at = xml.find(&format!(">{text}</w:t>"))?;
+        let para = &xml[xml[..at].rfind("<w:p>")?..at];
+        let attr = |name: &str| -> u32 {
+            para.find(name)
+                .and_then(|i| para[i + name.len()..].split('"').next())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        Some((attr("w:left=\""), attr("w:hanging=\"")))
+    }
+
+    fn stress_docx(name: &str, auto_margins: bool, authority: bool) -> MfrDocument {
+        let mut doc = MfrDocument::new_mfr("Long Signature");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.auto_margins = auto_margins;
+        doc.paragraphs = vec![Paragraph::new(0, "Body text.")];
+        doc.authority_line = authority.then(|| "FOR THE COMMANDER".to_string());
+        doc.signature = Some(long_sig(name));
+        doc
+    }
+
+    #[test]
+    fn docx_long_single_name_shifts_block_and_authority_left_of_4_5_inches() {
+        for auto in [true, false] {
+            let doc = stress_docx(GENERAL, auto, true);
+            let xml = docx_xml(&doc);
+            let ctx_left = pt_to_twips(mfr_layout::compute_layout_metrics(&doc).margins.left_pt);
+            let ctx_right = pt_to_twips(mfr_layout::compute_layout_metrics(&doc).margins.right_pt);
+            let printable = LETTER_WIDTH_TWIPS - ctx_left - ctx_right;
+            let (name_left, name_hang) = para_indent(&xml, GENERAL).expect("name para");
+            let base = name_left - name_hang;
+            let width = pt_to_twips(text_width_pt(GENERAL, 12.0));
+            assert!(base + 2 < SIGNATURE_X_TWIPS - ctx_left, "shifted left of 4.5\" (auto={auto})");
+            assert!(base + width <= printable + 2, "name fits before the right margin (auto={auto})");
+            // Title and organization hang from the same shifted x.
+            let (t_left, t_hang) = para_indent(&xml, "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration").unwrap();
+            assert_eq!(t_left - t_hang, base);
+            // Authority line shares the shifted x.
+            assert_eq!(para_indent(&xml, "FOR THE COMMANDER").unwrap().0, base);
+        }
+    }
+
+    #[test]
+    fn docx_short_name_stays_at_4_5_inches_and_wider_than_page_name_goes_to_margin() {
+        let xml = docx_xml(&stress_docx("JOHN A. DOE", false, true));
+        let (l, h) = para_indent(&xml, "JOHN A. DOE").unwrap();
+        assert_eq!(l - h, SIGNATURE_X_TWIPS - 1440);
+        let huge = format!("{} III, Lieutenant General, USAF, MC", "WESTHALLER-MONTGOMERY".repeat(2));
+        let xml = docx_xml(&stress_docx(&huge, false, true));
+        let (l, h) = para_indent(&xml, &huge).unwrap();
+        assert_eq!(l - h, 0, "block starts at the left margin");
+        assert!(h > 0, "wrapped name hangs under the 3rd character");
+        assert_eq!(para_indent(&xml, "FOR THE COMMANDER").unwrap().0, 0);
+    }
+
+    #[test]
+    fn docx_dual_signature_columns_keep_gutter_and_fit_both_margins() {
+        for auto in [true, false] {
+            let mut doc = stress_docx(GENERAL, auto, false);
+            doc.dual_signature_left = Some(long_sig(GENERAL));
+            let xml = docx_xml(&doc);
+            let m = mfr_layout::compute_layout_metrics(&doc).margins;
+            let (left, right) = (pt_to_twips(m.left_pt), pt_to_twips(m.right_pt));
+            let printable = LETTER_WIDTH_TWIPS - left - right;
+            let col1 = SIGNATURE_X_TWIPS - left;
+            assert!(xml.contains(&format!("<w:gridCol w:w=\"{col1}\"/>")), "col 1 ends at 4.5\"");
+            assert!(xml.contains(&format!("<w:gridCol w:w=\"{}\"/>", printable - col1)));
+            // Junior cell reserves the 0.25" gutter so its text can never touch column 2.
+            assert!(xml.contains(&format!(
+                "<w:tcMar><w:right w:w=\"{DUAL_SIGNATURE_GUTTER_TWIPS}\" w:type=\"dxa\"/></w:tcMar>"
+            )));
+            // The junior name (wider than its cell) wraps inside it: cell text width < name width.
+            let cell_w = col1 - DUAL_SIGNATURE_GUTTER_TWIPS;
+            assert!(pt_to_twips(text_width_pt(GENERAL, 12.0)) > cell_w);
+            // Both cells hang continuation lines under the 3rd character.
+            let two = pt_to_twips(text_width_pt("MA", 12.0));
+            assert!(xml.matches(&format!("w:left=\"{two}\" w:hanging=\"{two}\"")).count() >= 2);
+        }
+    }
+
+    #[test]
+    fn docx_note_signoff_uses_last_name_for_primary_and_junior() {
+        for kind in [DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+            let mut doc = MfrDocument::new_mfr("Note");
+            doc.kind = kind;
+            doc.paragraphs = vec![Paragraph::new(0, "Verified.")];
+            doc.signature = Some(long_sig(GENERAL));
+            doc.dual_signature_left = Some(long_sig("JANE B. ROE"));
+            let xml = docx_xml(&doc);
+            assert!(xml.contains(">WESTHALLER</w:t>"));
+            assert!(xml.contains(">ROE</w:t>"));
+            assert!(!xml.contains("Brigadier General"), "no rank line on a note sign-off");
+            assert!(!xml.contains("Deputy Chief of Staff"), "no title line on a note sign-off");
+        }
     }
 
     // ---- Decision memorandum & AFH 33-337 pass-2 regressions -------------------------

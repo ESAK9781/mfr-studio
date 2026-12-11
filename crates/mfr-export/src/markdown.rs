@@ -276,17 +276,19 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
 
     push_paragraphs(&mut out, &doc.paragraphs);
 
-    if let Some(sig) = &doc.signature {
-        // Last-name sign-off only (AFH 33-337 p. 188).
-        let compact_sig = SignatureBlock {
-            name_line: extract_last_name(&sig.name_line),
-            title_or_office_line: String::new(),
-            organization_line: None,
-            electronic_signed_stamp: sig.electronic_signed_stamp,
-            person_id: sig.person_id,
-        };
-        push_signature_blocks(&mut out, None, Some(&compact_sig));
-    }
+    // Last-name sign-off only (AFH 33-337 p. 188), for the junior signer too.
+    let last_name_only = |sig: &SignatureBlock| SignatureBlock {
+        name_line: extract_last_name(&sig.name_line),
+        title_or_office_line: String::new(),
+        organization_line: None,
+        electronic_signed_stamp: sig.electronic_signed_stamp,
+        person_id: sig.person_id,
+    };
+    push_signature_blocks(
+        &mut out,
+        doc.dual_signature_left.as_ref().map(last_name_only).as_ref(),
+        doc.signature.as_ref().map(last_name_only).as_ref(),
+    );
 
     push_closing_lists(&mut out, doc);
     push_afd(&mut out, doc);
@@ -297,21 +299,27 @@ fn render_explanatory_note(doc: &MfrDocument) -> String {
 fn render_compact_note(doc: &MfrDocument) -> String {
     let mut out = String::new();
     let short_day_mon = doc.date.format("%-d %b").to_string();
-    let signoff = match &doc.signature {
-        Some(sig) => {
-            let last_name = extract_last_name(&sig.name_line);
-            let stamp = if sig.electronic_signed_stamp {
-                "//SIGNED// "
-            } else {
-                ""
-            };
-            if last_name.is_empty() {
-                format!("{stamp}{short_day_mon}")
-            } else {
-                format!("{stamp}{}, {short_day_mon}", esc(&last_name))
-            }
-        }
-        None => short_day_mon,
+    // Junior signer first (left margin), then the primary signer, then the date.
+    let signers: Vec<&SignatureBlock> = doc
+        .dual_signature_left
+        .iter()
+        .chain(doc.signature.iter())
+        .collect();
+    let stamp = if signers.iter().any(|s| s.electronic_signed_stamp) {
+        "//SIGNED// "
+    } else {
+        ""
+    };
+    let names: Vec<String> = signers
+        .iter()
+        .map(|s| extract_last_name(&s.name_line))
+        .filter(|n| !n.is_empty())
+        .map(|n| esc(&n))
+        .collect();
+    let signoff = if names.is_empty() {
+        format!("{stamp}{short_day_mon}")
+    } else {
+        format!("{stamp}{}, {short_day_mon}", names.join(" / "))
     };
 
     let non_empty: Vec<String> = doc
@@ -573,6 +581,42 @@ fn push_afd(out: &mut String, doc: &MfrDocument) {
             } else {
                 out.push_str(&format!("\n`{trimmed}`\n"));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+    use mfr_core::Paragraph;
+
+    fn sig(name: &str) -> SignatureBlock {
+        SignatureBlock {
+            name_line: name.into(),
+            title_or_office_line: "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements".into(),
+            organization_line: Some("Headquarters Air Combat Command".into()),
+            electronic_signed_stamp: false,
+            person_id: None,
+        }
+    }
+
+    #[test]
+    fn long_dual_signatures_share_one_table_row_and_notes_sign_last_names() {
+        let mut doc = MfrDocument::new_mfr("Sig");
+        doc.kind = DocumentKind::OfficialMemo;
+        doc.paragraphs = vec![Paragraph::new(0, "Body.")];
+        doc.signature = Some(sig("MARTEL R. WESTHALLER III, Brigadier General, USAF, MC"));
+        doc.dual_signature_left = Some(sig("JANE B. ROE, Colonel, USAF"));
+        let md = MarkdownExporter.render(&doc);
+        let row = md.lines().find(|l| l.contains("ROE")).expect("table row");
+        assert!(row.find("ROE").unwrap() < row.find("WESTHALLER").unwrap(), "junior left, senior right");
+        assert_eq!(md.matches("Deputy Chief of Staff").count(), 2);
+
+        for kind in [DocumentKind::MfrExplanatoryNote, DocumentKind::MfrCompactNote] {
+            doc.kind = kind;
+            let md = MarkdownExporter.render(&doc);
+            assert!(md.contains("ROE") && md.contains("WESTHALLER"), "{md}");
+            assert!(!md.contains("Brigadier") && !md.contains("Deputy Chief"), "{md}");
         }
     }
 }

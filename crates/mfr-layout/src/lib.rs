@@ -67,7 +67,7 @@ pub const AUTO_FIT_FONT_SIZES_PT: [f32; 3] = [12.0, 11.0, 10.0];
 /// Spacing between a paragraph label and its text (two spaces).
 const LABEL_SEPARATOR: &str = "  ";
 /// Gap between the junior (left) signature column and the primary column.
-const DUAL_SIGNATURE_GUTTER_PT: f32 = 0.25 * INCH_PT;
+pub const DUAL_SIGNATURE_GUTTER_PT: f32 = 0.25 * INCH_PT;
 /// First text line of an Explanatory / Compact Note MFR: the standard 1" top margin.
 pub const NOTE_TOP_PT: f32 = 1.0 * INCH_PT;
 /// Space between columns when two or three office symbols share a `MEMORANDUM FOR` line.
@@ -1424,6 +1424,19 @@ fn paragraph_blocks_as(paragraphs: &[Paragraph], ctx: &Ctx, kinds: TextKinds) ->
         .collect()
 }
 
+/// Left edge of a lone signature block (and its authority line): 4.5", or further left when
+/// `name_line` would not fit on one line between 4.5" and `right_edge` (AFH 33-337 p. 171).
+/// Never left of `left`; a name wider than the printable width wraps there under a hanging
+/// indent instead. Shared by the layout, the exporters and the inline editor.
+pub fn single_signature_x_pt(name_line: &str, left: f32, right_edge: f32, font_size_pt: f32) -> f32 {
+    let name_w = text_width_pt(name_line.trim(), font_size_pt);
+    if SIGNATURE_X_PT + name_w > right_edge {
+        (right_edge - name_w).max(left)
+    } else {
+        SIGNATURE_X_PT
+    }
+}
+
 /// Signature block rows at `x`, wrapping long lines under the 3rd character of the line above.
 fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, right: f32) -> Vec<Piece> {
     let mut rows = Vec::new();
@@ -1432,7 +1445,7 @@ fn signature_rows(ctx: &Ctx, kind: ElementKind, sig: &SignatureBlock, x: f32, ri
         Some(sig.title_or_office_line.as_str()),
         sig.organization_line.as_deref(),
     ];
-    for text in texts.into_iter().flatten().filter(|t| !t.is_empty()) {
+    for text in texts.into_iter().flatten().map(str::trim).filter(|t| !t.is_empty()) {
         let indent: String = text.chars().take(2).collect();
         let cont_x = x + ctx.width(&indent);
         for (i, t) in wrap_text(text, right - x, right - cont_x, ctx.size)
@@ -1464,12 +1477,7 @@ impl SigSpec {
 /// AFH 33-337 p. 171: a name line too long to fit between 4.5" and the right margin moves
 /// the whole (single) signature block left rather than wrapping the name.
 fn shifted_signature_x(ctx: &Ctx, sig: &SignatureBlock) -> f32 {
-    let name_w = ctx.width(sig.name_line.trim());
-    if SIGNATURE_X_PT + name_w > ctx.right_edge {
-        (ctx.right_edge - name_w).max(ctx.left)
-    } else {
-        SIGNATURE_X_PT
-    }
+    single_signature_x_pt(&sig.name_line, ctx.left, ctx.right_edge, ctx.size)
 }
 
 fn signature_block(
