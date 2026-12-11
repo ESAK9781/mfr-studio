@@ -43,7 +43,7 @@ All layout, automation, and linter rules are grounded in **AFH 33-337, Chapter 1
 - **Letterhead** (Page 1 only, toggleable between *Computer-Generated*, *Pre-Printed Paper Reserve*, and *Plain Bond*):
   - Line 1: `DEPARTMENT OF THE AIR FORCE` centered `0.625"` (5/8") from top, `12 pt` Copperplate Gothic Bold.
   - Line 2: `[APPROVED ORGANIZATIONAL LETTERHEAD]` centered `3 pt` below Line 1, `10.5 pt` Copperplate Gothic Bold.
-  - Optional seal positioned at upper left (`0.5"`–`1.5"`, 1" square). The packaged public-domain Department of the Air Force seal (`assets/daf_seal.png`, embedded via `include_bytes!`) is used by default; users may upload a PNG/JPEG unit seal (Settings → Defaults & Header), copied to the app data `seals/` folder and referenced by `LetterheadConfig::custom_seal_path`. PDF export embeds it as an `/Image` XObject (alpha `/SMask`), DOCX as `word/media/seal.*`.
+  - Optional seal positioned at upper left (`0.5"`–`1.5"`, 1" square). The packaged public-domain Department of the Air Force seal (`assets/daf_seal.png`, embedded via `include_bytes!`) is used by default; users may upload a PNG/JPEG replacement (Settings → Defaults & Header), copied to the app data `seals/` folder and referenced by `LetterheadConfig::custom_seal_path` (replaces the DAF seal). An optional separate unit seal (`LetterheadConfig::unit_seal_path`) is drawn at the mirrored upper-right position (`UNIT_SEAL_RECT`). PDF export embeds it as an `/Image` XObject (alpha `/SMask`), DOCX as `word/media/seal.*`.
 - **Dynamic Margins (AFH 33-337 p. 163)**:
   - `≥ 20 lines`: `1.0"` left, right, bottom.
   - `10–19 lines`: `1.0"` to `1.5"` (default auto: `1.25"`).

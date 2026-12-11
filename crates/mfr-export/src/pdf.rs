@@ -92,6 +92,18 @@ impl PdfExporter {
             .as_ref()
             .and_then(|img| img.alpha.as_ref())
             .map(|_| alloc.next());
+        // Optional right-hand unit seal: only drawn when its file loads (no fallback image).
+        let unit_image = rendered
+            .pages
+            .iter()
+            .any(|p| p.unit_seal.is_some())
+            .then(|| PdfImage::for_unit_seal(doc.letterhead.unit_seal_path.as_deref()))
+            .flatten();
+        let unit_id = unit_image.as_ref().map(|_| alloc.next());
+        let unit_mask_id = unit_image
+            .as_ref()
+            .and_then(|img| img.alpha.as_ref())
+            .map(|_| alloc.next());
 
         // Pre-allocate optional unsigned AcroForm /Sig widget annotations per SignatureRect.
         let mut sig_widgets: Vec<ReservedSigWidget> = Vec::new();
@@ -187,7 +199,7 @@ impl PdfExporter {
 
         // Pages & Content Streams.
         for (i, page) in rendered.pages.iter().enumerate() {
-            let content_buf = render_page_content(page, seal_image.as_ref());
+            let content_buf = render_page_content(page, seal_image.as_ref(), unit_image.as_ref());
             pdf.stream(content_ids[i], content_buf.as_slice());
 
             let mut pdf_page = pdf.page(page_ids[i]);
@@ -201,8 +213,18 @@ impl PdfExporter {
             }
 
             let mut resources = pdf_page.resources();
-            if let (Some(id), Some(_)) = (seal_id, page.seal) {
-                resources.x_objects().pair(Name(b"Seal"), id);
+            {
+                let daf = seal_id.zip(page.seal);
+                let unit = unit_id.zip(page.unit_seal);
+                if daf.is_some() || unit.is_some() {
+                    let mut xobjects = resources.x_objects();
+                    if let Some((id, _)) = daf {
+                        xobjects.pair(Name(b"Seal"), id);
+                    }
+                    if let Some((id, _)) = unit {
+                        xobjects.pair(Name(b"UnitSeal"), id);
+                    }
+                }
             }
             let mut fonts = resources.fonts();
             fonts.pair(Name(b"F1"), font_times_roman_id);
@@ -216,6 +238,9 @@ impl PdfExporter {
         // Seal image XObject (+ alpha soft mask).
         if let (Some(img), Some(id)) = (&seal_image, seal_id) {
             write_seal_image(&mut pdf, id, seal_mask_id, img);
+        }
+        if let (Some(img), Some(id)) = (&unit_image, unit_id) {
+            write_seal_image(&mut pdf, id, unit_mask_id, img);
         }
 
         // Reserved Unsigned Signature Field Widgets & Empty Normal Appearance Streams.
@@ -306,14 +331,21 @@ fn write_standard_type1_font(pdf: &mut Pdf, id: Ref, base_font: &[u8]) {
         .encoding_predefined(Name(b"WinAnsiEncoding"));
 }
 
-fn render_page_content(page: &RenderedPage, seal_image: Option<&PdfImage>) -> pdf_writer::Buf {
+fn render_page_content(
+    page: &RenderedPage,
+    seal_image: Option<&PdfImage>,
+    unit_image: Option<&PdfImage>,
+) -> pdf_writer::Buf {
     let mut content = Content::new();
     // AFH 33-337 specifies black ink (#000000) for all text and graphic elements.
     content.set_fill_gray(0.0);
     content.set_stroke_gray(0.0);
 
     if let (Some(seal), Some(img)) = (page.seal, seal_image) {
-        draw_seal_image(&mut content, seal, img, page.height_pt);
+        draw_seal_image(&mut content, Name(b"Seal"), seal, img, page.height_pt);
+    }
+    if let (Some(seal), Some(img)) = (page.unit_seal, unit_image) {
+        draw_seal_image(&mut content, Name(b"UnitSeal"), seal, img, page.height_pt);
     }
 
     for elem in &page.elements {
@@ -382,8 +414,14 @@ fn resolve_element_x_and_width(elem: &RenderedElement) -> (f32, f32) {
     }
 }
 
-/// Paints the seal image (aspect-preserving, centered) inside the layout `seal` rect.
-fn draw_seal_image(content: &mut Content, seal: LayoutRect, img: &PdfImage, page_height_pt: f32) {
+/// Paints a seal image (aspect-preserving, centered) inside its layout rect.
+fn draw_seal_image(
+    content: &mut Content,
+    name: Name,
+    seal: LayoutRect,
+    img: &PdfImage,
+    page_height_pt: f32,
+) {
     let (dx, dy, w, h) = img.fit_within(seal.width_pt, seal.height_pt);
     if w <= 0.0 || h <= 0.0 {
         return;
@@ -392,7 +430,7 @@ fn draw_seal_image(content: &mut Content, seal: LayoutRect, img: &PdfImage, page
     let y = page_height_pt - (seal.y_pt + dy + h);
     content.save_state();
     content.transform([w, 0.0, 0.0, h, x, y]);
-    content.x_object(Name(b"Seal"));
+    content.x_object(name);
     content.restore_state();
 }
 
@@ -524,6 +562,7 @@ mod tests {
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
             custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.paragraphs = vec![
             Paragraph::new(
@@ -565,6 +604,7 @@ mod tests {
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
             custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.memorandum_for = vec!["79 FS/CC".into(), "55 FS/CC".into()];
         doc.attention = Some("Maj Thomas Moore".into());
@@ -757,6 +797,54 @@ mod tests {
         // Seal is placed in the 1" square at (0.5", 0.5") from the top-left: 72 0 0 72 36 684.
         let streams = extract_streams(&bytes);
         assert!(streams[0].contains("72 0 0 72 36 684 cm\n/Seal Do"));
+    }
+
+    fn write_test_png(path: &std::path::Path, w: u32, h: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(file, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [10, 20, 30, if i % 2 == 0 { 255 } else { 0 }]).collect();
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
+    }
+
+    #[test]
+    fn unit_seal_is_drawn_upper_right_in_addition_to_the_daf_seal() {
+        let dir = std::env::temp_dir().join(format!("mfr-pdf-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unit = dir.join("unit.png");
+        write_test_png(&unit, 4, 4);
+
+        let mut doc = sample_mfr();
+        doc.letterhead.unit_seal_path = Some(unit.to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        // DAF (color + mask) + unit (color + mask) image XObjects.
+        assert_eq!(image_xobjects(&bytes).len(), 4);
+        let page1 = &extract_streams(&bytes)[0];
+        assert!(page1.contains("72 0 0 72 36 684 cm\n/Seal Do"), "{page1}");
+        // 0.5" from the right edge: 612 - 36 - 72 = 504.
+        assert!(page1.contains("72 0 0 72 504 684 cm\n/UnitSeal Do"), "{page1}");
+        assert!(String::from_utf8_lossy(&bytes).contains("/UnitSeal "));
+
+        // Unit seal works with the DAF seal hidden, and replacing the DAF seal keeps both.
+        doc.letterhead.show_seal = false;
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        let page1 = &extract_streams(&bytes)[0];
+        assert!(!page1.contains("/Seal Do") && page1.contains("/UnitSeal Do"));
+        assert_eq!(image_xobjects(&bytes).len(), 2);
+
+        // Missing unit seal file => nothing drawn (no placeholder, no DAF fallback on the right).
+        doc.letterhead.show_seal = true;
+        doc.letterhead.unit_seal_path = Some(dir.join("gone.png").to_string_lossy().into_owned());
+        let bytes = PdfExporter::new().render(&doc).unwrap();
+        assert!(!extract_streams(&bytes)[0].contains("/UnitSeal"));
+        assert_eq!(image_xobjects(&bytes).len(), 2);
+
+        // Plain bond never shows a unit seal.
+        doc.letterhead.unit_seal_path = Some(unit.to_string_lossy().into_owned());
+        doc.letterhead.mode = LetterheadMode::PlainBond;
+        assert!(image_xobjects(&PdfExporter::new().render(&doc).unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

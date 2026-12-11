@@ -1636,6 +1636,21 @@ impl DocumentCanvas {
                     ),
             );
         }
+        if let Some(rect) = page.unit_seal
+            && let Some(image) = crate::seal::load_cached(f.doc.letterhead.unit_seal_path.as_deref())
+        {
+            // Optional unit seal at the upper right (skipped when the file is gone).
+            paper = paper.child(
+                div()
+                    .id("letterhead-unit-seal")
+                    .absolute()
+                    .left(px(rect.x_pt * s))
+                    .top(px(rect.y_pt * s))
+                    .w(px(rect.width_pt * s))
+                    .h(px(rect.height_pt * s))
+                    .child(img(image).size_full()),
+            );
+        }
         for (el, block) in page.elements.iter().zip(map) {
             if block.is_some() && *block == active {
                 continue;

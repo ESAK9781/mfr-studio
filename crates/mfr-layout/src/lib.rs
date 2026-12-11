@@ -41,6 +41,14 @@ pub const SEAL_RECT: Rect = Rect {
     width_pt: 1.0 * INCH_PT,
     height_pt: 1.0 * INCH_PT,
 };
+/// Optional unit seal at the upper right: mirror of [`SEAL_RECT`] (0.5" from the top and right
+/// edges, 1.0" square).
+pub const UNIT_SEAL_RECT: Rect = Rect {
+    x_pt: LETTER_WIDTH_PT - 0.5 * INCH_PT - 1.0 * INCH_PT,
+    y_pt: 0.5 * INCH_PT,
+    width_pt: 1.0 * INCH_PT,
+    height_pt: 1.0 * INCH_PT,
+};
 /// Continuation-page number: 0.5" from the top, flush right.
 pub const PAGE_NUMBER_TOP_PT: f32 = 0.5 * INCH_PT;
 /// Continuation-page text begins this many lines below the page number.
@@ -195,6 +203,9 @@ pub struct RenderedPage {
     pub is_continuation: bool,
     /// Seal placement (page 1, computer-generated letterhead with seal only).
     pub seal: Option<Rect>,
+    /// Unit seal placement at the upper right (page 1, computer-generated letterhead when a
+    /// unit seal is configured). Renderers skip it if the image file cannot be loaded.
+    pub unit_seal: Option<Rect>,
     pub elements: Vec<RenderedElement>,
 }
 
@@ -285,6 +296,7 @@ pub fn layout_document_at(doc: &MfrDocument, font_size_pt: f32) -> RenderedDocum
             height_pt: LETTER_HEIGHT_PT,
             is_continuation: index > 0,
             seal: None,
+            unit_seal: None,
             elements: Vec::new(),
         })
         .collect();
@@ -411,6 +423,9 @@ fn add_letterhead(doc: &MfrDocument, page: &mut RenderedPage) {
     }
     if doc.letterhead.show_seal {
         page.seal = Some(SEAL_RECT);
+    }
+    if doc.letterhead.unit_seal_path.is_some() {
+        page.unit_seal = Some(UNIT_SEAL_RECT);
     }
 }
 

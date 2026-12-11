@@ -102,10 +102,25 @@ fn letterhead_on_first_page_only() {
     assert!(approx(org.y_pt, dept.y_pt + 12.0 + 3.0));
     assert_eq!(org.font_size_pt, 10.5);
     assert_eq!(r.pages[0].seal, Some(SEAL_RECT));
+    assert_eq!(r.pages[0].unit_seal, None, "no unit seal unless one is configured");
+
+    let mut with_unit = doc.clone();
+    with_unit.letterhead.unit_seal_path = Some("/seals/unit.png".into());
+    let r2 = layout_document(&with_unit);
+    assert_eq!(r2.pages[0].unit_seal, Some(UNIT_SEAL_RECT));
+    assert_eq!(r2.pages[0].seal, Some(SEAL_RECT));
+    // Right-hand seal mirrors the left one and never touches the centered letterhead lines.
+    assert!(approx(UNIT_SEAL_RECT.x_pt + UNIT_SEAL_RECT.width_pt, LETTER_WIDTH_PT - 0.5 * INCH_PT));
+    assert!(dept.x_pt + dept.width_pt < UNIT_SEAL_RECT.x_pt);
+    assert!(SEAL_RECT.x_pt + SEAL_RECT.width_pt < dept.x_pt);
+    // Unit seal is independent of the DAF seal toggle.
+    with_unit.letterhead.show_seal = false;
+    let r3 = layout_document(&with_unit);
+    assert!(r3.pages[0].seal.is_none() && r3.pages[0].unit_seal.is_some());
 
     for page in &r.pages[1..] {
         assert!(page.is_continuation);
-        assert!(page.seal.is_none());
+        assert!(page.seal.is_none() && page.unit_seal.is_none());
         assert!(page.elements.iter().all(|e| !matches!(
             e.kind,
             ElementKind::LetterheadDepartment | ElementKind::LetterheadOrganization
@@ -117,6 +132,9 @@ fn letterhead_on_first_page_only() {
     let r = layout_document(&plain);
     assert!(elements(&r, ElementKind::LetterheadDepartment).is_empty());
     assert!(r.pages[0].seal.is_none());
+    let mut plain_unit = plain.clone();
+    plain_unit.letterhead.unit_seal_path = Some("/seals/unit.png".into());
+    assert!(layout_document(&plain_unit).pages[0].unit_seal.is_none());
     // Date position is unaffected by letterhead mode.
     assert!(approx(first(&r, ElementKind::Date).y_pt, 1.75 * INCH_PT));
 }

@@ -45,10 +45,13 @@ pub struct AppSettings {
     pub department_line: String,
     pub organization_line: String,
     pub show_seal: bool,
-    /// Path of the user's uploaded unit seal (copied into the app data `seals/` directory).
-    /// `None` means the packaged DAF seal.
+    /// Path of an uploaded image (copied into the app data `seals/` directory) that replaces the
+    /// packaged DAF seal on the left. `None` means the packaged DAF seal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_custom_seal_path: Option<String>,
+    /// Path of the uploaded right-hand unit seal (in addition to the DAF seal). `None` = none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_unit_seal_path: Option<String>,
     pub date_format: DateFormat,
     pub auto_margins: bool,
     pub auto_fit_font: bool,
@@ -65,6 +68,7 @@ impl Default for AppSettings {
             organization_line: lh.organization_line,
             show_seal: lh.show_seal,
             default_custom_seal_path: lh.custom_seal_path,
+            default_unit_seal_path: lh.unit_seal_path,
             date_format: DateFormat::MilitaryLong,
             auto_margins: true,
             auto_fit_font: true,
@@ -83,6 +87,7 @@ impl AppSettings {
             organization_line: self.organization_line.clone(),
             show_seal: self.show_seal,
             custom_seal_path: self.default_custom_seal_path.clone(),
+            unit_seal_path: self.default_unit_seal_path.clone(),
         }
     }
 
@@ -1576,7 +1581,8 @@ mod tests {
             department_line: "DEPARTMENT OF THE SPACE FORCE".into(),
             organization_line: "SPACE DELTA 4".into(),
             show_seal: false,
-            default_custom_seal_path: Some("/data/seals/unit.png".into()),
+            default_custom_seal_path: Some("/data/seals/daf.png".into()),
+            default_unit_seal_path: Some("/data/seals/unit.png".into()),
             date_format: DateFormat::MilitaryShort,
             auto_margins: false,
             auto_fit_font: false,
@@ -1594,7 +1600,8 @@ mod tests {
         assert_eq!(d.letterhead.department_line, "DEPARTMENT OF THE SPACE FORCE");
         assert_eq!(d.letterhead.organization_line, "SPACE DELTA 4");
         assert!(!d.letterhead.show_seal);
-        assert_eq!(d.letterhead.custom_seal_path.as_deref(), Some("/data/seals/unit.png"));
+        assert_eq!(d.letterhead.custom_seal_path.as_deref(), Some("/data/seals/daf.png"));
+        assert_eq!(d.letterhead.unit_seal_path.as_deref(), Some("/data/seals/unit.png"));
         assert_eq!(d.date_format, DateFormat::MilitaryShort);
         assert!(!d.auto_margins);
         assert!(!d.auto_fit_font);
@@ -1607,10 +1614,12 @@ mod tests {
         let old = r#"{"show_seal":true,"dark_mode":false}"#;
         let s: AppSettings = serde_json::from_str(old).unwrap();
         assert_eq!(s.default_custom_seal_path, None);
-        assert!(!serde_json::to_string(&s).unwrap().contains("default_custom_seal_path"));
+        assert_eq!(s.default_unit_seal_path, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("seal_path"));
         let mut d = MfrDocument::new_mfr("No custom seal");
         s.apply_to_document(&mut d);
         assert_eq!(d.letterhead.custom_seal_path, None);
+        assert_eq!(d.letterhead.unit_seal_path, None);
     }
 
     #[test]

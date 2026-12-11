@@ -179,6 +179,7 @@ mod tests {
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
             custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.paragraphs = vec![
             Paragraph::new(
@@ -227,6 +228,7 @@ mod tests {
             organization_line: "20TH FIGHTER WING (ACC)".into(),
             show_seal: true,
             custom_seal_path: None,
+            unit_seal_path: None,
         };
         doc.memorandum_for = vec!["79 FS/CC".into(), "55 FS/CC".into()];
         doc.attention = Some("Maj Thomas Moore".into());

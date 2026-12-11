@@ -23,24 +23,32 @@ fn to_gpui(seal: SealImage) -> Arc<Image> {
     Arc::new(Image::from_bytes(format, seal.bytes))
 }
 
-/// The image to draw for `custom_seal_path` (`None`, or an unreadable file → the DAF seal).
-pub fn seal_image(custom_seal_path: Option<&str>) -> Arc<Image> {
-    let custom = custom_seal_path.map(str::trim).filter(|p| !p.is_empty());
+/// Loads (and caches) the image file at `path`; `None` if unset, missing, or not a PNG/JPEG.
+/// Only successful loads are cached, so a file restored later is picked up.
+pub fn load_cached(path: Option<&str>) -> Option<Arc<Image>> {
+    let path = path.map(str::trim).filter(|p| !p.is_empty())?;
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(hit) = cache.get(&custom.map(str::to_owned)) {
-            return hit.clone();
+        if let Some(hit) = cache.get(&Some(path.to_owned())) {
+            return Some(hit.clone());
         }
-        // Only cache a custom path once it actually loads, so a file restored later is picked up.
-        if let Some(seal) = custom.and_then(|p| SealImage::load_file(Path::new(p))) {
-            let image = to_gpui(seal);
-            cache.insert(custom.map(str::to_owned), image.clone());
-            return image;
-        }
-        cache
-            .entry(None)
-            .or_insert_with(|| to_gpui(SealImage::default_daf()))
-            .clone()
+        let image = to_gpui(SealImage::load_file(Path::new(path))?);
+        cache.insert(Some(path.to_owned()), image.clone());
+        Some(image)
+    })
+}
+
+/// The left (DAF) seal to draw: the replacement image at `custom_seal_path` when it loads,
+/// otherwise the packaged DAF seal.
+pub fn seal_image(custom_seal_path: Option<&str>) -> Arc<Image> {
+    load_cached(custom_seal_path).unwrap_or_else(|| {
+        CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .entry(None)
+                .or_insert_with(|| to_gpui(SealImage::default_daf()))
+                .clone()
+        })
     })
 }
 
@@ -65,5 +73,8 @@ mod tests {
         assert_eq!(a.bytes, mfr_core::DAF_SEAL_PNG);
         assert!(!custom_seal_loads(Some("/definitely/not/a/seal.png")));
         assert!(!custom_seal_loads(None));
+        // The right-hand unit seal has no fallback image.
+        assert!(load_cached(None).is_none());
+        assert!(load_cached(Some("/definitely/not/a/seal.png")).is_none());
     }
 }

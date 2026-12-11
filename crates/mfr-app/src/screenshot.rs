@@ -4,7 +4,7 @@
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
 //! overlay first (comma-separated states combine): `landing`, `doc`, `palette`, `templates`, `people`, `export`,
 //! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
-//! `official`, `light`, and inline canvas editing of `subject`, `paragraph`, `signature`.
+//! `official`, `light`, `unitseal`, and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
 //! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.
 //! Runs against an in-memory store, never the user's library.
@@ -75,6 +75,16 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                         ws.document
                             .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
                         ws.recompute();
+                    }
+                    "unitseal" => {
+                        // Stand-in unit seal (the packaged PNG copied to a temp file).
+                        let path = std::env::temp_dir().join("mfr-screenshot-unit-seal.png");
+                        if std::fs::write(&path, mfr_core::DAF_SEAL_PNG).is_ok() {
+                            let p = path.to_string_lossy().into_owned();
+                            ws.document.letterhead.unit_seal_path = Some(p.clone());
+                            ws.app_settings.default_unit_seal_path = Some(p);
+                            ws.recompute();
+                        }
                     }
                     "subject" => ws.focus_editor_field(Block::Subject, cx),
                     "signature" => ws.focus_editor_field(Block::Signature, cx),
