@@ -5,7 +5,10 @@
 //! guide overlay drawn on each sheet.
 
 use gpui::{ScrollHandle, actions, div, prelude::*, px};
-use mfr_layout::{INCH_PT, LETTER_WIDTH_PT, RenderedDocument, RenderedPage, SIGNATURE_X_PT, continuation_text_top};
+use mfr_layout::{
+    INCH_PT, LETTER_WIDTH_PT, PageMargins, RenderedDocument, RenderedPage, SIGNATURE_X_PT,
+    continuation_text_top,
+};
 
 use crate::theme::Theme;
 
@@ -97,6 +100,16 @@ pub fn next_step(current: u16, up: bool) -> u16 {
     }
 }
 
+/// Margins a page is laid out with: page 1 uses the document's (possibly widened, short-memo)
+/// margins; continuation pages always use 1" margins (AFH 33-337 p. 179).
+pub fn page_margins(doc: &RenderedDocument, page: &RenderedPage) -> PageMargins {
+    if page.is_continuation {
+        PageMargins::standard()
+    } else {
+        doc.metrics.margins
+    }
+}
+
 /// Margin / alignment guides: left, right and bottom margins, the 1.75" date line (page 1) or
 /// continuation text top, the 4.5" signature axis, and the signing space of each signature.
 pub fn render_guides(
@@ -106,7 +119,7 @@ pub fn render_guides(
     s: f32,
 ) -> Vec<gpui::Div> {
     let color = t.accent.opacity(0.55);
-    let m = doc.metrics.margins;
+    let m = page_margins(doc, page);
     let page_w = page.width_pt;
     let page_h = page.height_pt;
     let top_line = if page.is_continuation {
@@ -208,6 +221,22 @@ mod tests {
         assert_eq!(st.zoom, Zoom::Percent(100));
         st.zoom_out(900.0);
         assert_eq!(st.zoom, Zoom::Percent(75));
+    }
+
+    #[test]
+    fn continuation_pages_use_one_inch_margins() {
+        let mut doc = mfr_core::MfrDocument::new_mfr("Short");
+        doc.auto_margins = true;
+        doc.paragraphs = vec![mfr_core::Paragraph::new(0, "Brief.")];
+        let mut r = mfr_layout::layout_document(&doc);
+        let mut cont = r.pages[0].clone();
+        cont.is_continuation = true;
+        cont.index = 1;
+        r.pages.push(cont.clone());
+        let m = page_margins(&r, &cont);
+        assert!((m.left_pt - INCH_PT).abs() < 1e-3);
+        assert!((m.right_pt - INCH_PT).abs() < 1e-3);
+        assert_eq!(page_margins(&r, &r.pages[0]).left_pt, r.metrics.margins.left_pt);
     }
 
     #[test]
