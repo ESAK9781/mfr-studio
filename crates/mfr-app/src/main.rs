@@ -169,9 +169,18 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        let headless_screenshot =
+            cfg!(feature = "screenshot") && std::env::var_os("MFR_SCREENSHOT").is_some();
+        if !headless_screenshot {
+            cx.activate(true);
+        }
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let bounds = if headless_screenshot {
+            // Place off-screen and unfocused so agent screenshots never pop up over the user's work.
+            Bounds::new(gpui::point(px(-10000.0), px(-10000.0)), size(px(1280.0), px(820.0)))
+        } else {
+            Bounds::centered(None, size(px(1280.0), px(820.0)), cx)
+        };
         let pending_for_window = pending_open_paths.clone();
         let active_for_window = active_workspace.clone();
         let window = cx.open_window(
@@ -183,6 +192,7 @@ fn main() {
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
+                focus: !headless_screenshot,
                 app_id: Some("mil.mfrstudio.app".into()),
                 ..Default::default()
             },
