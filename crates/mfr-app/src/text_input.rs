@@ -58,16 +58,14 @@ actions!(
 /// Key context used by every [`TextInput`].
 pub const KEY_CONTEXT: &str = "MfrTextInput";
 
-#[cfg(target_os = "macos")]
+/// Cmd on macOS (including browsers on a Mac), Ctrl elsewhere.
 macro_rules! sec {
     ($k:literal) => {
-        concat!("cmd-", $k)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! sec {
-    ($k:literal) => {
-        concat!("ctrl-", $k)
+        if crate::platform::is_mac() {
+            concat!("cmd-", $k)
+        } else {
+            concat!("ctrl-", $k)
+        }
     };
 }
 
@@ -103,8 +101,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", MoveUp, ctx),
         KeyBinding::new("alt-down", MoveDown, ctx),
     ]);
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
+    if crate::platform::is_mac() {
+        cx.bind_keys([
         KeyBinding::new("alt-left", WordLeft, ctx),
         KeyBinding::new("alt-right", WordRight, ctx),
         KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
@@ -119,9 +117,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-a", Home, ctx),
         KeyBinding::new("ctrl-e", End, ctx),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
-    ]);
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
+        ]);
+    } else {
+        cx.bind_keys([
         KeyBinding::new("ctrl-left", WordLeft, ctx),
         KeyBinding::new("ctrl-right", WordRight, ctx),
         KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
@@ -130,7 +128,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-home", DocStart, ctx),
         KeyBinding::new("ctrl-end", DocEnd, ctx),
         KeyBinding::new("ctrl-y", Redo, ctx),
-    ]);
+        ]);
+    }
 }
 
 // ---------------------------------------------------------------------------

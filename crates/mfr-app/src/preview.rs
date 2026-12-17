@@ -152,7 +152,7 @@ pub fn render_guides(
             .left(px(x_pt * s + 3.0))
             .top(px(y_pt * s + 2.0))
             .text_size(px(9.0))
-            .font_family("Helvetica Neue")
+            .font_family(crate::platform::fonts::preview_sans())
             .text_color(t.accent)
             .child(text.to_string())
     };

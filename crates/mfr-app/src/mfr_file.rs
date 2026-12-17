@@ -94,6 +94,7 @@ pub fn display_short_path(path: &Path) -> String {
 
 /// Parses a URL or filesystem path delivered by macOS `on_open_urls` (e.g. Finder double-click)
 /// into a local [`PathBuf`].
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub fn parse_open_url(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -121,6 +122,7 @@ pub fn parse_open_url(raw: &str) -> Option<PathBuf> {
 }
 
 /// Extracts `.mfr` / `.mfr.json` file paths from CLI arguments (skipping argv[0] and flags).
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub fn extract_cli_mfr_paths<I, S>(args: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = S>,
@@ -139,6 +141,7 @@ where
         .collect()
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -158,6 +161,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use chrono::Utc;
 use gpui::{
@@ -463,7 +464,7 @@ pub struct WorkspaceView {
     _sync_poll_task: Option<Task<()>>,
     _window_activation_sub: Option<Subscription>,
     last_data_version: i64,
-    save_status: Option<String>,
+    pub(crate) save_status: Option<String>,
     /// Optional structured field panel (Tasker 11), shown on demand beside the canvas.
     pub editor: Entity<EditorPane>,
     /// Paper-first WYSIWYG document canvas (Tasker 21).
@@ -486,8 +487,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Visual-verification runs must never touch the user's real library.
-        let store = if cfg!(feature = "screenshot") {
+        // Visual-verification / parity runs must never touch the user's real library.
+        let store = if cfg!(feature = "parity") {
             LocalStore::open_in_memory()
         } else {
             LocalStore::open_default().or_else(|_| LocalStore::open_in_memory())
@@ -510,7 +511,7 @@ impl WorkspaceView {
 
         // Screenshot runs use a sample signer so visual checks show realistic blocks; a real
         // install starts with no people at all until the user runs setup.
-        #[cfg(feature = "screenshot")]
+        #[cfg(feature = "parity")]
         if cached_people.is_empty() {
             let sample = screenshot_sample_author();
             if let Some(s) = &store {
@@ -576,12 +577,12 @@ impl WorkspaceView {
         }
 
         // First launch: open the setup wizard (screenshot runs opt in with the `setup` state).
-        if app_settings.setup_status == SetupStatus::NotStarted && !cfg!(feature = "screenshot") {
+        if app_settings.setup_status == SetupStatus::NotStarted && !cfg!(feature = "parity") {
             cx.defer_in(window, |this: &mut Self, window, cx| this.open_setup_wizard(window, cx));
         }
 
         // Seed realistic recent documents for screenshot visual verification (in-memory store only).
-        #[cfg(feature = "screenshot")]
+        #[cfg(feature = "parity")]
         if let Some(s) = &store {
             seed_screenshot_library(s, default_author, &mut document_file_paths);
         }
@@ -1371,6 +1372,15 @@ impl WorkspaceView {
     /// Saves the active document to its bound `.mfr` file path, or opens a Save As dialog
     /// defaulting to `<slug>.mfr` on first save (`Cmd/Ctrl+S`).
     pub fn save_mfr_file(&mut self, cx: &mut Context<Self>) {
+        if crate::platform::IS_WEB {
+            // The browser library (localStorage) is the document's home; Save commits it now.
+            self.document.updated_at = Utc::now();
+            self.flush_save_now();
+            self.save_status = Some("Saved in this browser".into());
+            self.refresh_recent_documents();
+            cx.notify();
+            return;
+        }
         if let Some(path) = self.active_file_path().cloned() {
             self.write_active_mfr_to_path(path, cx);
         } else {
@@ -1380,6 +1390,23 @@ impl WorkspaceView {
 
     /// Prompts for a `.mfr` destination path (`Cmd/Ctrl+Shift+S`) and writes the active document.
     pub fn save_mfr_file_as(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        {
+            self.document.updated_at = Utc::now();
+            self.flush_save_now();
+            let name = suggested_mfr_filename(&self.document);
+            let result = mfr_core::MfrFileEnvelope::new(self.document.clone())
+                .to_json_pretty()
+                .map_err(|e| format!("Could not serialize .mfr document: {e}"))
+                .and_then(|json| crate::platform::download(&name, "application/json", json.as_bytes()));
+            self.save_status = Some(match result {
+                Ok(()) => format!("Downloaded {name}"),
+                Err(e) => e,
+            });
+            cx.notify();
+            return;
+        }
+        #[allow(unreachable_code)]
         let dir = default_mfr_directory(self.active_file_path().map(PathBuf::as_path));
         let suggested = suggested_mfr_filename(&self.document);
         let picker = cx.prompt_for_new_path(&dir, Some(&suggested));
@@ -1420,6 +1447,33 @@ impl WorkspaceView {
 
     /// Prompts the user to pick a `.mfr` or `.mfr.json` file (`Cmd/Ctrl+O`) and opens it.
     pub fn open_mfr_file_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        {
+            let picker = crate::platform::pick_file(cx, "Open .mfr Document", ".mfr,.json");
+            cx.spawn(async move |this, cx| {
+                let opened = match picker.await {
+                    Ok(Some(file)) => String::from_utf8(file.bytes)
+                        .map_err(|_| format!("{} is not a .mfr file", file.name))
+                        .and_then(|raw| {
+                            mfr_core::MfrFileEnvelope::from_json(&raw)
+                                .map_err(|e| format!("Invalid .mfr file {}: {e}", file.name))
+                        })
+                        .map(|env| (env.document, file.name)),
+                    Ok(None) => return,
+                    Err(e) => Err(e),
+                };
+                let _ = this.update(cx, |ws, cx| match opened {
+                    Ok((doc, name)) => ws.adopt_opened_document(doc, None, &name, cx),
+                    Err(err) => {
+                        ws.save_status = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        #[allow(unreachable_code)]
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1456,31 +1510,51 @@ impl WorkspaceView {
         }
         match load_mfr_file(&path) {
             Ok(doc) => {
-                if let Some(store) = &self.store {
-                    let _ = store.save_document(&doc);
-                    let _ = store.set_document_file_path(doc.id, Some(&path));
-                    let _ = store.clear_autosave(doc.id);
-                }
-                self.document_file_paths.insert(doc.id, path.clone());
-                self.document = doc;
-                self.history.reset(&self.document);
-                self.screen = WorkspaceScreen::Document;
-                self.highlighted_target = None;
-                self.active_modal = None;
-                self.doc_dirty = false;
-                self.autosave_task = None;
-                self.scheduled_edit_seq = self.local_edit_seq;
-                self.save_status = Some(format!("Opened {}", display_short_path(&path)));
-                self.recompute_clean();
-                self.refresh_recent_documents();
-                self.sync_settings_modal(cx);
-                cx.notify();
+                let label = display_short_path(&path);
+                self.adopt_opened_document(doc, Some(path), &label, cx);
             }
             Err(err) => {
                 self.save_status = Some(err);
                 cx.notify();
             }
         }
+    }
+
+    /// Makes a document read from a `.mfr` file the active document: stores it in the library
+    /// (bound to `path` on native) and switches to the editor.
+    fn adopt_opened_document(
+        &mut self,
+        doc: MfrDocument,
+        path: Option<PathBuf>,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc_dirty {
+            self.flush_save_now();
+        }
+        if let Some(store) = &self.store {
+            let _ = store.save_document(&doc);
+            if let Some(path) = &path {
+                let _ = store.set_document_file_path(doc.id, Some(path));
+            }
+            let _ = store.clear_autosave(doc.id);
+        }
+        if let Some(path) = path {
+            self.document_file_paths.insert(doc.id, path);
+        }
+        self.document = doc;
+        self.history.reset(&self.document);
+        self.screen = WorkspaceScreen::Document;
+        self.highlighted_target = None;
+        self.active_modal = None;
+        self.doc_dirty = false;
+        self.autosave_task = None;
+        self.scheduled_edit_seq = self.local_edit_seq;
+        self.save_status = Some(format!("Opened {label}"));
+        self.recompute_clean();
+        self.refresh_recent_documents();
+        self.sync_settings_modal(cx);
+        cx.notify();
     }
 
     /// Polls SQLite `PRAGMA data_version` and merges external MCP changes live without
@@ -1503,17 +1577,17 @@ impl WorkspaceView {
             ExternalSyncOutcome::UpdatedActiveDocument => {
                 self.history.reset(&self.document);
                 self.recompute_clean();
-                self.save_status = Some("Synced from MCP".into());
+                self.save_status = Some(if crate::platform::IS_WEB { "Synced from another tab" } else { "Synced from MCP" }.into());
                 self.sync_people_modal(cx);
                 cx.notify();
             }
             ExternalSyncOutcome::PreservedLocalEdits => {
-                self.save_status = Some("MCP update deferred (unsaved local edits)".into());
+                self.save_status = Some(if crate::platform::IS_WEB { "Other-tab update deferred (unsaved local edits)" } else { "MCP update deferred (unsaved local edits)" }.into());
                 self.sync_people_modal(cx);
                 cx.notify();
             }
             ExternalSyncOutcome::RefreshedLibraryOnly => {
-                self.save_status = Some("Library synced from MCP".into());
+                self.save_status = Some(if crate::platform::IS_WEB { "Library synced from another tab" } else { "Library synced from MCP" }.into());
                 self.sync_people_modal(cx);
                 cx.notify();
             }
@@ -3949,6 +4023,7 @@ impl Render for WorkspaceView {
             .relative()
             .size_full()
             .bg(t.bg_app)
+            .font_family(crate::platform::fonts::ui())
             .flex()
             .flex_col()
             .key_context("Workspace")
@@ -4161,7 +4236,7 @@ fn is_legacy_seed_author(p: &PersonRecord) -> bool {
 }
 
 /// Sample signer for screenshot runs only (in-memory store).
-#[cfg(feature = "screenshot")]
+#[cfg(feature = "parity")]
 fn screenshot_sample_author() -> PersonRecord {
     PersonRecord {
         id: Uuid::new_v4(),
@@ -4187,7 +4262,7 @@ fn screenshot_sample_author() -> PersonRecord {
     }
 }
 
-#[cfg(feature = "screenshot")]
+#[cfg(feature = "parity")]
 fn seed_screenshot_library(
     store: &LocalStore,
     default_author: Option<&PersonRecord>,

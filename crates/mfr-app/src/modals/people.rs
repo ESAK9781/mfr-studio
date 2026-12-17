@@ -1420,7 +1420,7 @@ impl PeopleModal {
                             )
                         },
                     )
-                    .child(
+                    .when(!crate::platform::IS_WEB, |el| el.child(
                         div()
                             .id("people-import-cac")
                             .px(px(9.0))
@@ -1441,7 +1441,7 @@ impl PeopleModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_import_from_cac(cx);
                             })),
-                    )
+                    ))
                     .when(!in_edit, |el| {
                         el.child(
                             div()

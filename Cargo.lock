@@ -3152,6 +3152,7 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui_platform",
+ "js-sys",
  "mfr-core",
  "mfr-export",
  "mfr-layout",
@@ -3160,6 +3161,10 @@ dependencies = [
  "mfr-store",
  "serde_json",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -3245,6 +3250,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
+ "web-sys",
+]
+
+[[package]]
+name = "mfr-web"
+version = "0.1.0"
+dependencies = [
+ "mfr-app",
+ "wasm-bindgen",
 ]
 
 [[package]]

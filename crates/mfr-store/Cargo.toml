@@ -6,10 +6,15 @@ license.workspace = true
 
 [dependencies]
 mfr-core.workspace = true
-rusqlite.workspace = true
-directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rusqlite.workspace = true
+directories.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-sys = { version = "0.3", features = ["Window", "Storage"] }

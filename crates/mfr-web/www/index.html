@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>MFR Studio</title>
+  <link rel="icon" type="image/png" href="icon.png">
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #16161a; }
+    #mfr-loading {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      flex-direction: column; gap: 12px; color: #a8a8b3;
+      font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #mfr-loading img { width: 64px; height: 64px; }
+    #mfr-loading.error { color: #ff8a80; padding: 24px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="mfr-loading"><img src="icon.png" alt=""><div id="mfr-loading-text">Loading MFR Studio…</div></div>
+  <script type="module">
+    import init from './mfr_web.js';
+    const loading = document.getElementById('mfr-loading');
+    // The GPUI canvas is appended to <body>; hide the splash once it exists.
+    new MutationObserver((_, obs) => {
+      if (document.querySelector('body > canvas')) { loading.remove(); obs.disconnect(); }
+    }).observe(document.body, { childList: true });
+    init().catch((err) => {
+      console.error(err);
+      loading.classList.add('error');
+      document.getElementById('mfr-loading-text').textContent =
+        'MFR Studio could not start in this browser (WebGPU or WebGL2 is required). ' + err;
+    });
+  </script>
+</body>
+</html>

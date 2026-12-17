@@ -419,6 +419,8 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
         });
     }
 
+    // The browser build has no MCP server.
+    cmds.retain(|c| !(crate::platform::IS_WEB && c.category == "MCP"));
     cmds
 }
 

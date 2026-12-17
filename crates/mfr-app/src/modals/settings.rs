@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    PathPromptOptions, SharedString, Subscription, Window, div, img, prelude::*, px, rgba,
+    SharedString, Subscription, Window, div, img, prelude::*, px, rgba,
 };
 use mfr_core::{
     Branch, DateFormat, LetterheadMode, MFR_FILE_SCHEMA_VERSION, PersonRecord, Rank,
@@ -78,6 +78,7 @@ impl SettingsTab {
         match self {
             Self::DefaultsHeader => "Defaults & Header",
             Self::People => "Signature Blocks",
+            Self::McpFiles if crate::platform::IS_WEB => "Files",
             Self::McpFiles => "MCP & Files",
         }
     }
@@ -535,19 +536,12 @@ impl SettingsModal {
             }
         };
         let dir = default_mfr_directory(self.active_file_path.as_deref());
-        let picker = cx.prompt_for_new_path(&dir, Some("mfr-personnel.json"));
+        let saving = crate::platform::save_file(cx, &dir, "mfr-personnel.json", "json", json.into_bytes());
         cx.spawn(async move |this, cx| {
-            let outcome = match picker.await {
-                Ok(Ok(Some(mut path))) => {
-                    if path.extension().is_none() {
-                        path.set_extension("json");
-                    }
-                    std::fs::write(&path, json)
-                        .map(|()| format!("Exported personnel to {}", display_short_path(&path)))
-                        .map_err(|e| format!("Could not write {}: {e}", path.display()))
-                }
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => Err(format!("Could not open save dialog: {e}")),
+            let outcome = match saving.await {
+                Ok(Some(location)) => Ok(format!("Exported personnel to {location}")),
+                Ok(None) => return,
+                Err(e) => Err(e),
             };
             let _ = this.update(cx, |this, cx| {
                 this.status = Some(match outcome {
@@ -564,40 +558,28 @@ impl SettingsModal {
     /// the original moving), and stores it as the default for new documents — either replacing
     /// the left DAF seal or as the optional right-hand unit seal.
     fn upload_seal(&mut self, slot: SealSlot, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(
-                match slot {
-                    SealSlot::Daf => "Select DAF Seal Replacement (.png, .jpg, .jpeg)",
-                    SealSlot::Unit => "Select Unit Seal (.png, .jpg, .jpeg)",
-                }
-                .into(),
-            ),
-        });
+        let prompt = match slot {
+            SealSlot::Daf => "Select DAF Seal Replacement (.png, .jpg, .jpeg)",
+            SealSlot::Unit => "Select Unit Seal (.png, .jpg, .jpeg)",
+        };
+        let picker = crate::platform::pick_file(cx, prompt, ".png,.jpg,.jpeg");
         cx.spawn(async move |this, cx| {
-            let src = match picker.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(p) => p,
-                    None => return,
-                },
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => {
+            let file = match picker.await {
+                Ok(Some(file)) => file,
+                Ok(None) => return,
+                Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.status = Some(StatusBanner::Error(format!(
-                            "Could not open file picker: {e}"
-                        )));
+                        this.status = Some(StatusBanner::Error(e));
                         cx.notify();
                     });
                     return;
                 }
             };
-            let imported = mfr_store::import_seal(&src);
+            let imported = crate::platform::import_seal(&file);
             let _ = this.update(cx, |this, cx| {
                 match imported {
                     Ok(stored) => {
-                        let stored = Some(stored.to_string_lossy().into_owned());
+                        let stored = Some(stored);
                         match slot {
                             SealSlot::Daf => this.settings.default_custom_seal_path = stored,
                             SealSlot::Unit => this.settings.default_unit_seal_path = stored,
@@ -611,7 +593,7 @@ impl SettingsModal {
                     Err(e) => {
                         this.status = Some(StatusBanner::Error(format!(
                             "Could not use {} as a seal (PNG or JPEG up to 8 MB required): {e}",
-                            display_short_path(&src)
+                            file.name
                         )));
                     }
                 }
@@ -638,31 +620,15 @@ impl SettingsModal {
     }
 
     fn import_personnel_json(&mut self, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Personnel JSON".into()),
-        });
+        let picker = crate::platform::pick_file(cx, "Select Personnel JSON", ".json");
         cx.spawn(async move |this, cx| {
-            let path = match picker.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(p) => p,
-                    None => return,
-                },
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = Some(StatusBanner::Error(format!(
-                            "Could not open file picker: {e}"
-                        )));
-                        cx.notify();
-                    });
-                    return;
+            let read_res = match picker.await {
+                Ok(Some(file)) => {
+                    String::from_utf8(file.bytes).map_err(|_| format!("{} is not a text file.", file.name))
                 }
+                Ok(None) => return,
+                Err(e) => Err(e),
             };
-            let read_res = std::fs::read_to_string(&path)
-                .map_err(|e| format!("Could not read {}: {e}", path.display()));
             let _ = this.update(cx, |this, cx| match read_res {
                 Ok(json) => {
                     // Validate JSON syntax before forwarding to workspace/store.
@@ -1061,7 +1027,7 @@ impl SettingsModal {
                                         this.open_person_form(None, cx);
                                     })),
                             )
-                            .child(
+                            .when(!crate::platform::IS_WEB, |el| el.child(
                                 secondary_button(
                                     "settings-import-cac",
                                     if self.cac_busy {
@@ -1074,7 +1040,7 @@ impl SettingsModal {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.import_from_cac(cx);
                                 })),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -1369,8 +1335,8 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap_4()
-            // MCP Server Card
-            .child(
+            // MCP Server Card (desktop only)
+            .when(!crate::platform::IS_WEB, |el| el.child(
                 section_card(
                     t,
                     "Model Context Protocol (MCP) Server",
@@ -1414,13 +1380,17 @@ impl SettingsModal {
                                 })),
                         ),
                 ),
-            )
+            ))
             // Native .mfr Files Card
             .child(
                 section_card(
                     t,
                     "Native .mfr Document Files",
-                    "Portable, versioned JSON project files that open via Finder double-click or CLI.",
+                    if crate::platform::IS_WEB {
+                        "Portable, versioned JSON project files. Save As downloads one; Open .mfr loads one. Your library is kept in this browser."
+                    } else {
+                        "Portable, versioned JSON project files that open via Finder double-click or CLI."
+                    },
                 )
                 .child(
                     div()
@@ -1432,7 +1402,7 @@ impl SettingsModal {
                         .child(format!(
                             "Format: .{MFR_EXTENSION} (and .mfr.json) · MfrFileEnvelope schema v{MFR_FILE_SCHEMA_VERSION}"
                         ))
-                        .child(format!("macOS UTI: {MFR_UTI}"))
+                        .when(!crate::platform::IS_WEB, |el| el.child(format!("macOS UTI: {MFR_UTI}")))
                         .child(format!("Current document file: {bound_display}")),
                 )
                 .child(

@@ -206,6 +206,7 @@ pub fn format_relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> St
 }
 
 /// Extracts an optional `.mfr` / `.mfr.json` startup file path from CLI arguments.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub fn parse_cli_mfr_arg<I, S>(args: I) -> Option<PathBuf>
 where
     I: IntoIterator<Item = S>,
@@ -408,7 +409,7 @@ fn render_landing_navbar(
                         .flex_none()
                         .text_size(px(12.0))
                         .text_color(t.text_muted.opacity(0.85))
-                        .child("\u{2315}"),
+                        .child(crate::platform::fonts::search_glyph()),
                 )
                 .child(
                     div()

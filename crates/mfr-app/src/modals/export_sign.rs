@@ -9,6 +9,7 @@
 //! * File selection uses GPUI's `prompt_for_new_path`; all heavy work runs on
 //!   `cx.background_executor()`.
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -60,6 +61,14 @@ impl ExportTarget {
         ExportTarget::PlainText,
         ExportTarget::Clipboard,
     ];
+
+    /// Targets offered on this platform: browsers cannot reach smart cards, so the web build
+    /// has no CAC-signed PDF.
+    pub fn available() -> impl Iterator<Item = ExportTarget> {
+        Self::ALL
+            .into_iter()
+            .filter(|t| !(crate::platform::IS_WEB && t.is_signed()))
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -200,6 +209,7 @@ pub fn build_export_bytes(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Exports and writes the file on whichever thread calls it.
 fn export_to_path(
     doc: &MfrDocument,
@@ -211,6 +221,7 @@ fn export_to_path(
     std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn with_extension(mut path: PathBuf, target: ExportTarget) -> PathBuf {
     if let Some(ext) = target.extension()
         && path.extension().is_none()
@@ -220,6 +231,7 @@ fn with_extension(mut path: PathBuf, target: ExportTarget) -> PathBuf {
     path
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn default_directory() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -431,25 +443,41 @@ impl ExportSignModal {
         }
 
         let name = suggested_file_name(&self.document, target);
-        let picker = cx.prompt_for_new_path(&default_directory(), Some(&name));
-        cx.spawn(async move |this, cx| {
-            let chosen = match picker.await {
-                Ok(Ok(Some(path))) => Ok(with_extension(path, target)),
-                Ok(Ok(None)) | Err(_) => Err(None),
-                Ok(Err(e)) => Err(Some(format!("Could not open the save dialog: {e}"))),
-            };
-            this.update(cx, |this, cx| match chosen {
-                Ok(path) => this.run_export(path, cx),
-                Err(message) => {
-                    this.status = message.map(Status::Error);
-                    cx.notify();
-                }
+        #[cfg(target_family = "wasm")]
+        {
+            // Browser: build the bytes and hand them to the download manager.
+            let result = build_export_bytes(&self.document, target, None).and_then(|bytes| {
+                crate::platform::download(&name, crate::platform::mime_for(&name), &bytes)
+            });
+            self.status = Some(match result {
+                Ok(_) => Status::Success(format!("Downloaded {name}.")),
+                Err(e) => Status::Error(e),
+            });
+            cx.notify();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let picker = cx.prompt_for_new_path(&default_directory(), Some(&name));
+            cx.spawn(async move |this, cx| {
+                let chosen = match picker.await {
+                    Ok(Ok(Some(path))) => Ok(with_extension(path, target)),
+                    Ok(Ok(None)) | Err(_) => Err(None),
+                    Ok(Err(e)) => Err(Some(format!("Could not open the save dialog: {e}"))),
+                };
+                this.update(cx, |this, cx| match chosen {
+                    Ok(path) => this.run_export(path, cx),
+                    Err(message) => {
+                        this.status = message.map(Status::Error);
+                        cx.notify();
+                    }
+                })
+                .ok();
             })
-            .ok();
-        })
-        .detach();
+            .detach();
+        }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     /// Exports (and signs) on the background executor and reports back.
     fn run_export(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let target = self.target;
@@ -573,7 +601,7 @@ impl ExportSignModal {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .children(ExportTarget::ALL.into_iter().map(|target| {
+            .children(ExportTarget::available().map(|target| {
                 let selected = self.target == target;
                 div()
                     .id(SharedString::from(format!("export-{}", target.label())))

@@ -1,0 +1,19 @@
+[package]
+name = "mfr-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser build of MFR Studio: the mfr-app UI compiled to wasm32 (no MCP, no smart cards)."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Native builds of this crate are empty; build with `scripts/build_web.sh`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+mfr-app = { path = "../mfr-app" }
+wasm-bindgen = "0.2"
+
+[features]
+# Parity-test hooks (`?scenario=` URL parameter + `window.mfrParity`); see tests/parity.
+parity = ["mfr-app/parity"]

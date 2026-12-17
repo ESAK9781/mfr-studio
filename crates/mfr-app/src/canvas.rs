@@ -2263,7 +2263,7 @@ impl DocumentCanvas {
                     .left(px(x_pt * s))
                     .top(px(g.y0 * s + shift_for(g.y0)))
                     .h(px(lh_px))
-                    .font_family("Times New Roman")
+                    .font_family(serif())
                     .text_size(px(size * s))
                     .line_height(px(lh_px))
                     .italic()
@@ -2424,8 +2424,8 @@ impl DocumentCanvas {
 
         let rows = p.rows.iter().map(|r| {
             let (family, pt, bold) = match r.copperplate {
-                Some(pt) => (COPPERPLATE, pt, true),
-                None => ("Times New Roman", size, false),
+                Some(pt) => (copperplate(), pt, true),
+                None => (serif(), size, false),
             };
             let row_lh = line_height_pt(pt) * s;
             let label_w = (r.input_x * s).max(0.0);
@@ -3020,14 +3020,14 @@ pub fn stack_badges(tops: impl IntoIterator<Item = f32>, height: f32, gap: f32) 
 }
 
 /// Letterhead face: macOS ships Copperplate (not the Windows "Copperplate Gothic Bold").
-pub(crate) const COPPERPLATE: &str = if cfg!(target_os = "macos") { "Copperplate" } else { "Copperplate Gothic Bold" };
+use crate::platform::fonts::{letterhead as copperplate, serif};
 
 /// One printed run of text, absolutely positioned on the sheet.
 fn printed_element(el: &RenderedElement, s: f32, shift: f32, ink: Hsla, squiggle: Option<Hsla>) -> Div {
     let lh = line_height_pt(el.font_size_pt) * s;
     let family = match el.font {
-        FontFace::TimesRoman => "Times New Roman",
-        FontFace::CopperplateGothicBold => COPPERPLATE,
+        FontFace::TimesRoman => serif(),
+        FontFace::CopperplateGothicBold => copperplate(),
     };
     // The layout measures with font metrics that can differ slightly from the on-screen face,
     // so anchor centered / flush-right runs at their center / right edge, not their left.

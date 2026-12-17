@@ -2,7 +2,9 @@
 resolver = "2"
 # Portable crates (no filesystem, threads, or native libraries; must keep compiling for
 # `wasm32-unknown-unknown`): mfr-core, mfr-layout, mfr-lint, mfr-export.
-# Native-only crates: mfr-store (SQLite), mfr-sign (smart cards), mfr-mcp (stdio), mfr-app (GPUI).
+# Native-only crates: mfr-sign (smart cards), mfr-mcp (stdio).
+# Dual-target crates: mfr-store (SQLite natively, localStorage on wasm), mfr-app (GPUI desktop
+# + GPUI web), mfr-web (the wasm entry point; see scripts/build_web.sh).
 members = [
     "crates/mfr-core",
     "crates/mfr-layout",
@@ -12,6 +14,7 @@ members = [
     "crates/mfr-sign",
     "crates/mfr-mcp",
     "crates/mfr-app",
+    "crates/mfr-web",
 ]
 
 [workspace.package]
@@ -37,3 +40,11 @@ directories = "6"
 gpui = "0.3"
 # `font-kit` is REQUIRED: without it gpui_platform falls back to NoopTextSystem and renders no text.
 gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+
+# Browser build (scripts/build_web.sh): smallest download over raw speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

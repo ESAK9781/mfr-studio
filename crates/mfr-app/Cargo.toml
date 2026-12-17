@@ -12,19 +12,48 @@ mfr-store.workspace = true
 mfr-export.workspace = true
 mfr-sign.workspace = true
 gpui.workspace = true
-gpui_platform.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+# `std::time::Instant` on native; a `performance.now()` clock in the browser.
+web-time = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui_platform.workspace = true
 
 # Linux / other: load PKCS#11 middleware (OpenSC, ActivClient) at runtime for CAC signing.
-[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_family = "wasm")))'.dependencies]
 mfr-sign = { workspace = true, features = ["pkcs11"] }
+
+# Browser build (see crates/mfr-web): single-threaded GPUI web platform, no SharedArrayBuffer.
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform = { version = "0.3", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "console",
+    "Document",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
+    "HtmlInputElement",
+    "Location",
+    "Navigator",
+    "Url",
+    "UrlSearchParams",
+    "Window",
+] }
 
 [features]
 # Dev-only: `MFR_SCREENSHOT=out.png cargo run -p mfr-app --features screenshot`
 # renders the live window to a PNG via GPUI's offscreen renderer and exits.
-screenshot = ["gpui/test-support", "gpui_platform/test-support"]
+screenshot = ["parity", "gpui/test-support", "gpui_platform/test-support"]
+# Scripted UI states + state dumps shared by the native screenshot harness and the web build,
+# used by the native-vs-web parity suite (tests/parity).
+parity = []
 
 [dev-dependencies]
 mfr-sign = { workspace = true, features = ["mock"] }

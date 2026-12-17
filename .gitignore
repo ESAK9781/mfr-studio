@@ -3,3 +3,6 @@
 *.db-shm
 *.db-wal
 .DS_Store
+crates/mfr-web/dist/
+crates/mfr-web/dist-parity/
+tests/parity/out/

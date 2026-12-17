@@ -158,7 +158,7 @@ impl Theme {
 /// Formats a cross-platform keyboard shortcut label using native symbols on macOS
 /// (e.g., `"Cmd/Ctrl+Shift+D"` -> `"⇧⌘D"` on macOS, `"Ctrl+Shift+D"` elsewhere).
 pub fn format_shortcut(raw: &str) -> String {
-    if cfg!(target_os = "macos") {
+    if crate::platform::is_mac() {
         raw.replace("Cmd/Ctrl+Shift+", "⇧⌘")
             .replace("Cmd/Ctrl+", "⌘")
             .replace("⌘/Ctrl+", "⌘")

@@ -8,16 +8,16 @@
 //! `official`, `light`, `unitseal`, `longsig` / `dualsig` (long single / long dual signature blocks), and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
 //! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.
+//! `MFR_SCREENSHOT_STEPS` replays scripted input after the states (see [`run_step`]),
+//! `MFR_SCREENSHOT_DUMP=/path/state.json` writes [`crate::parity::dump`], and
+//! `MFR_PARITY_FONTS=embedded` renders with the browser build's embedded fonts.
 //! Runs against an in-memory store, never the user's library.
 
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, AsyncApp, Task, WindowHandle};
 
-use crate::canvas::Block;
-use crate::modals::people::InsertTarget;
-use crate::modals::settings::SettingsTab;
-use crate::workspace::{WorkspaceScreen, WorkspaceView};
+use crate::workspace::WorkspaceView;
 
 pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mut App) {
     let Ok(path) = std::env::var("MFR_SCREENSHOT") else {
@@ -40,101 +40,7 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
         }
         cx.background_executor().timer(Duration::from_millis(600)).await;
         let _ = handle.update(cx, |ws, window, cx| {
-            // Comma-separated states combine, e.g. `light,paragraph,guides`. Any state other
-            // than the landing/theme ones opens the Document screen first.
-            for state in state.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if !matches!(state, "landing" | "landing_light" | "light" | "setup" | "setup_review" | "setup_banner") {
-                    ws.screen = WorkspaceScreen::Document;
-                }
-                match state {
-                    "landing" => ws.screen = WorkspaceScreen::Landing,
-                    "setup_banner" => {
-                        ws.screen = WorkspaceScreen::Landing;
-                        ws.app_settings.setup_status = mfr_store::SetupStatus::Deferred;
-                    }
-                    "landing_light" | "light" | "document_light" => {
-                        ws.theme = crate::theme::Theme::light();
-                    }
-                    "palette" => ws.open_command_palette(),
-                    "setup" => {
-                        ws.screen = WorkspaceScreen::Landing;
-                        ws.open_setup_wizard(window, cx);
-                    }
-                    "setup_review" => {
-                        ws.screen = WorkspaceScreen::Landing;
-                        ws.open_setup_wizard(window, cx);
-                        if let Some(w) = ws.setup_wizard.clone() {
-                            w.update(cx, |w, cx| w.screenshot_cadet_review(cx));
-                        }
-                    }
-                    "templates" => ws.open_template_gallery(),
-                    "library" => ws.open_recent_library(),
-                    "diagnostics" => ws.show_diagnostics = true,
-                    "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
-                    "settings" => ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx),
-                    "settings-people" => ws.open_settings_tab(SettingsTab::People, window, cx),
-                    "settings-mcp" => ws.open_settings_tab(SettingsTab::McpFiles, window, cx),
-                    "settings-light" => {
-                        ws.set_dark_mode(false);
-                        ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
-                    }
-                    "export" => ws.open_export(window, cx),
-                    "focus" => {
-                        ws.show_sidebar = false;
-                        ws.show_fields = false;
-                    }
-                    "rail" => ws.show_sidebar = true,
-                    "fields" => ws.show_fields = true,
-                    "kind" => ws.kind_menu_open = true,
-                    "guides" => ws.preview.show_guides = true,
-                    "official" => {
-                        ws.document
-                            .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
-                        ws.recompute();
-                    }
-                    "longsig" | "dualsig" => {
-                        ws.document
-                            .set_document_kind(mfr_core::DocumentKind::OfficialMemo, None);
-                        let long = |name: &str| mfr_core::SignatureBlock {
-                            name_line: name.into(),
-                            title_or_office_line: "Deputy Chief of Staff for Strategic Plans, Programs, and Requirements Integration".into(),
-                            organization_line: Some("Headquarters Air Combat Command, Joint Base Langley-Eustis, Virginia".into()),
-                            electronic_signed_stamp: state == "dualsig",
-                            person_id: None,
-                        };
-                        ws.document.authority_line = Some("FOR THE COMMANDER".into());
-                        ws.document.signature =
-                            Some(long("MARTEL R. WESTHALLER III, Brigadier General, USAF, MC"));
-                        if state == "dualsig" {
-                            ws.document.dual_signature_left =
-                                Some(long("ELLEN C. CAMPANA-MONTGOMERY, Colonel, USAF, BSC"));
-                        }
-                        ws.recompute();
-                    }
-                    "unitseal" => {
-                        // Stand-in unit seal (the packaged PNG copied to a temp file).
-                        let path = std::env::temp_dir().join("mfr-screenshot-unit-seal.png");
-                        if std::fs::write(&path, mfr_core::DAF_SEAL_PNG).is_ok() {
-                            let p = path.to_string_lossy().into_owned();
-                            ws.document.letterhead.unit_seal_path = Some(p.clone());
-                            ws.app_settings.default_unit_seal_path = Some(p);
-                            ws.recompute();
-                        }
-                    }
-                    "subject" => ws.focus_editor_field(Block::Subject, cx),
-                    "signature" => ws.focus_editor_field(Block::Signature, cx),
-                    "paragraph" => {
-                        let doc = &ws.document;
-                        if let Some(p) = doc.paragraphs.get(1).or(doc.paragraphs.first()) {
-                            let block = Block::Paragraph(p.id);
-                            ws.focus_editor_field(block, cx);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            cx.notify();
-            window.refresh();
+            crate::parity::apply_states(ws, &state, window, cx);
         });
         settle(cx, handle.into(), 300).await;
         if let Ok(click) = std::env::var("MFR_SCREENSHOT_CLICK") {
@@ -201,12 +107,24 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                 settle(cx, handle.into(), 90).await;
             }
         }
+        if let Ok(steps) = std::env::var("MFR_SCREENSHOT_STEPS") {
+            for step in steps.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                run_step(cx, handle.into(), step).await;
+            }
+        }
         cx.background_executor().timer(Duration::from_millis(700)).await;
         // Force a fresh frame: the hidden off-screen window may not get display-link redraws
         // (e.g. while the display sleeps), and `render_to_image` reuses the last frame.
         // Second pass: images (seals, patches) decode asynchronously after the first draw.
         settle(cx, handle.into(), 400).await;
         settle(cx, handle.into(), 400).await;
+        if let Ok(dump_path) = std::env::var("MFR_SCREENSHOT_DUMP") {
+            let _ = handle.update(cx, |ws, _, cx| {
+                if let Err(err) = std::fs::write(&dump_path, crate::parity::dump(ws, cx)) {
+                    eprintln!("state dump failed: {err}");
+                }
+            });
+        }
         let _ = handle.update(cx, |_, window, _| match window.render_to_image() {
             Ok(img) => {
                 if let Err(err) = img.save(&path) {
@@ -218,6 +136,73 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// One `MFR_SCREENSHOT_STEPS` step (`|`-separated): `click:x,y`, `keys:cmd-a enter`,
+/// `type:literal text`, or `wait:ms`. The web side of the parity suite replays the same steps
+/// as real browser input.
+async fn run_step(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, step: &str) {
+    let (kind, arg) = step.split_once(':').unwrap_or((step, ""));
+    match kind {
+        "click" => {
+            let v: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let [x, y] = v[..] else { return };
+            let position = gpui::point(gpui::px(x), gpui::px(y));
+            let _ = cx.update_window(window, |_, window, cx| {
+                window.simulate_mouse_move(position, cx);
+                for down in [true, false] {
+                    let event = if down {
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        })
+                    } else {
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                        })
+                    };
+                    window.dispatch_event(event, cx);
+                }
+            });
+            settle(cx, window, 250).await;
+        }
+        "keys" => {
+            for key in arg.split_whitespace() {
+                let Ok(ks) = gpui::Keystroke::parse(Box::leak(key.to_owned().into_boxed_str())) else {
+                    continue;
+                };
+                let _ = cx.update_window(window, move |_, window, cx| {
+                    window.dispatch_keystroke(ks, cx);
+                    window.refresh();
+                });
+                settle(cx, window, 90).await;
+            }
+        }
+        "type" => {
+            for ch in arg.chars() {
+                let ks = gpui::Keystroke {
+                    modifiers: Default::default(),
+                    key: if ch == ' ' { "space".into() } else { ch.to_lowercase().to_string() },
+                    key_char: Some(ch.to_string()),
+                };
+                let _ = cx.update_window(window, move |_, window, cx| {
+                    window.dispatch_keystroke(ks, cx);
+                });
+            }
+            settle(cx, window, 150).await;
+        }
+        "wait" => {
+            let ms = arg.trim().parse().unwrap_or(300);
+            settle(cx, window, ms).await;
+        }
+        _ => eprintln!("unknown screenshot step: {step}"),
+    }
 }
 
 /// Waits `ms`, then forces a fresh frame. The hidden off-screen window may get no display-link

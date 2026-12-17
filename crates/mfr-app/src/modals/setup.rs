@@ -260,8 +260,14 @@ impl SetupWizard {
         }
     }
 
+    /// Parity fixtures: the current step, for state dumps.
+    #[cfg(feature = "parity")]
+    pub fn step_name(&self) -> String {
+        format!("{:?}", self.step)
+    }
+
     /// Screenshot harness: jumps to the Review step of a filled-in cadet preset.
-    #[cfg(feature = "screenshot")]
+    #[cfg(feature = "parity")]
     pub fn screenshot_cadet_review(&mut self, cx: &mut Context<Self>) {
         self.path = SetupPath::Cadet;
         self.class_year = current_cadet_classes(Utc::now().date_naive()).first().map(|(y, _)| *y);
@@ -812,7 +818,7 @@ impl SetupWizard {
                     .border_1()
                     .border_color(t.border)
                     .text_color(t.paper_ink)
-                    .font_family("Times New Roman")
+                    .font_family(crate::platform::fonts::serif())
                     .text_sm()
                     .flex()
                     .flex_col()
@@ -875,7 +881,7 @@ impl SetupWizard {
                                 .flex_col()
                                 .items_center()
                                 .text_color(t.paper_ink)
-                                .font_family(crate::canvas::COPPERPLATE)
+                                .font_family(crate::platform::fonts::letterhead())
                                 .child(div().text_sm().font_weight(FontWeight::BOLD).child(settings.department_line.clone()))
                                 .child(div().text_xs().font_weight(FontWeight::BOLD).child(settings.organization_line.clone())),
                         )
