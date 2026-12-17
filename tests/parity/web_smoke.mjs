@@ -38,9 +38,11 @@ async function waitForFile(dir, suffix, timeoutMs = 10_000) {
 }
 
 async function main() {
-  if (!existsSync(join(DIST, 'index.html'))) throw new Error('run scripts/build_web.sh first');
-  const server = await serve(DIST);
-  const url = `http://127.0.0.1:${server.address().port}/index.html`;
+  // MFR_WEB_URL=https://esak9781.github.io/mfr-studio/app/ checks a deployed build instead.
+  const remote = process.env.MFR_WEB_URL;
+  if (!remote && !existsSync(join(DIST, 'index.html'))) throw new Error('run scripts/build_web.sh first');
+  const server = remote ? null : await serve(DIST);
+  const url = remote ?? `http://127.0.0.1:${server.address().port}/index.html`;
   const cdp = await launchChrome(WINDOW);
   mkdirSync(join(ROOT, 'tests/parity/out'), { recursive: true });
   const downloads = mkdtempSync(join(tmpdir(), 'mfr-web-downloads-'));
@@ -110,7 +112,7 @@ async function main() {
     check(cdp.logs.length === 0, `no browser errors${cdp.logs.length ? `: ${cdp.logs.join(' | ')}` : ''}`);
   } finally {
     await cdp.close();
-    server.close();
+    server?.close();
     rmSync(downloads, { recursive: true, force: true });
   }
   console.log(failures.length ? `\n${failures.length} check(s) failed` : '\nAll web smoke checks passed');
