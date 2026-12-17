@@ -13,6 +13,7 @@ pub enum PaletteAction {
     SaveMfrFile,
     SaveMfrFileAs,
     OpenPeopleModal,
+    RunSetupWizard,
     UndoDocument,
     RedoDocument,
     OpenRecentLibrary,
@@ -140,6 +141,14 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
             shortcut: Some("Cmd/Ctrl+Shift+P"),
             keywords: "people directory signature block insert author rank".into(),
             action: PaletteAction::OpenPeopleModal,
+        },
+        PaletteCommand {
+            id: "run-setup-wizard".into(),
+            title: "Run Setup Wizard...".into(),
+            category: "People",
+            shortcut: None,
+            keywords: "setup wizard onboarding profile default author cadet usafa squadron letterhead first run".into(),
+            action: PaletteAction::RunSetupWizard,
         },
         PaletteCommand {
             id: "undo-document".into(),

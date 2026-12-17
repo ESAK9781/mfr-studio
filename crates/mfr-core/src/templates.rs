@@ -94,6 +94,19 @@ pub fn builtin_templates() -> Vec<TemplateSpec> {
     ]
 }
 
+/// Standard closing point-of-contact paragraph (AFH 33-337 p. 169: contact information goes in
+/// the last paragraph). Filled from the default author by [`expand_template_variables`].
+pub const CONTACT_PARAGRAPH: &str =
+    "If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.";
+
+/// Fill-in-the-blank text for author placeholders that could not be expanded.
+const AUTHOR_PLACEHOLDER_FALLBACKS: [(&str, &str); 4] = [
+    ("{{AUTHOR_NAME}}", "[Rank Name]"),
+    ("{{AUTHOR_ORG}}", "ORG/SYMBOL"),
+    ("{{AUTHOR_DSN}}", "XXX-XXXX"),
+    ("{{AUTHOR_EMAIL}}", "[email]"),
+];
+
 /// Instantiates a fresh [`MfrDocument`] from a built-in template ID.
 pub fn instantiate_template(template_id: &str) -> MfrDocument {
     match template_id {
@@ -154,7 +167,7 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(0, "State the purpose and key action requested in the opening paragraph."),
                 Paragraph::new(
                     0,
-                    "If you have any questions, please contact [Rank Name] at DSN XXX-XXXX or [email].",
+                    CONTACT_PARAGRAPH,
                 ),
             ];
             doc
@@ -175,7 +188,7 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 ),
                 Paragraph::new(
                     0,
-                    "If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.",
+                    CONTACT_PARAGRAPH,
                 ),
             ];
             doc
@@ -193,10 +206,8 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(0, "Purpose: Request approval of [action / proposal]."),
                 Paragraph::new(0, "Background: [Relevant history, requirement, and authority]."),
                 Paragraph::new(0, "Discussion: [Options considered, costs, and impacts]."),
-                Paragraph::new(
-                    0,
-                    "Recommendation: Approve [recommended course of action]. If you have any questions, please contact {{AUTHOR_NAME}} at DSN {{AUTHOR_DSN}} or {{AUTHOR_EMAIL}}.",
-                ),
+                Paragraph::new(0, "Recommendation: Approve [recommended course of action]."),
+                Paragraph::new(0, CONTACT_PARAGRAPH),
             ];
             doc.decision_blocks = vec![DecisionBlock::new(DecisionStyle::ApproveDisapprove)];
             doc
@@ -214,7 +225,7 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(0, "State the request and the action required of the addressee."),
                 Paragraph::new(
                     0,
-                    "If you have any questions, please contact [Rank Name] at DSN XXX-XXXX or [email].",
+                    CONTACT_PARAGRAPH,
                 ),
             ];
             let ind = doc.add_indorsement("ORG/SYMBOL", "ORG/SYMBOL");
@@ -234,6 +245,7 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(0, "Purpose and Itinerary: [Who traveled, dates, location, and mission purpose]."),
                 Paragraph::new(0, "Key Findings and Discussion: [Concise summary of outcomes]."),
                 Paragraph::new(0, "Recommendations and Costs: [Actionable recommendations and total TDY cost]."),
+                Paragraph::new(0, CONTACT_PARAGRAPH),
             ];
             doc
         }
@@ -251,6 +263,7 @@ pub fn instantiate_template(template_id: &str) -> MfrDocument {
                 Paragraph::new(0, "Observations and Lessons Learned:"),
                 Paragraph::new(1, "[Strength or sustainment item]."),
                 Paragraph::new(1, "[Area for improvement and recommended corrective action]."),
+                Paragraph::new(0, CONTACT_PARAGRAPH),
             ];
             doc
         }
@@ -299,6 +312,12 @@ pub fn expand_template_variables(doc: &mut MfrDocument, author: Option<&PersonRe
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // No DSN on file (e.g. cadets): "DSN {{AUTHOR_DSN}}" becomes the commercial number.
+    let author_comm = author
+        .and_then(|p| p.comm_phone.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let author_email = author
         .and_then(|p| p.email.as_deref())
         .map(str::trim)
@@ -318,6 +337,10 @@ pub fn expand_template_variables(doc: &mut MfrDocument, author: Option<&PersonRe
         }
         if let Some(ref val) = author_dsn {
             out = out.replace("{{AUTHOR_DSN}}", val);
+        } else if let Some(ref val) = author_comm {
+            out = out
+                .replace("DSN {{AUTHOR_DSN}}", val)
+                .replace("{{AUTHOR_DSN}}", val);
         }
         if let Some(ref val) = author_email {
             out = out.replace("{{AUTHOR_EMAIL}}", val);
@@ -325,85 +348,104 @@ pub fn expand_template_variables(doc: &mut MfrDocument, author: Option<&PersonRe
         *text = out;
     };
 
-    let replace_sig = |sig: &mut SignatureBlock| {
-        replace_in(&mut sig.name_line);
-        replace_in(&mut sig.title_or_office_line);
+    for_each_text_field(doc, replace_in);
+    doc.updated_at = Utc::now();
+}
+
+/// Calls `f` on every user-visible text field of `doc` (heading, body, closing, indorsements,
+/// and decision blocks).
+fn for_each_text_field<F: FnMut(&mut String)>(doc: &mut MfrDocument, mut f: F) {
+    let sig_fields = |sig: &mut SignatureBlock, f: &mut F| {
+        f(&mut sig.name_line);
+        f(&mut sig.title_or_office_line);
         if let Some(org) = &mut sig.organization_line {
-            replace_in(org);
+            f(org);
         }
     };
 
-    replace_in(&mut doc.letterhead.department_line);
-    replace_in(&mut doc.letterhead.organization_line);
+    f(&mut doc.letterhead.department_line);
+    f(&mut doc.letterhead.organization_line);
     for recipient in &mut doc.memorandum_for {
-        replace_in(recipient);
+        f(recipient);
     }
     if let Some(attn) = &mut doc.attention {
-        replace_in(attn);
+        f(attn);
     }
     if let Some(from) = &mut doc.from {
-        replace_in(&mut from.org_symbol);
+        f(&mut from.org_symbol);
         if let Some(street) = &mut from.street_address {
-            replace_in(street);
+            f(street);
         }
         if let Some(csz) = &mut from.city_state_zip {
-            replace_in(csz);
+            f(csz);
         }
     }
-    replace_in(&mut doc.subject);
+    f(&mut doc.subject);
     for reference in &mut doc.references {
-        replace_in(&mut reference.citation);
+        f(&mut reference.citation);
     }
     for paragraph in &mut doc.paragraphs {
-        replace_in(&mut paragraph.text);
+        f(&mut paragraph.text);
     }
     if let Some(auth) = &mut doc.authority_line {
-        replace_in(auth);
+        f(auth);
     }
     if let Some(sig) = &mut doc.signature {
-        replace_sig(sig);
+        sig_fields(sig, &mut f);
     }
     if let Some(sig) = &mut doc.dual_signature_left {
-        replace_sig(sig);
+        sig_fields(sig, &mut f);
     }
     for attachment in &mut doc.attachments {
-        replace_in(&mut attachment.description);
+        f(&mut attachment.description);
     }
     for cc in &mut doc.courtesy_copies {
-        replace_in(&mut cc.recipient);
+        f(&mut cc.recipient);
         if let Some(note) = &mut cc.note {
-            replace_in(note);
+            f(note);
         }
     }
     for dist in &mut doc.distribution {
-        replace_in(dist);
+        f(dist);
     }
     if let Some(afd) = &mut doc.automated_file_designator {
-        replace_in(afd);
+        f(afd);
     }
     for ind in &mut doc.indorsements {
-        replace_in(&mut ind.office_symbol);
-        replace_in(&mut ind.memorandum_for);
+        f(&mut ind.office_symbol);
+        f(&mut ind.memorandum_for);
         for p in &mut ind.paragraphs {
-            replace_in(&mut p.text);
+            f(&mut p.text);
         }
         if let Some(sig) = &mut ind.signature {
-            replace_sig(sig);
+            sig_fields(sig, &mut f);
         }
     }
     for decision in &mut doc.decision_blocks {
         if let Some(heading) = &mut decision.heading {
-            replace_in(heading);
+            f(heading);
         }
         if let Some(comments) = &mut decision.comments {
-            replace_in(comments);
+            f(comments);
         }
         if let Some(sig) = &mut decision.signature {
-            replace_sig(sig);
+            sig_fields(sig, &mut f);
         }
     }
+}
 
-    doc.updated_at = Utc::now();
+/// Replaces `{{AUTHOR_*}}` placeholders that [`expand_template_variables`] left intact (no
+/// default author, or the field is empty) with visible fill-in-the-blank text (`[Rank Name]`,
+/// `ORG/SYMBOL`, `XXX-XXXX`, `[email]`) so raw template syntax never reaches a memorandum.
+pub fn fill_unresolved_author_placeholders(doc: &mut MfrDocument) {
+    let fill = |text: &mut String| {
+        if text.contains("{{AUTHOR_") {
+            for (var, blank) in AUTHOR_PLACEHOLDER_FALLBACKS {
+                *text = text.replace(var, blank);
+            }
+        }
+    };
+    for_each_text_field(doc, fill);
 }
 
 #[cfg(test)]
@@ -412,6 +454,29 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn unresolved_author_placeholders_become_fill_in_blanks() {
+        for spec in builtin_templates() {
+            let mut doc = instantiate_template(&spec.id);
+            expand_template_variables(&mut doc, None);
+            fill_unresolved_author_placeholders(&mut doc);
+            let mut leftovers = Vec::new();
+            for_each_text_field(&mut doc, |t| {
+                if t.contains("{{") {
+                    leftovers.push(t.clone());
+                }
+            });
+            assert!(leftovers.is_empty(), "{}: {leftovers:?}", spec.id);
+        }
+        let mut doc = instantiate_template("in-turn-memo");
+        fill_unresolved_author_placeholders(&mut doc);
+        assert_eq!(
+            doc.paragraphs.last().unwrap().text,
+            "If you have any questions, please contact [Rank Name] at DSN XXX-XXXX or [email]."
+        );
+    }
+
     use crate::document::ReferenceItem;
     use crate::format::DateFormat;
     use crate::person::{Branch, Rank};
@@ -507,6 +572,13 @@ mod tests {
             doc.paragraphs[0].text,
             "POC: Capt Bestin D. Blue, 79 FS/DO, DSN {{AUTHOR_DSN}}, {{AUTHOR_EMAIL}}."
         );
+
+        // No DSN but a commercial number: the "DSN" label is replaced too.
+        let mut doc = MfrDocument::new_mfr("Phone");
+        doc.paragraphs = vec![Paragraph::new(0, "Call DSN {{AUTHOR_DSN}}.")];
+        partial.comm_phone = Some("(719) 333-1234".into());
+        expand_template_variables(&mut doc, Some(&partial));
+        assert_eq!(doc.paragraphs[0].text, "Call (719) 333-1234.");
     }
 
     #[test]
@@ -529,9 +601,10 @@ mod tests {
         let doc = instantiate_template("decision-request-memo");
         assert_eq!(doc.kind, DocumentKind::DecisionMemo);
         assert_eq!(doc.subject, "Request for [Action / Approval]");
-        assert_eq!(doc.paragraphs.len(), 4);
+        assert_eq!(doc.paragraphs.len(), 5);
         assert!(doc.paragraphs[0].text.starts_with("Purpose:"));
         assert!(doc.paragraphs[3].text.starts_with("Recommendation:"));
+        assert_eq!(doc.paragraphs[4].text, CONTACT_PARAGRAPH);
         assert_eq!(doc.decision_blocks.len(), 1);
         assert_eq!(doc.decision_blocks[0].style, DecisionStyle::ApproveDisapprove);
         assert!(doc.from.is_some());

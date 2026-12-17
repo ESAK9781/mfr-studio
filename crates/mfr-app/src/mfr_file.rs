@@ -1,4 +1,4 @@
-//! Native `.mfr` project file I/O wrapping [`mfr_core::MfrFileEnvelope`].
+//! Native (filesystem) `.mfr` project file I/O wrapping [`mfr_core::MfrFileEnvelope`].
 //!
 //! Supports:
 //! - Saving and opening `.mfr` (and legacy `.mfr.json`) files using versioned JSON envelopes.
@@ -9,39 +9,10 @@ use std::path::{Path, PathBuf};
 
 use mfr_core::{MfrDocument, MfrFileEnvelope};
 
-/// Primary file extension for native MFR Studio documents.
-pub const MFR_EXTENSION: &str = "mfr";
+pub use mfr_core::{MFR_EXTENSION, suggested_mfr_filename};
 
 /// Uniform Type Identifier registered in `Info.plist` for macOS Finder integration.
 pub const MFR_UTI: &str = "mil.mfrstudio.mfr";
-
-/// Generates a filesystem-safe `<slug>.mfr` default filename from the document's subject.
-pub fn suggested_mfr_filename(doc: &MfrDocument) -> String {
-    let mut slug = String::new();
-    let mut last_dash = false;
-    for ch in doc.subject.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_' || ch == '/')
-            && !slug.is_empty()
-            && !last_dash
-        {
-            slug.push('-');
-            last_dash = true;
-        }
-        if slug.len() >= 64 {
-            break;
-        }
-    }
-    let slug = slug.trim_end_matches('-');
-    let stem = if slug.is_empty() {
-        "untitled-mfr"
-    } else {
-        slug
-    };
-    format!("{stem}.{MFR_EXTENSION}")
-}
 
 /// Ensures `path` ends with `.mfr` unless it already has `.mfr` or `.mfr.json`.
 pub fn ensure_mfr_extension(path: PathBuf) -> PathBuf {
@@ -61,11 +32,9 @@ pub fn ensure_mfr_extension(path: PathBuf) -> PathBuf {
 
 /// Returns `true` if `path` has a `.mfr` or `.mfr.json` extension (case-insensitive).
 pub fn is_supported_mfr_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".mfr") || lower.ends_with(".mfr.json")
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(mfr_core::is_mfr_filename)
 }
 
 /// Serializes `doc` inside a versioned [`MfrFileEnvelope`] and writes it to `path`.

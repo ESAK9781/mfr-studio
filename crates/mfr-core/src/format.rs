@@ -165,6 +165,12 @@ fn title_case_segment(seg: &str, force: bool) -> String {
     if all_upper || mixed {
         return seg.to_string();
     }
+    // Enlisted ranks and DoD abbreviations have one canonical casing (`ssgt` -> `SSgt`,
+    // `dod` -> `DoD`), as in the AFH 33-337 p. 167 example `(SSgt Angela Harkins)`.
+    let raw_core = seg.trim_matches(|c: char| !c.is_alphanumeric());
+    if let Some(form) = MIXED_CASE_FORMS.iter().find(|f| f.eq_ignore_ascii_case(raw_core)) {
+        return seg.replacen(raw_core, form, 1);
+    }
     let lower = seg.to_lowercase();
     let core = lower.trim_matches(|c: char| !c.is_alphanumeric());
     if !force && MINOR_WORDS.contains(&core) {
@@ -220,7 +226,7 @@ pub fn compute_paragraph_labels(paragraphs: &[Paragraph]) -> Vec<ParagraphLabel>
             *lower = 0;
         }
         let n = counters[d];
-        let letter = index_to_alpha(n);
+        let letter = alpha_label(n);
         let label = match d {
             0 => ParagraphLabel {
                 text: format!("{n}."),
@@ -257,7 +263,44 @@ pub fn compute_paragraph_labels(paragraphs: &[Paragraph]) -> Vec<ParagraphLabel>
     labels
 }
 
-fn index_to_alpha(n: usize) -> String {
+/// Military ordinal (AFH 33-337 p. 182): `1st`, `2d`, `3d`, `4th`, `11th`, `21st`, `22d`
+/// (never `2nd` / `3rd`).
+pub fn military_ordinal(n: u32) -> String {
+    let suffix = match n % 100 {
+        11..=13 => "th",
+        _ => match n % 10 {
+            1 => "st",
+            2 | 3 => "d",
+            _ => "th",
+        },
+    };
+    format!("{n}{suffix}")
+}
+
+/// `true` for a generational name suffix (`Jr`, `Sr.`, `II`, `III`, `IV`, `V`), ignoring
+/// surrounding punctuation and case.
+pub fn is_name_suffix(word: &str) -> bool {
+    matches!(
+        word.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_uppercase()
+            .as_str(),
+        "JR" | "SR" | "II" | "III" | "IV" | "V"
+    )
+}
+
+/// Last name from a signature name line (`BESTIN D. BLUE` / `MARTEL R. WESTHALLER III, Col,
+/// USAF` -> `BLUE` / `WESTHALLER`), skipping a generational suffix.
+pub fn last_name_from_name_line(name_line: &str) -> String {
+    let base = name_line.split(',').next().unwrap_or("").trim();
+    let mut tokens: Vec<&str> = base.split_whitespace().collect();
+    if tokens.len() >= 2 && tokens.last().is_some_and(|t| is_name_suffix(t)) {
+        tokens.pop();
+    }
+    tokens.last().copied().unwrap_or("").to_string()
+}
+
+/// 1-based lowercase letter label: `1 -> a`, `26 -> z`, `27 -> aa` (`0` is treated as `1`).
+pub fn alpha_label(n: usize) -> String {
     if n == 0 {
         return "a".to_string();
     }
@@ -317,8 +360,9 @@ mod tests {
         }
         assert_eq!(
             to_title_case("letter of appreciation (ssgt angela harkins)"),
-            "Letter of Appreciation (Ssgt Angela Harkins)"
+            "Letter of Appreciation (SSgt Angela Harkins)"
         );
+        assert_eq!(to_title_case("dod guidance for a1c training"), "DoD Guidance for A1C Training");
         assert_eq!(to_title_case("self-inspection results"), "Self-Inspection Results");
         assert_eq!(
             to_title_case("training due (suspense: 1 june 2026)"),
@@ -333,6 +377,18 @@ mod tests {
             "Report Due (SUSPENSE: 1 June 2026)"
         );
         assert_eq!(to_title_case("plan for the 2d quarter"), "Plan for the 2d Quarter");
+    }
+
+    #[test]
+    fn shared_label_helpers() {
+        let ords: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 112].map(military_ordinal).into();
+        assert_eq!(ords, ["1st", "2d", "3d", "4th", "11th", "12th", "13th", "21st", "22d", "23d", "101st", "112th"]);
+        assert_eq!([1, 2, 26, 27, 28, 52, 53].map(alpha_label), ["a", "b", "z", "aa", "ab", "az", "ba"]);
+        assert_eq!(last_name_from_name_line("MARTEL R. WESTHALLER III, Colonel, USAF"), "WESTHALLER");
+        assert_eq!(last_name_from_name_line("JOHN Q. PUBLIC, JR."), "PUBLIC");
+        assert_eq!(last_name_from_name_line("JOHN PUBLIC Jr."), "PUBLIC");
+        assert_eq!(last_name_from_name_line("CHER"), "CHER");
+        assert!(is_name_suffix("Jr.") && is_name_suffix("III") && !is_name_suffix("JONES"));
     }
 
     #[test]

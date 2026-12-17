@@ -3020,7 +3020,7 @@ pub fn stack_badges(tops: impl IntoIterator<Item = f32>, height: f32, gap: f32) 
 }
 
 /// Letterhead face: macOS ships Copperplate (not the Windows "Copperplate Gothic Bold").
-const COPPERPLATE: &str = if cfg!(target_os = "macos") { "Copperplate" } else { "Copperplate Gothic Bold" };
+pub(crate) const COPPERPLATE: &str = if cfg!(target_os = "macos") { "Copperplate" } else { "Copperplate Gothic Bold" };
 
 /// One printed run of text, absolutely positioned on the sheet.
 fn printed_element(el: &RenderedElement, s: f32, shift: f32, ink: Hsla, squiggle: Option<Hsla>) -> Div {

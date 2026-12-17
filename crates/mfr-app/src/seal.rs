@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
@@ -32,7 +31,7 @@ pub fn load_cached(path: Option<&str>) -> Option<Arc<Image>> {
         if let Some(hit) = cache.get(&Some(path.to_owned())) {
             return Some(hit.clone());
         }
-        let image = to_gpui(SealImage::load_file(Path::new(path))?);
+        let image = to_gpui(SealImage::load(path)?);
         cache.insert(Some(path.to_owned()), image.clone());
         Some(image)
     })
@@ -54,10 +53,7 @@ pub fn seal_image(custom_seal_path: Option<&str>) -> Arc<Image> {
 
 /// `true` when `custom_seal_path` names a seal file that loads (i.e. it is actually in use).
 pub fn custom_seal_loads(custom_seal_path: Option<&str>) -> bool {
-    custom_seal_path
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .is_some_and(|p| SealImage::load_file(Path::new(p)).is_some())
+    custom_seal_path.and_then(SealImage::load).is_some()
 }
 
 #[cfg(test)]

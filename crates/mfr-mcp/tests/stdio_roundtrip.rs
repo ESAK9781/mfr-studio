@@ -508,7 +508,8 @@ fn templates_builtin_and_custom() {
     assert_ne!(r["document"]["id"], id);
     // By id.
     let r = c.call("create_document", json!({ "template_id": template_id, "apply_default_author": false }));
-    assert!(r["document"]["paragraphs"][0]["text"].as_str().unwrap().contains("{{AUTHOR_NAME}}"));
+    // By id without an author: placeholders become fill-in-the-blank text, never raw `{{...}}`.
+    assert_eq!(r["document"]["paragraphs"][0]["text"], "Contact [Rank Name] at DSN XXX-XXXX.");
 
     // Built-in official memo: placeholder FROM: replaced by the author.
     let r = c.call("create_document", json!({ "template_id": "official-memo" }));

@@ -35,6 +35,18 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// Latest schema version understood by this build.
 const SCHEMA_VERSION: i64 = 3;
 
+/// Progress of the first-run setup wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SetupStatus {
+    /// Never run: the wizard opens on launch.
+    #[default]
+    NotStarted,
+    /// The user chose "Set up later": no automatic prompt, but the app offers to finish setup.
+    Deferred,
+    /// Setup finished.
+    Completed,
+}
+
 /// Persistent application-level defaults & appearance preferences stored in SQLite.
 ///
 /// Applied automatically when creating new documents and restored on app launch.
@@ -57,6 +69,8 @@ pub struct AppSettings {
     pub auto_fit_font: bool,
     pub show_page_numbers_on_two_page: bool,
     pub dark_mode: bool,
+    /// First-run setup wizard progress (absent in older databases -> `NotStarted`).
+    pub setup_status: SetupStatus,
 }
 
 impl Default for AppSettings {
@@ -74,6 +88,7 @@ impl Default for AppSettings {
             auto_fit_font: true,
             show_page_numbers_on_two_page: false,
             dark_mode: true,
+            setup_status: SetupStatus::NotStarted,
         }
     }
 }
@@ -111,7 +126,7 @@ pub fn seals_dir() -> Result<PathBuf> {
 /// seal keeps working if the original file moves. An existing, different file with the same
 /// name is never overwritten (`name-2.png`, `name-3.png`, ...). Returns the stored path.
 pub fn import_seal_into(dest_dir: &Path, src: &Path) -> Result<PathBuf> {
-    let image = mfr_core::SealImage::load_file(src).ok_or_else(|| {
+    let image = src.to_str().and_then(mfr_core::SealImage::load).ok_or_else(|| {
         StoreError::NotFound(format!(
             "a PNG or JPEG image (max {} MB) at {}",
             mfr_core::MAX_SEAL_BYTES / (1024 * 1024),
@@ -1588,7 +1603,9 @@ mod tests {
             auto_fit_font: false,
             show_page_numbers_on_two_page: true,
             dark_mode: false,
+            setup_status: SetupStatus::Completed,
         };
+        assert_eq!(initial.setup_status, SetupStatus::NotStarted);
         store.save_app_settings(&custom).unwrap();
         let loaded = store.get_app_settings().unwrap();
         assert_eq!(loaded, custom);

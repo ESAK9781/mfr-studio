@@ -623,10 +623,7 @@ fn bind_plaintext_sig_tokens(text: &str, max_group_chars: usize) -> Vec<String> 
             "USAF" | "USSF" | "USAFR" | "ANG" | "DAF" | "USA" | "USN" | "USMC" | "USCG"
                 | "MC" | "DC" | "NC" | "BSC" | "MSC" | "CH"
         );
-        let is_suffix = matches!(
-            strip_p(&g).to_ascii_uppercase().as_str(),
-            "JR" | "SR" | "II" | "III" | "IV" | "V"
-        );
+        let is_suffix = mfr_core::is_name_suffix(strip_p(&g));
         if let Some(prev) = out.last_mut() {
             let bind = (prev.ends_with(',') && is_branch) || (!prev.ends_with(',') && is_suffix);
             if bind && prev.chars().count() + 1 + g.chars().count() <= max_group_chars {

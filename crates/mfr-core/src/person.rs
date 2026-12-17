@@ -19,6 +19,11 @@ pub enum Rank {
     MSgt,
     SMSgt,
     CMSgt,
+    // USAF Academy cadets (Cadet Fourth Class = freshman .. Cadet First Class = senior)
+    C4C,
+    C3C,
+    C2C,
+    C1C,
     // Officer (O-1 to O-10)
     SecondLt,
     FirstLt,
@@ -49,6 +54,10 @@ impl Rank {
             Self::MSgt => "MSgt".into(),
             Self::SMSgt => "SMSgt".into(),
             Self::CMSgt => "CMSgt".into(),
+            Self::C4C => "C4C".into(),
+            Self::C3C => "C3C".into(),
+            Self::C2C => "C2C".into(),
+            Self::C1C => "C1C".into(),
             Self::SecondLt => "2d Lt".into(),
             Self::FirstLt => "1st Lt".into(),
             Self::Capt => "Capt".into(),
@@ -106,6 +115,10 @@ impl Rank {
             "msgt" | "mastersergeant" | "e7" => Some(Self::MSgt),
             "smsgt" | "seniormastersergeant" | "e8" => Some(Self::SMSgt),
             "cmsgt" | "chiefmastersergeant" | "e9" => Some(Self::CMSgt),
+            "c4c" | "cadetfourthclass" | "fourthclasscadet" | "doolie" => Some(Self::C4C),
+            "c3c" | "cadetthirdclass" | "thirdclasscadet" => Some(Self::C3C),
+            "c2c" | "cadetsecondclass" | "secondclasscadet" => Some(Self::C2C),
+            "c1c" | "cadetfirstclass" | "firstclasscadet" | "firstie" => Some(Self::C1C),
             "2dlt" | "2ndlt" | "2lt" | "secondlieutenant" | "o1" => Some(Self::SecondLt),
             "1stlt" | "1lt" | "firstlieutenant" | "o2" => Some(Self::FirstLt),
             "capt" | "cpt" | "captain" | "o3" => Some(Self::Capt),
@@ -146,6 +159,11 @@ impl Rank {
             Self::MSgt => 70,
             Self::SMSgt => 80,
             Self::CMSgt => 90,
+            // Cadets rank below second lieutenants and above enlisted members.
+            Self::C4C => 91,
+            Self::C3C => 92,
+            Self::C2C => 93,
+            Self::C1C => 94,
             Self::SecondLt => 100,
             Self::FirstLt => 110,
             Self::Capt => 120,
@@ -194,6 +212,10 @@ impl Rank {
             Self::MSgt => (10, 7),
             Self::SMSgt => (10, 8),
             Self::CMSgt => (10, 9),
+            Self::C4C => (15, 1),
+            Self::C3C => (15, 2),
+            Self::C2C => (15, 3),
+            Self::C1C => (15, 4),
             Self::SecondLt => (20, 1),
             Self::FirstLt => (20, 2),
             Self::Capt => (20, 3),
@@ -205,6 +227,13 @@ impl Rank {
             Self::LtGen => (20, 9),
             Self::Gen => (20, 10),
         }
+    }
+}
+
+impl Rank {
+    /// `true` for USAF Academy cadet grades (`C4C` .. `C1C`).
+    pub fn is_cadet(&self) -> bool {
+        matches!(self, Self::C4C | Self::C3C | Self::C2C | Self::C1C)
     }
 }
 

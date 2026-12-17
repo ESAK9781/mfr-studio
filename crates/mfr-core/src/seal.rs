@@ -9,14 +9,47 @@
 //!
 //! Only the PNG / JPEG headers are parsed here (to learn the pixel size for aspect-correct
 //! placement); decoding is left to the consumers that actually need pixels.
+//!
+//! # Platform seam
+//! Seal references (`custom_seal_path`, `unit_seal_path`) are opaque keys resolved through
+//! [`SealImage::load`]. Native builds read them as filesystem paths by default; hosts without a
+//! filesystem (the browser / wasm build) install their own byte source once at startup with
+//! [`set_seal_loader`] (e.g. uploads kept in IndexedDB keyed by name).
 
-use std::path::Path;
+use std::sync::OnceLock;
 
 /// The packaged Department of the Air Force seal (512×512, grayscale + alpha PNG).
 pub const DAF_SEAL_PNG: &[u8] = include_bytes!("../../../assets/daf_seal.png");
 
 /// Largest custom seal file accepted (guards against pathological uploads).
 pub const MAX_SEAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Host-provided seal byte source: maps a seal key to its encoded PNG/JPEG bytes.
+pub type SealLoader = fn(&str) -> Option<Vec<u8>>;
+
+static SEAL_LOADER: OnceLock<SealLoader> = OnceLock::new();
+
+/// Installs the process-wide seal byte source, replacing the default (filesystem reads on
+/// native targets, nothing on wasm). Returns `false` if a loader was already installed.
+pub fn set_seal_loader(loader: SealLoader) -> bool {
+    SEAL_LOADER.set(loader).is_ok()
+}
+
+/// Default seal byte source: the key is a filesystem path.
+#[cfg(not(target_family = "wasm"))]
+fn read_seal_bytes_default(key: &str) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(key).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SEAL_BYTES {
+        return None;
+    }
+    std::fs::read(key).ok()
+}
+
+/// No filesystem on the web: custom seals only resolve once the host calls [`set_seal_loader`].
+#[cfg(target_family = "wasm")]
+fn read_seal_bytes_default(_key: &str) -> Option<Vec<u8>> {
+    None
+}
 
 /// Supported seal image container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,22 +107,33 @@ impl SealImage {
         Some(Self { format, width, height, components, bytes })
     }
 
-    /// Reads and validates a seal file. `None` if missing, oversized, or not PNG/JPEG.
-    pub fn load_file(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_SEAL_BYTES {
+    /// Loads and validates the seal stored under `key`: a packaged built-in seal
+    /// (`builtin:usafa/cs04`, see [`crate::usafa`]), else a file path on native targets or
+    /// whatever the installed [`SealLoader`] understands. `None` if the key is blank, the
+    /// seal is missing or oversized, or it is not a PNG/JPEG.
+    pub fn load(key: &str) -> Option<Self> {
+        let key = key.trim();
+        if key.is_empty() {
             return None;
         }
-        Self::parse(std::fs::read(path).ok()?)
+        if let Some(bytes) = crate::usafa::builtin_seal_bytes(key) {
+            return Self::parse(bytes.to_vec());
+        }
+        let bytes = match SEAL_LOADER.get() {
+            Some(loader) => loader(key)?,
+            None => read_seal_bytes_default(key)?,
+        };
+        if bytes.len() as u64 > MAX_SEAL_BYTES {
+            return None;
+        }
+        Self::parse(bytes)
     }
 
-    /// The seal to draw for `custom_seal_path`: the custom file when it loads, otherwise the
+    /// The seal to draw for `custom_seal_path`: the custom seal when it loads, otherwise the
     /// packaged DAF seal.
     pub fn resolve(custom_seal_path: Option<&str>) -> Self {
         custom_seal_path
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .and_then(|p| Self::load_file(Path::new(p)))
+            .and_then(Self::load)
             .unwrap_or_else(Self::default_daf)
     }
 

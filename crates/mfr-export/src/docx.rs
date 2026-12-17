@@ -1892,9 +1892,7 @@ impl FirstPageSeals {
             .letterhead
             .unit_seal_path
             .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .and_then(|p| SealImage::load_file(std::path::Path::new(p)))
+            .and_then(SealImage::load)
             .map(|image| PlacedSeal { slot: SealSlot::Unit, image });
         Self { daf, unit }
     }
@@ -3144,6 +3142,19 @@ mod tests {
         // Letterhead text is still present and the continuation header has no seal.
         assert!(header1.contains("DEPARTMENT OF THE AIR FORCE"));
         assert!(!zip_text(&files, "word/header2.xml").contains("<w:drawing>"));
+    }
+
+    #[test]
+    fn usafa_squadron_patch_is_embedded_as_the_unit_seal() {
+        let mut doc = mfr_fixture();
+        let sq = mfr_core::CadetSquadron::get(21).unwrap();
+        doc.letterhead.unit_seal_path = Some(sq.seal_key());
+        let files = parse_and_validate_zip(&export_document(&doc, ExportFormat::Docx).unwrap());
+        assert_eq!(files.get("word/media/unit_seal.jpg").map(Vec::as_slice), Some(sq.patch_jpeg()));
+
+        let pdf = export_document(&doc, ExportFormat::Pdf).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/UnitSeal") && text.contains("/DCTDecode"));
     }
 
     #[test]

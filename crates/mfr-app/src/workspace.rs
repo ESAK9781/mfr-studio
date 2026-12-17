@@ -9,15 +9,15 @@ use gpui::{
     prelude::*, px, rgba,
 };
 use mfr_core::{
-    Branch, DocumentKind, LetterheadMode, MfrDocument, MfrFileEnvelope, PersonRecord, Rank,
-    builtin_templates, to_title_case,
+    DocumentKind, LetterheadMode, MfrDocument, MfrFileEnvelope, PersonRecord, builtin_templates,
+    to_title_case,
 };
 use mfr_layout::{LayoutMetrics, RenderedDocument, layout_document};
 use mfr_lint::{
     Diagnostic, DiagnosticTarget, FixAction, apply_all_safe_fixes, apply_fix, lint_document,
     lint_summary,
 };
-use mfr_store::{AppSettings, CustomTemplate, LocalStore};
+use mfr_store::{AppSettings, CustomTemplate, LocalStore, SetupStatus};
 use uuid::Uuid;
 
 use crate::diagnostics::{
@@ -40,6 +40,7 @@ use crate::modals::people::{
     swap_dual_signatures,
 };
 use crate::modals::settings::{SettingsModal, SettingsModalEvent, SettingsTab};
+use crate::modals::setup::{SetupWizard, SetupWizardEvent};
 use crate::modals::templates::{
     TemplateGalleryAction, TemplateGalleryMode, TemplateGalleryState,
     instantiate_builtin_with_author, instantiate_custom_with_author, render_template_gallery,
@@ -448,6 +449,11 @@ pub struct WorkspaceView {
     _people_modal_sub: Option<Subscription>,
     pub settings_modal: Option<Entity<SettingsModal>>,
     _settings_modal_sub: Option<Subscription>,
+    pub setup_wizard: Option<Entity<SetupWizard>>,
+    _setup_wizard_sub: Option<Subscription>,
+    /// The untouched starter document created on a fresh install (id, `updated_at`), replaced
+    /// by a personalized one when setup finishes.
+    pristine_starter: Option<(Uuid, chrono::DateTime<Utc>)>,
     people_status: Option<String>,
     /// Persistence / auto-save / live MCP sync state.
     doc_dirty: bool,
@@ -487,41 +493,33 @@ impl WorkspaceView {
             LocalStore::open_default().or_else(|_| LocalStore::open_in_memory())
         }
         .ok();
+        #[allow(unused_mut)] // only the screenshot build seeds a sample signer
         let mut cached_people = store
             .as_ref()
             .and_then(|s| s.list_personnel().ok())
             .unwrap_or_default();
 
-        if cached_people.is_empty() {
-            let default_author = PersonRecord {
-                id: Uuid::new_v4(),
-                first_name: "Bestin".into(),
-                middle_initial: Some("D".into()),
-                last_name: "Blue".into(),
-                suffix: None,
-                rank: Rank::Capt,
-                custom_rank: None,
-                branch: Branch::USAF,
-                credentials: None,
-                duty_title: "Director of Operations".into(),
-                org_symbol: "ACSC/CCS".into(),
-                org_name: None,
-                street_address: None,
-                city_state_zip: None,
-                dsn_phone: Some("493-5555".into()),
-                comm_phone: None,
-                email: Some("bestin.blue@us.af.mil".into()),
-                is_default_author: true,
-                use_count: 1,
-                last_used_at: Some(Utc::now()),
-            };
+        // Builds from before the setup wizard seeded a fake default author; drop it so those
+        // installs get the wizard instead of signing memos as someone who doesn't exist.
+        if let Some(i) = cached_people.iter().position(is_legacy_seed_author) {
+            let seed = cached_people.remove(i);
             if let Some(s) = &store {
-                let _ = s.upsert_person(&default_author);
+                let _ = s.delete_person(seed.id);
             }
-            cached_people.push(default_author);
         }
 
-        let app_settings = store
+        // Screenshot runs use a sample signer so visual checks show realistic blocks; a real
+        // install starts with no people at all until the user runs setup.
+        #[cfg(feature = "screenshot")]
+        if cached_people.is_empty() {
+            let sample = screenshot_sample_author();
+            if let Some(s) = &store {
+                let _ = s.upsert_person(&sample);
+            }
+            cached_people.push(sample);
+        }
+
+        let mut app_settings = store
             .as_ref()
             .and_then(|s| s.get_app_settings().ok())
             .unwrap_or_default();
@@ -536,10 +534,8 @@ impl WorkspaceView {
             .and_then(|s| s.list_custom_templates().ok())
             .unwrap_or_default();
 
-        let default_author = cached_people
-            .iter()
-            .find(|p| p.is_default_author)
-            .or_else(|| cached_people.first());
+        // Only an explicitly chosen default author pre-fills documents; never guess one.
+        let default_author = cached_people.iter().find(|p| p.is_default_author);
 
         let mut document_file_paths = store
             .as_ref()
@@ -562,7 +558,27 @@ impl WorkspaceView {
             screen = WorkspaceScreen::Document;
         }
 
+        let fresh_install = document.is_none()
+            && store.as_ref().is_some_and(|s| {
+                s.load_latest_autosave().ok().flatten().is_none()
+                    && s.list_documents().map(|d| d.is_empty()).unwrap_or(false)
+            });
         let document = document.unwrap_or_else(|| startup_document(store.as_ref(), default_author));
+        let pristine_starter = fresh_install.then_some((document.id, document.updated_at));
+
+        // Installs from before the wizard existed that already chose a default author are
+        // treated as set up rather than being re-prompted.
+        if app_settings.setup_status == SetupStatus::NotStarted && default_author.is_some() {
+            app_settings.setup_status = SetupStatus::Completed;
+            if let Some(s) = &store {
+                let _ = s.save_app_settings(&app_settings);
+            }
+        }
+
+        // First launch: open the setup wizard (screenshot runs opt in with the `setup` state).
+        if app_settings.setup_status == SetupStatus::NotStarted && !cfg!(feature = "screenshot") {
+            cx.defer_in(window, |this: &mut Self, window, cx| this.open_setup_wizard(window, cx));
+        }
 
         // Seed realistic recent documents for screenshot visual verification (in-memory store only).
         #[cfg(feature = "screenshot")]
@@ -664,6 +680,9 @@ impl WorkspaceView {
             _people_modal_sub: None,
             settings_modal: None,
             _settings_modal_sub: None,
+            setup_wizard: None,
+            _setup_wizard_sub: None,
+            pristine_starter,
             people_status: None,
             doc_dirty: false,
             local_edit_seq: 0,
@@ -1096,6 +1115,101 @@ impl WorkspaceView {
         }
     }
 
+    /// Opens the first-run setup wizard (also reachable from Settings, the command palette, and
+    /// the landing-page banner until setup is finished).
+    pub fn open_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |c, cx| c.deactivate(cx));
+        self.close_all_menus();
+        self.active_modal = None;
+        self.settings_modal = None;
+        self._settings_modal_sub = None;
+        let theme = self.theme;
+        let settings = self.app_settings.clone();
+        let existing = self.default_author().cloned();
+        let wizard = cx.new(|cx| SetupWizard::new(theme, settings, existing.as_ref(), window, cx));
+        let focus = wizard.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(&wizard, window, |this, _, event, window, cx| {
+            this.handle_setup_wizard_event(event, window, cx);
+        });
+        self.setup_wizard = Some(wizard);
+        self._setup_wizard_sub = Some(sub);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup_wizard = None;
+        self._setup_wizard_sub = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn handle_setup_wizard_event(
+        &mut self,
+        event: &SetupWizardEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SetupWizardEvent::Later => {
+                if self.app_settings.setup_status == SetupStatus::NotStarted {
+                    self.app_settings.setup_status = SetupStatus::Deferred;
+                    if let Some(store) = &self.store {
+                        let _ = store.save_app_settings(&self.app_settings);
+                    }
+                }
+            }
+            SetupWizardEvent::Finished { person, settings } => {
+                self.finish_setup((**person).clone(), settings.clone(), cx);
+            }
+        }
+        self.close_setup_wizard(window, cx);
+    }
+
+    /// Saves the wizard's profile as the only default author, persists its settings, and
+    /// personalizes the untouched first-run starter document.
+    fn finish_setup(&mut self, person: PersonRecord, settings: AppSettings, cx: &mut Context<Self>) {
+        if let Some(store) = &self.store {
+            let _ = store.upsert_person(&person);
+            let _ = store.set_default_author(person.id);
+            let _ = store.save_app_settings(&settings);
+        }
+        for p in &mut self.cached_people {
+            p.is_default_author = false;
+        }
+        // Re-running setup updates the existing default author in place.
+        if let Some(existing) = self.cached_people.iter_mut().find(|p| p.id == person.id) {
+            *existing = person.clone();
+        } else {
+            self.cached_people.push(person.clone());
+        }
+        self.app_settings = settings;
+        self.theme = if self.app_settings.dark_mode { Theme::dark() } else { Theme::light() };
+
+        let pristine = self
+            .pristine_starter
+            .take()
+            .is_some_and(|(id, at)| id == self.document.id && at == self.document.updated_at);
+        if pristine {
+            let old_id = self.document.id;
+            let mut doc = instantiate_builtin_with_author("mfr-meeting", Some(&person));
+            self.app_settings.apply_to_document(&mut doc);
+            if let Some(store) = &self.store {
+                let _ = store.delete_document(old_id);
+                let _ = store.save_document(&doc);
+            }
+            self.recent_documents.retain(|d| d.id != old_id);
+            self.recent_documents.insert(0, doc.clone());
+            let subject = doc.subject.clone();
+            self.document = doc;
+            self.history.reset(&self.document);
+            self.doc_dirty = false;
+            self.recompute_clean();
+            self.title_input.update(cx, |i, cx| i.set_text(subject, cx));
+        }
+        self.sync_people_modal(cx);
+    }
+
     /// Opens the Persistent Settings modal (`Cmd/Ctrl+,` or Settings gear button).
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_tab(SettingsTab::DefaultsHeader, window, cx);
@@ -1236,6 +1350,10 @@ impl WorkspaceView {
                 self.sync_people_modal(cx);
                 self.sync_settings_modal(cx);
                 cx.notify();
+            }
+            SettingsModalEvent::RunSetupWizard => {
+                self.close_settings_modal(window, cx);
+                self.open_setup_wizard(window, cx);
             }
             SettingsModalEvent::SaveMfrFile => {
                 self.save_mfr_file(cx);
@@ -1729,6 +1847,10 @@ impl WorkspaceView {
             }
             PaletteAction::OpenPeopleModal => {
                 self.open_people_modal(InsertTarget::Signature, window, cx);
+                return;
+            }
+            PaletteAction::RunSetupWizard => {
+                self.open_setup_wizard(window, cx);
                 return;
             }
             PaletteAction::UndoDocument => {
@@ -4020,12 +4142,48 @@ impl Render for WorkspaceView {
             .children(self.export_modal.clone())
             .when_some(self.people_modal.clone(), |el, modal| el.child(modal))
             .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
+            .when_some(self.setup_wizard.clone(), |el, wizard| el.child(wizard))
     }
 }
 
 impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// The placeholder author older builds inserted on first launch (Capt Bestin D. Blue, ACSC/CCS).
+fn is_legacy_seed_author(p: &PersonRecord) -> bool {
+    p.first_name == "Bestin"
+        && p.last_name == "Blue"
+        && p.org_symbol == "ACSC/CCS"
+        && p.email.as_deref() == Some("bestin.blue@us.af.mil")
+}
+
+/// Sample signer for screenshot runs only (in-memory store).
+#[cfg(feature = "screenshot")]
+fn screenshot_sample_author() -> PersonRecord {
+    PersonRecord {
+        id: Uuid::new_v4(),
+        first_name: "Bestin".into(),
+        middle_initial: Some("D".into()),
+        last_name: "Blue".into(),
+        suffix: None,
+        rank: mfr_core::Rank::Capt,
+        custom_rank: None,
+        branch: mfr_core::Branch::USAF,
+        credentials: None,
+        duty_title: "Director of Operations".into(),
+        org_symbol: "ACSC/CCS".into(),
+        org_name: None,
+        street_address: None,
+        city_state_zip: None,
+        dsn_phone: Some("493-5555".into()),
+        comm_phone: None,
+        email: Some("bestin.blue@us.af.mil".into()),
+        is_default_author: true,
+        use_count: 1,
+        last_used_at: Some(Utc::now()),
     }
 }
 
@@ -4102,7 +4260,7 @@ fn seed_screenshot_library(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfr_core::Paragraph;
+    use mfr_core::{Branch, Paragraph, Rank};
 
     fn sample_author() -> PersonRecord {
         PersonRecord {

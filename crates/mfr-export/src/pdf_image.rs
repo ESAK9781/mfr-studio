@@ -43,8 +43,7 @@ impl PdfImage {
 
     /// Prepares the right-hand unit seal; `None` if unset, unreadable, or undecodable.
     pub(crate) fn for_unit_seal(unit_seal_path: Option<&str>) -> Option<Self> {
-        let path = unit_seal_path.map(str::trim).filter(|p| !p.is_empty())?;
-        Self::prepare(&SealImage::load_file(std::path::Path::new(path))?)
+        Self::prepare(&SealImage::load(unit_seal_path?)?)
     }
 
     pub(crate) fn prepare(seal: &SealImage) -> Option<Self> {

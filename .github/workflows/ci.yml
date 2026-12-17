@@ -29,3 +29,21 @@ jobs:
 
       - name: Run Clippy with warnings denied
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  wasm:
+    name: Portable crates (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check portable crates for wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown -p mfr-core -p mfr-layout -p mfr-lint -p mfr-export

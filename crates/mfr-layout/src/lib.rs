@@ -1322,13 +1322,7 @@ fn recipient_lines(ctx: &Ctx, addr_x: f32, recipients: &[&str]) -> Vec<FlowLine>
 
 /// Lowercase letter label for reference `i` (`a`..`z`, then `aa`, `ab`, ...).
 fn reference_letter(i: usize) -> String {
-    let mut n = i + 1;
-    let mut out = String::new();
-    while n > 0 {
-        out.insert(0, (b'a' + ((n - 1) % 26) as u8) as char);
-        n = (n - 1) / 26;
-    }
-    out
+    mfr_core::alpha_label(i + 1)
 }
 
 /// `Reference:` / `References:` lines (with the leading blank line), 2nd line below SUBJECT:.

@@ -68,16 +68,7 @@ impl InsertTarget {
     pub fn display_label(self) -> String {
         match self {
             Self::IndorsementSignature(idx) => {
-                let n = idx + 1;
-                let suffix = match n % 100 {
-                    11..=13 => "th",
-                    _ => match n % 10 {
-                        1 => "st",
-                        2 | 3 => "d",
-                        _ => "th",
-                    },
-                };
-                format!("{n}{suffix} Ind Sig")
+                format!("{} Ind Sig", mfr_core::military_ordinal(idx as u32 + 1))
             }
             other => other.label().to_string(),
         }
@@ -165,6 +156,10 @@ pub const SELECTABLE_RANKS: &[Rank] = &[
     Rank::MSgt,
     Rank::SMSgt,
     Rank::CMSgt,
+    Rank::C4C,
+    Rank::C3C,
+    Rank::C2C,
+    Rank::C1C,
     Rank::SecondLt,
     Rank::FirstLt,
     Rank::Capt,

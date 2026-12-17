@@ -2,7 +2,7 @@
 
 use mfr_core::{
     AttachmentItem, CourtesyCopyItem, MfrDocument, OriginAddress, Paragraph, PersonRecord,
-    ReferenceItem, SignatureBlock, builtin_templates, expand_template_variables,
+    ReferenceItem, SignatureBlock, builtin_templates, expand_template_variables, fill_unresolved_author_placeholders,
     instantiate_template,
 };
 use serde_json::{Map, Value, json};
@@ -601,6 +601,7 @@ fn instantiate(
             }
         }
         expand_template_variables(&mut doc, author);
+        fill_unresolved_author_placeholders(&mut doc);
         return Ok(doc);
     }
     let customs = server.store().list_custom_templates()?;
@@ -620,6 +621,7 @@ fn instantiate(
         doc.signature = Some(author.to_signature_block(doc.kind));
     }
     expand_template_variables(&mut doc, author);
+    fill_unresolved_author_placeholders(&mut doc);
     Ok(doc)
 }
 

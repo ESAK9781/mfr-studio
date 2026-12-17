@@ -2,7 +2,8 @@
 //!
 //! `MFR_SCREENSHOT=/path/out.png` renders the live window to a PNG with GPUI's
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
-//! overlay first (comma-separated states combine): `landing`, `doc`, `palette`, `templates`, `people`, `export`,
+//! overlay first (comma-separated states combine): `landing`, `setup` (first-run wizard), `setup_review`,
+//! `setup_banner` (landing with the "finish setup" banner), `doc`, `palette`, `templates`, `people`, `export`,
 //! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
 //! `official`, `light`, `unitseal`, `longsig` / `dualsig` (long single / long dual signature blocks), and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
@@ -42,15 +43,30 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
             // Comma-separated states combine, e.g. `light,paragraph,guides`. Any state other
             // than the landing/theme ones opens the Document screen first.
             for state in state.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if !matches!(state, "landing" | "landing_light" | "light") {
+                if !matches!(state, "landing" | "landing_light" | "light" | "setup" | "setup_review" | "setup_banner") {
                     ws.screen = WorkspaceScreen::Document;
                 }
                 match state {
                     "landing" => ws.screen = WorkspaceScreen::Landing,
+                    "setup_banner" => {
+                        ws.screen = WorkspaceScreen::Landing;
+                        ws.app_settings.setup_status = mfr_store::SetupStatus::Deferred;
+                    }
                     "landing_light" | "light" | "document_light" => {
                         ws.theme = crate::theme::Theme::light();
                     }
                     "palette" => ws.open_command_palette(),
+                    "setup" => {
+                        ws.screen = WorkspaceScreen::Landing;
+                        ws.open_setup_wizard(window, cx);
+                    }
+                    "setup_review" => {
+                        ws.screen = WorkspaceScreen::Landing;
+                        ws.open_setup_wizard(window, cx);
+                        if let Some(w) = ws.setup_wizard.clone() {
+                            w.update(cx, |w, cx| w.screenshot_cadet_review(cx));
+                        }
+                    }
                     "templates" => ws.open_template_gallery(),
                     "library" => ws.open_recent_library(),
                     "diagnostics" => ws.show_diagnostics = true,
@@ -120,7 +136,7 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
             cx.notify();
             window.refresh();
         });
-        cx.background_executor().timer(Duration::from_millis(300)).await;
+        settle(cx, handle.into(), 300).await;
         if let Ok(click) = std::env::var("MFR_SCREENSHOT_CLICK") {
             let mut it = click.split(',').filter_map(|v| v.trim().parse::<f32>().ok());
             if let (Some(x), Some(y)) = (it.next(), it.next()) {
@@ -147,7 +163,7 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                         cx,
                     );
                 });
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                settle(cx, handle.into(), 200).await;
             }
         }
         if let Ok(scroll) = std::env::var("MFR_SCREENSHOT_SCROLL") {
@@ -168,7 +184,7 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                         cx,
                     );
                 });
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                settle(cx, handle.into(), 200).await;
             }
         }
         if let Ok(keys) = std::env::var("MFR_SCREENSHOT_KEYS") {
@@ -182,10 +198,15 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
                     window.refresh();
                 });
                 // Give the window a frame so focus moves (Enter / arrows) land before the next key.
-                cx.background_executor().timer(Duration::from_millis(90)).await;
+                settle(cx, handle.into(), 90).await;
             }
         }
         cx.background_executor().timer(Duration::from_millis(700)).await;
+        // Force a fresh frame: the hidden off-screen window may not get display-link redraws
+        // (e.g. while the display sleeps), and `render_to_image` reuses the last frame.
+        // Second pass: images (seals, patches) decode asynchronously after the first draw.
+        settle(cx, handle.into(), 400).await;
+        settle(cx, handle.into(), 400).await;
         let _ = handle.update(cx, |_, window, _| match window.render_to_image() {
             Ok(img) => {
                 if let Err(err) = img.save(&path) {
@@ -199,3 +220,15 @@ pub fn schedule(window: Task<gpui::Result<WindowHandle<WorkspaceView>>>, cx: &mu
     .detach();
 }
 
+/// Waits `ms`, then forces a fresh frame. The hidden off-screen window may get no display-link
+/// redraws (e.g. while the display sleeps), and both click hit-testing and `render_to_image`
+/// use the last drawn frame.
+async fn settle(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, ms: u64) {
+    cx.background_executor().timer(Duration::from_millis(ms)).await;
+    let _ = cx.update(|cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+    });
+}

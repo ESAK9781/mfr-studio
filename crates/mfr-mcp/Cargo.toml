@@ -13,7 +13,7 @@ path = "src/main.rs"
 mfr-core.workspace = true
 mfr-layout.workspace = true
 mfr-lint.workspace = true
-mfr-store = { path = "../mfr-store" }
+mfr-store.workspace = true
 mfr-export.workspace = true
 mfr-sign.workspace = true
 serde_json.workspace = true

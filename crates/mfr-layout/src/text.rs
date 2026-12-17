@@ -211,10 +211,7 @@ fn is_branch_or_cred(word: &str) -> bool {
 }
 
 fn is_name_suffix(word: &str) -> bool {
-    matches!(
-        strip_punct(word).to_ascii_uppercase().as_str(),
-        "JR" | "SR" | "II" | "III" | "IV" | "V"
-    )
+    mfr_core::is_name_suffix(strip_punct(word))
 }
 
 /// Replaces spaces inside indivisible signature tokens with `\u{a0}` (non-breaking space,

@@ -1,11 +1,14 @@
 [workspace]
 resolver = "2"
+# Portable crates (no filesystem, threads, or native libraries; must keep compiling for
+# `wasm32-unknown-unknown`): mfr-core, mfr-layout, mfr-lint, mfr-export.
+# Native-only crates: mfr-store (SQLite), mfr-sign (smart cards), mfr-mcp (stdio), mfr-app (GPUI).
 members = [
     "crates/mfr-core",
-    "crates/mfr-lint",
     "crates/mfr-layout",
-    "crates/mfr-store",
+    "crates/mfr-lint",
     "crates/mfr-export",
+    "crates/mfr-store",
     "crates/mfr-sign",
     "crates/mfr-mcp",
     "crates/mfr-app",
@@ -21,6 +24,7 @@ mfr-core = { path = "crates/mfr-core" }
 mfr-lint = { path = "crates/mfr-lint" }
 mfr-layout = { path = "crates/mfr-layout" }
 mfr-export = { path = "crates/mfr-export" }
+mfr-store = { path = "crates/mfr-store" }
 mfr-sign = { path = "crates/mfr-sign" }
 
 serde = { version = "1", features = ["derive"] }

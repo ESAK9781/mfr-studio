@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui::{Context, Entity, FontWeight, SharedString, Subscription, div, prelude::*, px};
 use mfr_core::{
-    MfrDocument, PersonRecord, TemplateSpec, builtin_templates, expand_template_variables,
+    MfrDocument, PersonRecord, TemplateSpec, builtin_templates, expand_template_variables, fill_unresolved_author_placeholders,
     instantiate_template,
 };
 use mfr_store::CustomTemplate;
@@ -493,8 +493,14 @@ pub fn instantiate_builtin_with_author(
     let mut doc = instantiate_template(template_id);
     if let Some(author) = default_author {
         doc.signature = Some(author.to_signature_block(doc.kind));
+        if let Some(from) = &doc.from
+            && from.org_symbol.trim().eq_ignore_ascii_case("ORG/SYMBOL")
+        {
+            doc.from = Some(author.to_origin_address());
+        }
     }
     expand_template_variables(&mut doc, default_author);
+    fill_unresolved_author_placeholders(&mut doc);
     doc
 }
 
@@ -511,6 +517,7 @@ pub fn instantiate_custom_with_author(
         doc.signature = Some(author.to_signature_block(doc.kind));
     }
     expand_template_variables(&mut doc, default_author);
+    fill_unresolved_author_placeholders(&mut doc);
     doc
 }
 

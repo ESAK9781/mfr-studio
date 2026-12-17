@@ -145,19 +145,7 @@ impl SignatureBlock {
     /// Col, USAF` -> `BLUE` / `WESTHALLER`), used for the last-name sign-off of Explanatory
     /// and Compact Note MFRs (AFH 33-337 p. 188). Generational suffixes are skipped.
     pub fn last_name(&self) -> String {
-        let base = self.name_line.split(',').next().unwrap_or("").trim();
-        let mut tokens: Vec<&str> = base.split_whitespace().collect();
-        if tokens.len() >= 2
-            && tokens.last().is_some_and(|t| {
-                matches!(
-                    t.trim_end_matches('.').to_ascii_uppercase().as_str(),
-                    "JR" | "SR" | "II" | "III" | "IV" | "V"
-                )
-            })
-        {
-            tokens.pop();
-        }
-        tokens.last().copied().unwrap_or("").to_string()
+        crate::format::last_name_from_name_line(&self.name_line)
     }
 }
 
@@ -279,16 +267,7 @@ impl IndorsementBlock {
     /// Formats the AFH 33-337 ordinal label using military ordinals (p. 182):
     /// `1st Ind`, `2d Ind`, `3d Ind`, `4th Ind` (never `2nd` / `3rd`).
     pub fn ordinal_label(&self) -> String {
-        let n = self.number;
-        let suffix = match n % 100 {
-            11..=13 => "th",
-            _ => match n % 10 {
-                1 => "st",
-                2 | 3 => "d",
-                _ => "th",
-            },
-        };
-        format!("{n}{suffix} Ind")
+        format!("{} Ind", crate::format::military_ordinal(self.number.into()))
     }
 }
 

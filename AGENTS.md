@@ -8,16 +8,17 @@ This repository builds **MFR Studio**, an ultra-fast, minimalist desktop applica
 
 When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete tasker 06"*):
 
-1. **Read your tasker** in `TODO.txt` (indexed `01` through `25`).
-2. **Read `SPEC.md`** for exact AFH 33-337 rules, data models, and architecture. Reference `afh33-337.pdf` (Chapter 14, PDF pages 171–198) if you need to verify any Air Force correspondence standard.
+1. **Read your tasker** in `docs/planning/TODO.txt` (indexed `01` through `25`; all completed taskers are kept there as history).
+2. **Read `SPEC.md`** for exact AFH 33-337 rules, data models, and architecture. Reference `docs/reference/afh33-337.pdf` (Chapter 14, PDF pages 171–198) if you need to verify any Air Force correspondence standard.
 3. **Respect crate & file boundaries strictly.** Multiple agents run concurrently in separate git worktrees. Only modify files listed in your tasker's `Scope` to prevent merge conflicts.
-4. **Do NOT mark `TODO.txt` edited** unless explicitly asked (editing `TODO.txt` from parallel worktrees causes unnecessary merge conflicts — let the coordinator update status when merging).
+4. **Do NOT mark `docs/planning/TODO.txt` edited** unless explicitly asked (editing `TODO.txt` from parallel worktrees causes unnecessary merge conflicts — let the coordinator update status when merging).
 5. **Verify before finishing**:
    ```bash
    cargo test --workspace
    cargo clippy --workspace --all-targets
+   cargo check --target wasm32-unknown-unknown -p mfr-core -p mfr-layout -p mfr-lint -p mfr-export
    ```
-   Every crate must compile with **zero warnings** and **all tests passing**.
+   Every crate must compile with **zero warnings** and **all tests passing**, and the portable crates must keep compiling for wasm (see *Portable vs. Native Crates*).
 
 ---
 
@@ -26,21 +27,36 @@ When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete 
 ```text
 ├── AGENTS.md           # This file (auto-read by coding agents)
 ├── SPEC.md             # Full product, AFH 33-337, and technical specification
-├── TODO.txt            # Indexed tasker list (01..17) with wave dependencies
-├── TASKS.md            # Markdown overview of tasks and execution waves
-├── AGENT_PROMPTS.md    # Standalone copy-paste prompts per tasker
-├── afh33-337.pdf       # Official Tongue and Quill reference (27 May 2015)
-├── assets/             # App icons (icon.png, icon.icns)
+├── assets/             # App icons (icon.png, icon.icns) + packaged DAF seal (daf_seal.png)
+├── docs/
+│   ├── MCP.md          # MCP server tools/resources/prompts reference
+│   ├── planning/       # Tasker history: TODO.txt (01..25), TASKS.md, AGENT_PROMPTS.md, UI_AUDIT.md
+│   └── reference/      # afh33-337.pdf — official Tongue and Quill (27 May 2015)
+├── scripts/            # bundle_macos.sh (.app bundling)
 └── crates/
-    ├── mfr-core/       # Pure domain types, AFH 33-337 formatting, ranks, templates
+    │   # Portable (wasm32-compatible)
+    ├── mfr-core/       # Pure domain types, AFH 33-337 formatting, ranks, templates, .mfr envelope
     ├── mfr-layout/     # Deterministic US Letter geometry, pagination, margins, orphan-sig auto-fit
     ├── mfr-lint/       # Real-time Tongue & Quill linter + one-click auto-fixes + style checks
-    ├── mfr-store/      # Local SQLite persistence (documents, FTS5, personnel cache, templates)
     ├── mfr-export/     # Multi-format exporters (PDF, DOCX, Markdown, Plain Text)
+    │   # Native-only
+    ├── mfr-store/      # Local SQLite persistence (documents, FTS5, personnel cache, templates)
     ├── mfr-sign/       # Smart card / CAC / PIV certificate discovery & PDF CMS/PKCS#7 signing
     ├── mfr-mcp/        # Pure-Rust MCP stdio server (tools, resources, prompts for AI agents)
     └── mfr-app/        # Minimalist GPUI desktop UI
 ```
+
+---
+
+## Portable vs. Native Crates (WASM Readiness)
+
+A browser (wasm) build is planned. It will reuse the **portable** crates — `mfr-core`, `mfr-layout`, `mfr-lint`, `mfr-export` — behind a web UI, while `mfr-store`, `mfr-sign`, `mfr-mcp` and `mfr-app` stay native-only. To keep that cheap:
+
+- Portable crates must not touch the filesystem, environment, processes, threads, sockets, or `std::time::Instant` (it panics on `wasm32-unknown-unknown`) outside `#[cfg(test)]`. Take bytes/strings in, return bytes/strings out.
+- Never make a portable crate depend on a native-only crate (`mfr-store`, `mfr-sign`, `gpui`, `rusqlite`, ...).
+- Seal images are resolved through `mfr_core::SealImage::load(key)`; native builds read the key as a file path, a web host installs its own byte source once with `mfr_core::set_seal_loader`.
+- Randomness (`Uuid::new_v4`) and the clock (`Utc::now`) are wired for the browser through target-specific features in `crates/mfr-core/Cargo.toml`; don't add other randomness/clock crates.
+- Pure helpers that a web UI would also need (file naming, formatting, validation) belong in a portable crate, not in `mfr-app`.
 
 ---
 

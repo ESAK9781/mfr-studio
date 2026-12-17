@@ -16,7 +16,7 @@ use gpui::{
 use mfr_core::{DocumentKind, MfrDocument, TemplateSpec, builtin_templates};
 use mfr_layout::compute_layout_metrics;
 use mfr_lint::{lint_document, lint_summary};
-use mfr_store::CustomTemplate;
+use mfr_store::{CustomTemplate, SetupStatus};
 use uuid::Uuid;
 
 use crate::text_input::{InputColors, TextInput, TextInputEvent};
@@ -277,6 +277,9 @@ pub fn render_landing(
                         .flex()
                         .flex_col()
                         .gap(px(28.0))
+                        .when(ws.app_settings.setup_status != SetupStatus::Completed, |el| {
+                            el.child(render_setup_banner(t, cx))
+                        })
                         .child(render_templates_section(
                             &templates,
                             &custom_templates,
@@ -297,6 +300,59 @@ pub fn render_landing(
 }
 
 /// Ultra-thin 36px top navbar: brand mark, compact search input, Open `.mfr`, Settings, Theme.
+/// Shown until the setup wizard is finished: nothing personal is filled in before then.
+fn render_setup_banner(t: Theme, cx: &mut Context<WorkspaceView>) -> impl IntoElement {
+    div()
+        .id("landing-setup-banner")
+        .w_full()
+        .px_4()
+        .py_3()
+        .rounded(px(10.0))
+        .bg(t.accent.opacity(0.10))
+        .border_1()
+        .border_color(t.accent.opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("Finish setting up MFR Studio"),
+                )
+                .child(div().text_xs().text_color(t.text_muted).child(
+                    "Add your name, office symbol, and letterhead so new memos fill in your signature block. USAFA cadets can use the one-click cadet preset.",
+                )),
+        )
+        .child(
+            div()
+                .id("landing-setup-start")
+                .flex_none()
+                .h(px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(t.accent)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.on_accent)
+                .hover(|s| s.opacity(0.88))
+                .cursor_pointer()
+                .child("Set up now")
+                .on_click(cx.listener(|this, _, window, cx| this.open_setup_wizard(window, cx))),
+        )
+}
+
 fn render_landing_navbar(
     ws: &WorkspaceView,
     has_query: bool,

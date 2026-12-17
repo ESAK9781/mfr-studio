@@ -9,3 +9,8 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+
+# Browser (wasm32-unknown-unknown) builds: `Uuid::new_v4` draws randomness from
+# `crypto.getRandomValues` and `Utc::now` from `Date.now()` (chrono's default `wasmbind`).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }

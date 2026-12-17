@@ -9,6 +9,43 @@ use crate::document::MfrDocument;
 /// Current `.mfr.json` schema version supported by this build of MFR Studio.
 pub const MFR_FILE_SCHEMA_VERSION: u32 = 1;
 
+/// File extension for MFR Studio project documents.
+pub const MFR_EXTENSION: &str = "mfr";
+
+/// Generates a filesystem-safe `<slug>.mfr` default filename from the document's subject.
+pub fn suggested_mfr_filename(doc: &MfrDocument) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in doc.subject.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_' || ch == '/')
+            && !slug.is_empty()
+            && !last_dash
+        {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let stem = if slug.is_empty() {
+        "untitled-mfr"
+    } else {
+        slug
+    };
+    format!("{stem}.{MFR_EXTENSION}")
+}
+
+/// Returns `true` if `name` has a `.mfr` or legacy `.mfr.json` extension (case-insensitive).
+pub fn is_mfr_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mfr") || lower.ends_with(".mfr.json")
+}
+
 /// Errors returned when serializing or deserializing an [`MfrFileEnvelope`].
 #[derive(Debug)]
 pub enum MfrFileError {

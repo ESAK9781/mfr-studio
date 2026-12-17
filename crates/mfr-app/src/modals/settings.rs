@@ -53,6 +53,9 @@ enum SealSlot {
 }
 
 fn file_name_of(path: &str) -> SharedString {
+    if let Some(label) = mfr_core::builtin_seal_label(path) {
+        return label.into();
+    }
     std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -93,6 +96,8 @@ pub enum SettingsModalEvent {
     DeletePerson(Uuid),
     SetDefaultAuthor(Uuid),
     ImportPersonnelJson(String),
+    /// Re-run the first-run setup wizard.
+    RunSetupWizard,
     /// Quick file actions from the MCP & Files tab.
     SaveMfrFile,
     SaveMfrFileAs,
@@ -384,7 +389,11 @@ impl SettingsModal {
     }
 
     fn reset_defaults(&mut self, cx: &mut Context<Self>) {
-        self.settings = AppSettings::default();
+        // Restoring formatting defaults is not a reason to re-run first-time setup.
+        self.settings = AppSettings {
+            setup_status: self.settings.setup_status,
+            ..AppSettings::default()
+        };
         let dept = self.settings.department_line.clone();
         let org = self.settings.organization_line.clone();
         self.department_input
@@ -849,6 +858,7 @@ impl SettingsModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 div()
@@ -878,6 +888,7 @@ impl SettingsModal {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(
                                         secondary_button("settings-apply-current", "Apply to Current Doc", t)
@@ -889,6 +900,12 @@ impl SettingsModal {
                                                     this.settings.clone(),
                                                 ));
                                                 cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        secondary_button("settings-run-setup", "Run Setup Wizard…", t)
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(SettingsModalEvent::RunSetupWizard);
                                             })),
                                     )
                                     .child(
@@ -1661,7 +1678,7 @@ impl Render for SettingsModal {
 // Minimalist UI helpers
 // ---------------------------------------------------------------------------
 
-fn section_card(t: Theme, title: &'static str, subtitle: &'static str) -> gpui::Div {
+pub(crate) fn section_card(t: Theme, title: &'static str, subtitle: &'static str) -> gpui::Div {
     div()
         .p_4()
         .rounded(px(8.0))
@@ -1687,7 +1704,7 @@ fn section_card(t: Theme, title: &'static str, subtitle: &'static str) -> gpui::
         )
 }
 
-fn field_label(text: &'static str, t: Theme) -> gpui::Div {
+pub(crate) fn field_label(text: &'static str, t: Theme) -> gpui::Div {
     div()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -1695,7 +1712,7 @@ fn field_label(text: &'static str, t: Theme) -> gpui::Div {
         .child(text)
 }
 
-fn input_box(t: Theme) -> gpui::Div {
+pub(crate) fn input_box(t: Theme) -> gpui::Div {
     div()
         .px_2()
         .py(px(5.0))
@@ -1707,9 +1724,9 @@ fn input_box(t: Theme) -> gpui::Div {
         .text_color(t.text_primary)
 }
 
-fn choice_pill(
+pub(crate) fn choice_pill(
     id: SharedString,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     t: Theme,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1731,7 +1748,7 @@ fn choice_pill(
         .text_color(if active { t.accent } else { t.text_primary })
         .hover(move |s| s.border_color(t.accent))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
 }
 
 fn toggle_row(
@@ -1786,7 +1803,7 @@ fn toggle_row(
         )
 }
 
-fn primary_button(
+pub(crate) fn primary_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     t: Theme,
@@ -1807,7 +1824,7 @@ fn primary_button(
         .child(label.into())
 }
 
-fn secondary_button(
+pub(crate) fn secondary_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     t: Theme,

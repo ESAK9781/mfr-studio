@@ -371,7 +371,7 @@ pub fn parse_branch(raw: &str) -> ToolResult<Branch> {
         .ok_or_else(|| ToolError::new(format!("unknown branch {raw:?}; expected one of {}", BRANCH_NAMES.join(", "))))
 }
 
-const NAMED_RANKS: [Rank; 21] = [
+const NAMED_RANKS: [Rank; 25] = [
     Rank::AB,
     Rank::Amn,
     Rank::A1C,
@@ -381,6 +381,10 @@ const NAMED_RANKS: [Rank; 21] = [
     Rank::MSgt,
     Rank::SMSgt,
     Rank::CMSgt,
+    Rank::C4C,
+    Rank::C3C,
+    Rank::C2C,
+    Rank::C1C,
     Rank::SecondLt,
     Rank::FirstLt,
     Rank::Capt,
@@ -397,7 +401,7 @@ const NAMED_RANKS: [Rank; 21] = [
 
 /// Human-readable rank help for schemas.
 pub const RANK_HELP: &str = "Rank abbreviation per AFH 33-337: AB, Amn, A1C, SrA, SSgt, TSgt, \
-MSgt, SMSgt, CMSgt, 2d Lt, 1st Lt, Capt, Maj, Lt Col, Col, Brig Gen, Maj Gen, Lt Gen, Gen, \
+MSgt, SMSgt, CMSgt, C4C, C3C, C2C, C1C (USAF Academy cadets), 2d Lt, 1st Lt, Capt, Maj, Lt Col, Col, Brig Gen, Maj Gen, Lt Gen, Gen, \
 GS-01..GS-15, SES, Civ. Full spellings (\"Colonel\") are also accepted.";
 
 /// Parses a rank from its abbreviation (`Lt Col`), full spelling (`Lieutenant General`),

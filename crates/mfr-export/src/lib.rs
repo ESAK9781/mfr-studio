@@ -126,52 +126,12 @@ pub(crate) fn format_attachment_description(item: &AttachmentItem) -> String {
     item.formatted_description()
 }
 
-/// Military indorsement ordinals (AFH 33-337 p. 182): `1st`, `2d`, `3d`, `4th` (never `2nd` / `3rd`).
-/// Matches `IndorsementBlock::ordinal_label` in `mfr-core`.
+/// Military indorsement ordinal (`1st`, `2d`, `3d`, `4th`); see [`mfr_core::military_ordinal`].
 pub(crate) fn format_ordinal(n: u8) -> String {
-    let rem100 = n % 100;
-    let suffix = if (11..=13).contains(&rem100) {
-        "th"
-    } else {
-        match n % 10 {
-            1 => "st",
-            2 | 3 => "d",
-            _ => "th",
-        }
-    };
-    format!("{n}{suffix}")
+    mfr_core::military_ordinal(n.into())
 }
 
-pub(crate) fn index_to_alpha(n: usize) -> String {
-    if n == 0 {
-        return "a".to_string();
-    }
-    let mut num = n;
-    let mut out = String::new();
-    while num > 0 {
-        let rem = (num - 1) % 26;
-        out.insert(0, (b'a' + rem as u8) as char);
-        num = (num - 1) / 26;
-    }
-    out
-}
-
-pub(crate) fn extract_last_name(name_line: &str) -> String {
-    let base = name_line.split(',').next().unwrap_or("").trim();
-    let mut tokens: Vec<&str> = base.split_whitespace().collect();
-    if tokens.len() >= 2 {
-        let last_upper = tokens
-            .last()
-            .copied()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_uppercase();
-        if matches!(last_upper.as_str(), "JR" | "SR" | "II" | "III" | "IV" | "V") {
-            tokens.pop();
-        }
-    }
-    tokens.last().copied().unwrap_or("").to_string()
-}
+pub(crate) use mfr_core::{alpha_label as index_to_alpha, last_name_from_name_line as extract_last_name};
 
 pub(crate) fn explanatory_header(doc: &MfrDocument) -> &str {
     if let Some(first) = doc.memorandum_for.first() {
