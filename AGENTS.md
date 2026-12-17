@@ -90,7 +90,27 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 
 ## Releases & Self-Update
 
-- Release: bump `version` in the root `Cargo.toml`, commit, `git tag vX.Y.Z`, push the tag. `release.yml` builds macOS (universal), Windows and Linux archives with `MFR_UPDATE_CHANNEL=github`, signs each with minisign (trusted comment `"<asset> <tag>"`), uploads them with `latest.json`, then runs `pages.yml`.
+### Cutting a Future Release
+
+1. **Bump version** in the root `Cargo.toml` (`[workspace.package] version = "X.Y.Z"`). Run `cargo check --workspace` so `Cargo.lock` updates to match (CI builds with `--locked`).
+2. **Verify locally**: run the test, clippy, and wasm checks from *How to Execute a Tasker*.
+3. **Commit, tag, and push**:
+   ```bash
+   git add Cargo.toml Cargo.lock
+   git commit -m "Release vX.Y.Z"
+   git push origin main
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+   The tag **must** be `vX.Y.Z` matching `Cargo.toml`'s `version` (`release.yml` fails immediately if they diverge).
+4. **Automated pipeline**: pushing the tag triggers `.github/workflows/release.yml`, which:
+   - Builds macOS (universal), Windows (x64), and Linux (x64) release archives with `MFR_UPDATE_CHANNEL=github`.
+   - Signs each archive with minisign (trusted comment `"<asset> <tag>"`), generates `SHA256SUMS.txt` and `latest.json` (`{"version":"X.Y.Z","tag":"vX.Y.Z"}`), and publishes the GitHub Release.
+   - Triggers `.github/workflows/pages.yml` to rebuild the WASM web app and redeploy GitHub Pages (`https://esak9781.github.io/mfr-studio/` and `/app/`).
+5. **Post-release check**: confirm `https://github.com/ESAK9781/mfr-studio/releases/latest/download/latest.json` reflects `X.Y.Z` and all three archives + `.minisig` files are attached. Installed desktop apps will pick up the update automatically on their next check (or via `Settings → Updates` / `mfr-app --update`).
+
+### Release & Updater Invariants
+
 - **Never rename release assets** (`MFR-Studio-macos-universal.zip`, `MFR-Studio-windows-x64.zip`, `MFR-Studio-linux-x64.tar.gz`): the landing page and `updater::asset_name` depend on them, and shipped apps look for them forever.
 - `crates/mfr-app/src/updater.rs` downloads with the system `curl` and unpacks with `ditto`/`tar`; don't add an HTTP/TLS crate for it. Only builds compiled with `MFR_UPDATE_CHANNEL=github` update themselves; `mfr-app --update` updates from the command line.
 - The minisign public key is compiled into `updater.rs`; the secret key is the `MINISIGN_SECRET_KEY` repo secret. Rotating it strands installed apps on their current version (they can't verify new releases), so ship the new key in a release signed with the old one first.
