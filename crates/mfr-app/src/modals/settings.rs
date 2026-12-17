@@ -99,6 +99,8 @@ pub enum SettingsModalEvent {
     ImportPersonnelJson(String),
     /// Re-run the first-run setup wizard.
     RunSetupWizard,
+    /// Settings -> Updates -> "Check for Updates".
+    CheckForUpdates,
     /// Quick file actions from the MCP & Files tab.
     SaveMfrFile,
     SaveMfrFileAs,
@@ -882,6 +884,59 @@ impl SettingsModal {
                                     ),
                             ),
                     ),
+            )
+            .when(!crate::platform::IS_WEB, |el| el.child(self.render_updates_section(cx)))
+    }
+
+    /// Settings -> Updates (desktop only): automatic update checks + "Check Now".
+    fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let version = env!("CARGO_PKG_VERSION");
+        #[cfg(not(target_family = "wasm"))]
+        let supported = crate::updater::supported();
+        #[cfg(target_family = "wasm")]
+        let supported = false;
+        let subtitle = if supported {
+            "MFR Studio checks GitHub for new versions every few hours."
+        } else {
+            "Development build: only release builds from GitHub update themselves."
+        };
+        section_card(t, "Updates", subtitle)
+            .when(supported, |el| {
+                el.child(
+                    toggle_row(
+                        "settings-auto-update",
+                        "Install Updates Automatically",
+                        "Downloads signed releases in the background; they take effect after a restart.",
+                        self.settings.auto_update,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.auto_update = !this.settings.auto_update;
+                        this.emit_settings_changed(cx);
+                    })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(format!("MFR Studio {version}")),
+                    )
+                    .when(supported, |el| {
+                        el.child(
+                            secondary_button("settings-check-updates", "Check for Updates", t)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsModalEvent::CheckForUpdates);
+                                })),
+                        )
+                    }),
             )
     }
 

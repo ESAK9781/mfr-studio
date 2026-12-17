@@ -4,7 +4,7 @@
 //! offscreen renderer and quits. `MFR_SCREENSHOT_STATE` optionally opens an
 //! overlay first (comma-separated states combine): `landing`, `setup` (first-run wizard), `setup_review`,
 //! `setup_banner` (landing with the "finish setup" banner), `doc`, `palette`, `templates`, `people`, `export`,
-//! `library`, `diagnostics`, `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
+//! `library`, `diagnostics`, `update_ready` (update-installed banner), `focus` (no side panels), `rail`, `fields`, `kind`, `guides`,
 //! `official`, `light`, `unitseal`, `longsig` / `dualsig` (long single / long dual signature blocks), and inline canvas editing of `subject`, `paragraph`, `signature`.
 //! Optional input simulation: `MFR_SCREENSHOT_SIZE=WxH`, `MFR_SCREENSHOT_CLICK=x,y`,
 //! `MFR_SCREENSHOT_SCROLL=x,y,dy`, `MFR_SCREENSHOT_KEYS="cmd-a h i"`.

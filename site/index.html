@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MFR Studio — Air Force memorandums, formatted by the book</title>
+  <meta name="description" content="Write Memorandums for Record and Official Memorandums that follow AFH 33-337 (The Tongue and Quill). Live formatting, compliance checks, PDF/Word export and CAC signing. Free for macOS, Windows, Linux and the web.">
+  <meta name="color-scheme" content="dark">
+  <meta property="og:title" content="MFR Studio">
+  <meta property="og:description" content="Air Force memorandums, formatted by the book. Desktop apps and a browser version.">
+  <meta property="og:image" content="screenshot.png">
+  <link rel="icon" type="image/png" href="icon.png">
+  <style>
+    :root {
+      --bg: #0b1020;
+      --bg-2: #111831;
+      --card: #141c36;
+      --border: #26304f;
+      --text: #e8ecf6;
+      --muted: #9aa4bf;
+      --accent: #4ea8f5;
+      --accent-2: #2f7fd0;
+      --radius: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "IBM Plex Sans", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--text); }
+    body { line-height: 1.55; -webkit-font-smoothing: antialiased; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    header.nav { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 17px; color: var(--text); }
+    .brand img { width: 30px; height: 30px; }
+    .nav a.gh { color: var(--muted); font-size: 14px; }
+
+    .hero { text-align: center; padding: 56px 0 40px; }
+    .hero h1 { font-size: clamp(34px, 5.4vw, 56px); line-height: 1.08; margin: 0 0 18px; letter-spacing: -0.02em; }
+    .hero h1 span { color: var(--accent); }
+    .hero p.lede { font-size: clamp(16px, 2vw, 19px); color: var(--muted); max-width: 680px; margin: 0 auto 34px; }
+
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px; padding: 14px 24px; border-radius: 10px;
+      font-weight: 600; font-size: 16px; border: 1px solid transparent; cursor: pointer;
+      transition: transform .08s ease, background .15s ease, border-color .15s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn.primary { background: var(--accent); color: #06121f; }
+    .btn.primary:hover { background: #6bb8f7; }
+    .btn.secondary { background: transparent; color: var(--text); border-color: var(--border); }
+    .btn.secondary:hover { border-color: var(--accent); }
+    .btn svg { width: 18px; height: 18px; flex: none; }
+    .meta { margin-top: 16px; color: var(--muted); font-size: 13.5px; }
+    .meta a { color: var(--muted); text-decoration: underline; }
+
+    .shot { margin: 48px auto 0; max-width: 1040px; border-radius: 14px; overflow: hidden; border: 1px solid var(--border);
+      box-shadow: 0 30px 80px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.02); }
+    .shot img { display: block; width: 100%; height: auto; }
+
+    section { padding: 72px 0 8px; }
+    section h2 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.01em; }
+    section p.sub { color: var(--muted); margin: 0 0 28px; }
+
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .feature { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
+    .feature h3 { font-size: 16px; margin: 0 0 6px; }
+    .feature p { margin: 0; color: var(--muted); font-size: 14.5px; }
+
+    .downloads { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; }
+    .dl { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px;
+      display: flex; flex-direction: column; gap: 10px; }
+    .dl.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+    .dl h3 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+    .dl h3 svg { width: 22px; height: 22px; }
+    .dl p { margin: 0; color: var(--muted); font-size: 14px; flex: 1; }
+    .dl .btn { justify-content: center; padding: 11px 18px; font-size: 15px; }
+    .dl.web .btn { width: 100%; }
+
+    details.help { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px; margin-top: 16px; }
+    details.help summary { cursor: pointer; font-weight: 600; }
+    details.help p, details.help li { color: var(--muted); font-size: 14.5px; }
+    code { background: #0a0f1e; border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; font-size: 13px; color: var(--text); }
+
+    footer { margin-top: 80px; padding: 28px 0 48px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; }
+    footer .row { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="nav">
+      <a class="brand" href="./"><img src="icon.png" alt="">MFR Studio</a>
+      <a class="gh" href="https://github.com/ESAK9781/mfr-studio">GitHub</a>
+    </header>
+
+    <main>
+      <div class="hero">
+        <h1>Air Force memorandums,<br><span>formatted by the book.</span></h1>
+        <p class="lede">
+          Write Memorandums for Record and Official Memorandums that follow AFH 33-337, <em>The Tongue and Quill</em>.
+          MFR Studio handles the margins, spacing, paragraph numbering and signature blocks for you,
+          checks your memo as you type, and exports a ready-to-sign PDF or Word file.
+        </p>
+        <div class="cta">
+          <a class="btn primary" id="primary-download" href="#download">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 21h16"/></svg>
+            <span id="primary-label">Download</span>
+          </a>
+          <a class="btn secondary" href="app/">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            Use it in your browser
+          </a>
+        </div>
+        <div class="meta"><span id="version-line">Free for macOS, Windows and Linux.</span> <a href="#download">All downloads</a></div>
+      </div>
+
+      <div class="shot"><img src="screenshot.png" width="1800" height="1033" alt="MFR Studio showing a Memorandum for Record on the page, with the heading fields panel on the right"></div>
+
+      <section>
+        <h2>What it does</h2>
+        <p class="sub">Built for cadets, Airmen and Guardians who write memos and don't want to fight a word processor.</p>
+        <div class="features">
+          <div class="feature"><h3>Correct format, automatically</h3><p>Letterhead, date, MEMORANDUM FOR, SUBJECT, numbered paragraphs, signature block and attachments are placed exactly as AFH 33-337 specifies.</p></div>
+          <div class="feature"><h3>Checks as you write</h3><p>Flags Tongue and Quill mistakes such as wrong spacing, bad paragraph numbering, an orphaned signature block or a misused word, and fixes most of them in one click.</p></div>
+          <div class="feature"><h3>MFRs and Official Memos</h3><p>Memorandums for Record, Official Memorandums, IN TURN, indorsements and request/decision memos, with templates to start from.</p></div>
+          <div class="feature"><h3>PDF, Word and more</h3><p>Export a pixel-accurate PDF or an editable .docx, or copy the memo as Markdown or plain text.</p></div>
+          <div class="feature"><h3>CAC signing</h3><p>The desktop apps can digitally sign the exported PDF with your CAC/PIV card.</p></div>
+          <div class="feature"><h3>Private by design</h3><p>No account and no server. Your memos and signature blocks stay on your computer or in your browser.</p></div>
+        </div>
+      </section>
+
+      <section id="download">
+        <h2>Download</h2>
+        <p class="sub">The desktop apps keep themselves up to date. The browser version needs no install.</p>
+        <div class="downloads">
+          <div class="dl" data-os="mac">
+            <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-1.9-.9-3.2-.8-1.6 0-3.1 1-4 2.4-1.7 3-.4 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.4 1.2 0 1.7-.8 3.1-.8 1.5 0 1.9.8 3.2.8 1.3 0 2.1-1.2 2.9-2.4.9-1.4 1.3-2.7 1.3-2.8 0 0-2.4-.9-2.4-3.9zM14 5.5c.7-.8 1.1-1.9 1-3-1 0-2.1.7-2.8 1.5-.6.7-1.2 1.8-1 2.9 1.1.1 2.1-.6 2.8-1.4z"/></svg>macOS</h3>
+            <p>macOS 13 Ventura or later. One download for Apple silicon and Intel Macs.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.zip">Download for macOS</a>
+          </div>
+          <div class="dl" data-os="windows">
+            <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.4 4.5v7H3zM11.4 4.3 21 3v8.5h-9.6zM3 12.5h7.4v7L3 18.5zM11.4 12.5H21V21l-9.6-1.3z"/></svg>Windows</h3>
+            <p>Windows 10 or 11, 64-bit. Unzip and run <code>MFR Studio.exe</code>.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64.zip">Download for Windows</a>
+          </div>
+          <div class="dl" data-os="linux">
+            <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c-2.2 0-3.6 1.9-3.6 4.5 0 1.3.3 2.2-.4 3.4-.9 1.5-2.8 3.6-2.8 6.4 0 .7.1 1.3.4 1.8-.8.5-1.6 1.2-1.6 2 0 1.1 1.6 1.4 3 1.6 1 .2 1.8.8 2.6.8.9 0 1.3-.6 2.4-.6s1.5.6 2.4.6c.8 0 1.6-.6 2.6-.8 1.4-.2 3-.5 3-1.6 0-.8-.8-1.5-1.6-2 .3-.5.4-1.1.4-1.8 0-2.8-1.9-4.9-2.8-6.4-.7-1.2-.4-2.1-.4-3.4C15.6 3.9 14.2 2 12 2z"/></svg>Linux</h3>
+            <p>64-bit x86, X11 or Wayland. Unpack and run <code>./mfr-studio</code>.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz">Download for Linux</a>
+          </div>
+          <div class="dl web" data-os="web">
+            <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Browser</h3>
+            <p>Runs in Chrome, Edge, Safari or Firefox with nothing to install. Your work is saved in the browser. CAC signing and the AI-assistant (MCP) connection are desktop-only.</p>
+            <a class="btn secondary" href="app/">Open MFR Studio in the browser</a>
+          </div>
+        </div>
+
+        <details class="help" id="mac-help">
+          <summary>macOS says the app “can’t be opened” or is from an unidentified developer</summary>
+          <p>MFR Studio isn't notarized by Apple yet, so macOS asks before opening it the first time:</p>
+          <ol>
+            <li>Unzip the download and drag <strong>MFR Studio</strong> into your <strong>Applications</strong> folder. Automatic updates need it there.</li>
+            <li>Open it. When macOS blocks it, go to <strong>System Settings → Privacy &amp; Security</strong>, scroll down and click <strong>Open Anyway</strong>.</li>
+          </ol>
+          <p>Or run this in Terminal once: <code>xattr -dr com.apple.quarantine "/Applications/MFR Studio.app"</code></p>
+        </details>
+        <details class="help">
+          <summary>Windows SmartScreen says it “protected your PC”</summary>
+          <p>The app isn't code-signed yet. Click <strong>More info</strong>, then <strong>Run anyway</strong>. Keep the unzipped folder somewhere you can write to, such as your Documents folder, so the app can update itself.</p>
+        </details>
+        <details class="help">
+          <summary>Updates and older versions</summary>
+          <p>The desktop apps check for a new version every few hours, download it in the background and verify its signature, then ask you to restart. You can turn this off in <strong>Settings → Updates</strong>. Release notes and every past version are on the <a href="https://github.com/ESAK9781/mfr-studio/releases">releases page</a>.</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <div class="row">
+        <span>MFR Studio is an independent, open-source project. It is not an official Department of the Air Force product and is not endorsed by the U.S. Air Force, U.S. Space Force or Department of Defense.</span>
+        <span><a href="https://github.com/ESAK9781/mfr-studio">Source on GitHub</a> · MIT / Apache-2.0</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var ua = navigator.userAgent || '';
+      var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+      var os = /Mac|iPhone|iPad/i.test(platform + ua) ? 'mac'
+        : /Win/i.test(platform + ua) ? 'windows'
+        : /Linux|X11/i.test(platform + ua) && !/Android/i.test(ua) ? 'linux'
+        : 'web';
+      // Phones and tablets can't run the desktop apps.
+      if (/iPhone|iPad|Android/i.test(ua) || (os === 'mac' && navigator.maxTouchPoints > 1)) os = 'web';
+
+      var labels = { mac: 'Download for macOS', windows: 'Download for Windows', linux: 'Download for Linux' };
+      var primary = document.getElementById('primary-download');
+      var card = document.querySelector('.dl[data-os="' + os + '"]');
+      if (card) card.classList.add('current');
+      if (labels[os]) {
+        primary.href = card.querySelector('a.btn').href;
+        document.getElementById('primary-label').textContent = labels[os];
+      } else {
+        primary.href = '#download';
+        document.getElementById('primary-label').textContent = 'Desktop downloads';
+      }
+
+      fetch('https://api.github.com/repos/ESAK9781/mfr-studio/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rel) {
+          if (!rel || !rel.tag_name) return;
+          var date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' }) : '';
+          var line = document.getElementById('version-line');
+          line.textContent = 'Version ' + rel.tag_name.replace(/^v/, '') + (date ? ' · ' + date : '') + ' · ';
+          var notes = document.createElement('a');
+          notes.href = rel.html_url;
+          notes.textContent = 'Release notes';
+          line.appendChild(notes);
+          line.appendChild(document.createTextNode(' ·'));
+        })
+        .catch(function () {});
+    })();
+  </script>
+</body>
+</html>

@@ -488,6 +488,7 @@ macro_rules! store_contract_tests {
                     show_page_numbers_on_two_page: true,
                     dark_mode: false,
                     setup_status: SetupStatus::Completed,
+                    auto_update: false,
                 };
                 assert_eq!(initial.setup_status, SetupStatus::NotStarted);
                 store.save_app_settings(&custom).unwrap();

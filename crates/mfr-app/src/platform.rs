@@ -10,16 +10,17 @@ pub use web::*;
 /// `true` when running in a browser (no filesystem, no smart cards, no MCP).
 pub const IS_WEB: bool = cfg!(target_family = "wasm");
 
-/// Font families. The desktop app uses the installed system fonts; the browser build embeds
-/// open, metric-compatible substitutes (`assets/fonts/`) so line breaks and pagination match.
+/// Font families. The macOS/Windows app uses the installed system fonts; the browser and Linux
+/// builds embed open, metric-compatible substitutes (`assets/fonts/`) so line breaks and
+/// pagination match.
 /// Parity runs can make the desktop build use the embedded set too ([`fonts::use_embedded`]).
 pub mod fonts {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static EMBEDDED: AtomicBool = AtomicBool::new(super::IS_WEB);
 
-    /// Font files shipped with the browser build.
-    #[cfg(any(target_family = "wasm", feature = "parity"))]
+    /// Font files shipped with the browser and Linux builds.
+    #[cfg(any(target_family = "wasm", target_os = "linux", feature = "parity"))]
     pub const EMBEDDED_FONTS: &[&[u8]] = &[
         // UI: GPUI's web text system resolves `.SystemUIFont` to IBM Plex Sans.
         include_bytes!("../../../assets/fonts/IBMPlexSans-Regular.ttf"),
@@ -40,7 +41,7 @@ pub mod fonts {
     ];
 
     /// Registers the embedded fonts and switches every family below to them.
-    #[cfg(any(target_family = "wasm", feature = "parity"))]
+    #[cfg(any(target_family = "wasm", target_os = "linux", feature = "parity"))]
     pub fn use_embedded(cx: &mut gpui::App) {
         let fonts = EMBEDDED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
         if let Err(err) = cx.text_system().add_fonts(fonts) {

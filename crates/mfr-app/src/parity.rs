@@ -53,6 +53,11 @@ pub fn apply_states(ws: &mut WorkspaceView, states: &str, window: &mut Window, c
             "templates" => ws.open_template_gallery(),
             "library" => ws.open_recent_library(),
             "diagnostics" => ws.show_diagnostics = true,
+            #[cfg(not(target_family = "wasm"))]
+            "update_ready" if cx.has_global::<crate::updater::Updater>() => {
+                cx.global_mut::<crate::updater::Updater>().state =
+                    crate::updater::UpdateState::Ready("0.2.0".into());
+            }
             "people" => ws.open_people_modal(InsertTarget::Signature, window, cx),
             "settings" => ws.open_settings_tab(SettingsTab::DefaultsHeader, window, cx),
             "settings-people" => ws.open_settings_tab(SettingsTab::People, window, cx),

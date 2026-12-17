@@ -1,0 +1,81 @@
+# GitHub Pages: the landing page (site/) at the root and the browser version of the latest
+# release at /app/. Runs after each release (triggered by release.yml), when site/ changes on
+# main, or by hand.
+name: Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pick the source for the browser version
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The browser version matches the latest desktop release; before the first release
+          # it is built from main.
+          tag="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          if [ -n "$tag" ]; then
+            git worktree add "$RUNNER_TEMP/app-src" "$tag"
+            echo "dir=$RUNNER_TEMP/app-src" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Building the browser version from ${tag:-main}"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.src.outputs.dir }}
+      - name: Install wasm-bindgen-cli (version pinned by Cargo.lock)
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          v="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Install wasm-opt
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen
+      - name: Build the browser version
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: ./scripts/build_web.sh
+      - name: Assemble the site
+        run: |
+          mkdir -p _site
+          cp -R site/. _site/
+          cp -R "${{ steps.src.outputs.dir }}/crates/mfr-web/dist" _site/app
+          touch _site/.nojekyll
+          du -sh _site _site/app
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

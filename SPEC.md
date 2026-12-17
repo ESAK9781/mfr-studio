@@ -161,7 +161,7 @@ Every edit triggers an incremental, sub-millisecond validation pass (`mfr-lint`)
 
 ## 4. Personnel Cache & Quick Signature Blocks
 
-A local SQLite database (`~/.local/share/mfr_tool/mfr_tool.db` or macOS `~/Library/Application Support/mfr_tool/mfr_tool.db`) stores **Cached Personnel** and **Unit Profiles**:
+A local SQLite database (`~/.local/share/mfrstudio/mfr_studio.db` on Linux, `~/Library/Application Support/mil.mfrstudio.MFRStudio/mfr_studio.db` on macOS; `localStorage` in the web build) stores **Cached Personnel** and **Unit Profiles**:
 
 ### `PersonRecord` Schema
 - `id`: UUID

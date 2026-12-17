@@ -32,7 +32,10 @@ When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete 
 │   ├── MCP.md          # MCP server tools/resources/prompts reference
 │   ├── planning/       # Tasker history: TODO.txt (01..25), TASKS.md, AGENT_PROMPTS.md, UI_AUDIT.md
 │   └── reference/      # afh33-337.pdf — official Tongue and Quill (27 May 2015)
-├── scripts/            # bundle_macos.sh (.app bundling)
+├── site/               # GitHub Pages landing page (the browser build is deployed under /app/)
+├── packaging/          # Release-archive extras (Linux desktop-entry installer)
+├── .github/workflows/  # ci.yml, release.yml (tag vX.Y.Z -> signed desktop builds), pages.yml
+├── scripts/            # bundle_macos.sh (.app bundling), build_web.sh (browser build)
 └── crates/
     │   # Portable (wasm32-compatible)
     ├── mfr-core/       # Pure domain types, AFH 33-337 formatting, ranks, templates, .mfr envelope
@@ -43,7 +46,8 @@ When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete 
     ├── mfr-store/      # Local SQLite persistence (documents, FTS5, personnel cache, templates)
     ├── mfr-sign/       # Smart card / CAC / PIV certificate discovery & PDF CMS/PKCS#7 signing
     ├── mfr-mcp/        # Pure-Rust MCP stdio server (tools, resources, prompts for AI agents)
-    └── mfr-app/        # Minimalist GPUI desktop UI
+    ├── mfr-app/        # Minimalist GPUI UI (desktop + browser); updater.rs = self-update
+    └── mfr-web/        # wasm entry point for the browser build
 ```
 
 ---
@@ -81,3 +85,13 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 - Visual verification without Screen Recording permission: `MFR_SCREENSHOT=/tmp/out.png cargo run -p mfr-app --features screenshot` renders the live window to a PNG via GPUI's offscreen renderer (see `crates/mfr-app/src/screenshot.rs` for overlay states and simulated clicks/keys/scroll). It uses an in-memory store.
 - Launch the app locally with: `cargo run -p mfr-app`
 - Security for `mfr-sign` & `mfr-mcp`: Smart card PINs must be held in `zeroize::Zeroizing<String>`, wiped immediately after signing, and **never** logged, persisted to disk, or accepted over MCP JSON-RPC.
+
+---
+
+## Releases & Self-Update
+
+- Release: bump `version` in the root `Cargo.toml`, commit, `git tag vX.Y.Z`, push the tag. `release.yml` builds macOS (universal), Windows and Linux archives with `MFR_UPDATE_CHANNEL=github`, signs each with minisign (trusted comment `"<asset> <tag>"`), uploads them with `latest.json`, then runs `pages.yml`.
+- **Never rename release assets** (`MFR-Studio-macos-universal.zip`, `MFR-Studio-windows-x64.zip`, `MFR-Studio-linux-x64.tar.gz`): the landing page and `updater::asset_name` depend on them, and shipped apps look for them forever.
+- `crates/mfr-app/src/updater.rs` downloads with the system `curl` and unpacks with `ditto`/`tar`; don't add an HTTP/TLS crate for it. Only builds compiled with `MFR_UPDATE_CHANNEL=github` update themselves; `mfr-app --update` updates from the command line.
+- The minisign public key is compiled into `updater.rs`; the secret key is the `MINISIGN_SECRET_KEY` repo secret. Rotating it strands installed apps on their current version (they can't verify new releases), so ship the new key in a release signed with the old one first.
+

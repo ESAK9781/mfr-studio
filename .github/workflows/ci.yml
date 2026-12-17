@@ -31,7 +31,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   wasm:
-    name: Portable crates (wasm32)
+    name: Browser build (wasm32)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -47,3 +47,11 @@ jobs:
 
       - name: Check portable crates for wasm32-unknown-unknown
         run: cargo check --target wasm32-unknown-unknown -p mfr-core -p mfr-layout -p mfr-lint -p mfr-export
+
+      - name: Install wasm-bindgen-cli (version pinned by Cargo.lock)
+        run: |
+          v="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          cargo install wasm-bindgen-cli --version "$v" --locked
+
+      - name: Build the browser version
+        run: ./scripts/build_web.sh

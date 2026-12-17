@@ -14,6 +14,7 @@ pub enum PaletteAction {
     SaveMfrFileAs,
     OpenPeopleModal,
     RunSetupWizard,
+    CheckForUpdates,
     UndoDocument,
     RedoDocument,
     OpenRecentLibrary,
@@ -149,6 +150,14 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
             shortcut: None,
             keywords: "setup wizard onboarding profile default author cadet usafa squadron letterhead first run".into(),
             action: PaletteAction::RunSetupWizard,
+        },
+        PaletteCommand {
+            id: "check-for-updates".into(),
+            title: "Check for Updates".into(),
+            category: "App",
+            shortcut: None,
+            keywords: "update upgrade new version release download install".into(),
+            action: PaletteAction::CheckForUpdates,
         },
         PaletteCommand {
             id: "undo-document".into(),
@@ -419,8 +428,10 @@ pub fn command_catalog() -> Vec<PaletteCommand> {
         });
     }
 
-    // The browser build has no MCP server.
-    cmds.retain(|c| !(crate::platform::IS_WEB && c.category == "MCP"));
+    // The browser build has no MCP server and is updated by reloading the page.
+    cmds.retain(|c| {
+        !(crate::platform::IS_WEB && (c.category == "MCP" || c.action == PaletteAction::CheckForUpdates))
+    });
     cmds
 }
 

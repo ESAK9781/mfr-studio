@@ -639,6 +639,8 @@ impl WorkspaceView {
         }));
 
         let history = DocumentHistory::new(&document);
+        #[cfg(not(target_family = "wasm"))]
+        crate::updater::Updater::set_auto(app_settings.auto_update, cx);
 
         Self {
             screen,
@@ -1282,8 +1284,16 @@ impl WorkspaceView {
                 if let Some(store) = &self.store {
                     let _ = store.save_app_settings(&self.app_settings);
                 }
+                #[cfg(not(target_family = "wasm"))]
+                crate::updater::Updater::set_auto(self.app_settings.auto_update, cx);
                 self.sync_people_modal(cx);
                 cx.notify();
+            }
+            SettingsModalEvent::CheckForUpdates => {
+                // The result appears in the banner above the workspace.
+                self.close_settings_modal(window, cx);
+                #[cfg(not(target_family = "wasm"))]
+                crate::updater::Updater::check_now(true, cx);
             }
             SettingsModalEvent::ApplyDefaultsToCurrentDocument(settings) => {
                 settings.apply_to_document(&mut self.document);
@@ -1925,6 +1935,11 @@ impl WorkspaceView {
             }
             PaletteAction::RunSetupWizard => {
                 self.open_setup_wizard(window, cx);
+                return;
+            }
+            PaletteAction::CheckForUpdates => {
+                #[cfg(not(target_family = "wasm"))]
+                crate::updater::Updater::check_now(true, cx);
                 return;
             }
             PaletteAction::UndoDocument => {
@@ -3600,6 +3615,91 @@ impl WorkspaceView {
     }
 
     /// Minimal 24px status strip: document facts on the left, calm save status + Zoom (`− Fit +`) on the right.
+    /// Strip above the workspace: "update installed, restart" (always) and the progress /
+    /// result of a check the user started (Settings or the command palette).
+    #[cfg(not(target_family = "wasm"))]
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use crate::updater::{UpdateState, Updater};
+        let t = self.theme;
+        let state = Updater::banner(cx)?;
+        let (message, error, ready) = match &state {
+            UpdateState::Idle => return None,
+            UpdateState::Checking => ("Checking for updates…".to_string(), false, false),
+            UpdateState::UpToDate => (
+                format!("MFR Studio {} is up to date.", crate::updater::CURRENT_VERSION),
+                false,
+                false,
+            ),
+            UpdateState::Downloading(v) => (format!("Downloading MFR Studio {v}…"), false, false),
+            UpdateState::Ready(v) => (
+                format!("MFR Studio {v} is installed. Restart to begin using it."),
+                false,
+                true,
+            ),
+            UpdateState::Failed(err) => (format!("Couldn't update: {err}"), true, false),
+        };
+        let busy = matches!(state, UpdateState::Checking | UpdateState::Downloading(_));
+        Some(
+            div()
+                .id("update-banner")
+                .flex_none()
+                .w_full()
+                .px_4()
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .bg(if error { t.error.opacity(0.14) } else { t.accent.opacity(0.14) })
+                .border_b_1()
+                .border_color(if error { t.error.opacity(0.4) } else { t.accent.opacity(0.4) })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(t.text_primary)
+                        .child(message),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(ready, |el| {
+                            el.child(
+                                crate::modals::settings::primary_button(
+                                    "update-restart",
+                                    "Restart Now",
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flush_save_now();
+                                    Updater::restart(cx);
+                                })),
+                            )
+                        })
+                        .when(!busy, |el| {
+                            el.child(
+                                crate::modals::settings::secondary_button(
+                                    "update-dismiss",
+                                    if ready { "Later" } else { "Dismiss" },
+                                    t,
+                                )
+                                .on_click(cx.listener(|_, _, _, cx| Updater::dismiss(cx))),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn render_update_banner(&self, _cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        None
+    }
+
     fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let pages = self.layout.page_count;
@@ -4115,6 +4215,7 @@ impl Render for WorkspaceView {
                 this.handle_modal_key_down(event, window, cx);
             }))
             .text_color(t.text_primary)
+            .children(self.render_update_banner(cx))
             .child(match self.screen {
                 WorkspaceScreen::Landing => {
                     render_landing(self, window, cx).into_any_element()

@@ -39,7 +39,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 directories = "6"
 gpui = "0.3"
 # `font-kit` is REQUIRED: without it gpui_platform falls back to NoopTextSystem and renders no text.
-gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+# `x11` + `wayland` give the Linux build its windowing backends (no-ops elsewhere).
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit", "x11", "wayland"] }
 
 # Browser build (scripts/build_web.sh): smallest download over raw speed.
 [profile.web]

@@ -12,6 +12,8 @@ mod preview;
 mod seal;
 mod text_input;
 mod theme;
+#[cfg(not(target_family = "wasm"))]
+mod updater;
 mod workspace;
 
 #[cfg(feature = "parity")]
@@ -129,9 +131,46 @@ fn set_menus(cx: &mut App) {
 #[cfg(not(target_family = "wasm"))]
 type ActiveWorkspaceSlot = Rc<RefCell<Option<(WeakEntity<WorkspaceView>, AsyncApp)>>>;
 
+/// `mfr-app --update`: checks for and installs an update without opening a window.
+#[cfg(not(target_family = "wasm"))]
+fn run_cli_update() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    if !updater::supported() {
+        eprintln!("This is a development build; only release builds from GitHub update themselves.");
+        return ExitCode::FAILURE;
+    }
+    match updater::check() {
+        Ok(None) => {
+            println!("MFR Studio {} is up to date.", updater::CURRENT_VERSION);
+            ExitCode::SUCCESS
+        }
+        Ok(Some(release)) => {
+            println!("Installing MFR Studio {}...", release.version);
+            match updater::install(&release) {
+                Ok(()) => {
+                    println!("Updated to {}. Restart MFR Studio to use it.", release.version);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Update failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Update check failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Starts the native desktop app.
 #[cfg(not(target_family = "wasm"))]
-pub fn run() {
+pub fn run() -> std::process::ExitCode {
+    updater::init_at_launch();
+    if std::env::args().skip(1).any(|a| a == "--update") {
+        return run_cli_update();
+    }
     let mut initial_cli_paths = mfr_file::extract_cli_mfr_paths(std::env::args());
     if initial_cli_paths.is_empty()
         && let Some(path) = landing::parse_cli_mfr_arg(std::env::args())
@@ -182,6 +221,9 @@ pub fn run() {
         if std::env::var("MFR_PARITY_FONTS").as_deref() == Ok("embedded") {
             platform::fonts::use_embedded(cx);
         }
+        // Linux rarely has Times New Roman installed: use the metric-compatible embedded set.
+        #[cfg(target_os = "linux")]
+        platform::fonts::use_embedded(cx);
         bind_keys(cx);
         text_input::bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -198,6 +240,8 @@ pub fn run() {
         if !headless_screenshot {
             cx.activate(true);
         }
+        // The workspace applies the saved Settings -> Updates preference when it loads.
+        updater::Updater::init(!headless_screenshot, cx);
 
         let bounds = if headless_screenshot {
             // Place off-screen and unfocused so agent screenshots never pop up over the user's work.
@@ -247,6 +291,7 @@ pub fn run() {
         #[cfg(not(feature = "screenshot"))]
         window.detach();
     });
+    std::process::ExitCode::SUCCESS
 }
 
 /// Starts MFR Studio in the browser: one full-page canvas, data in `localStorage`.

@@ -1,0 +1,163 @@
+# Builds the desktop apps for macOS, Windows and Linux, signs them for the in-app updater,
+# publishes a GitHub release and redeploys the website (landing page + browser version).
+#
+# Release: bump `version` in Cargo.toml, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+#
+# Asset names never change between versions: the landing page links to
+# releases/latest/download/<asset> and the updater (crates/mfr-app/src/updater.rs) looks for them.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Turns on the in-app updater (see updater::supported).
+  MFR_UPDATE_CHANNEL: github
+
+jobs:
+  version:
+    name: Check tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$want" != "$have" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $have"
+            exit 1
+          fi
+
+  macos:
+    name: macOS (universal)
+    needs: version
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build both architectures
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p mfr-app -p mfr-mcp
+          done
+      - name: Make universal binaries
+        run: |
+          mkdir -p target/release
+          for bin in mfr-app mfr-mcp; do
+            lipo -create -output "target/release/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+          done
+      - name: Bundle, ad-hoc sign and zip
+        run: |
+          ./scripts/bundle_macos.sh --skip-build
+          codesign --force --deep --sign - "target/release/MFR Studio.app"
+          mkdir -p dist
+          ditto -c -k --keepParent "target/release/MFR Studio.app" dist/MFR-Studio-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  windows:
+    name: Windows (x64)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p mfr-app -p mfr-mcp
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "pkg/MFR Studio", dist | Out-Null
+          Copy-Item target/release/mfr-app.exe "pkg/MFR Studio/MFR Studio.exe"
+          Copy-Item target/release/mfr-mcp.exe "pkg/MFR Studio/mfr-mcp.exe"
+          Compress-Archive -Path "pkg/MFR Studio" -DestinationPath dist/MFR-Studio-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    name: Linux (x64)
+    needs: version
+    # Oldest supported runner, for the widest glibc compatibility.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev \
+            libfreetype-dev libvulkan-dev libasound2-dev libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p mfr-app -p mfr-mcp
+      - name: Package
+        run: |
+          mkdir -p pkg/mfr-studio dist
+          cp target/release/mfr-app pkg/mfr-studio/mfr-studio
+          cp target/release/mfr-mcp pkg/mfr-studio/mfr-mcp
+          cp assets/icon.png pkg/mfr-studio/icon.png
+          cp packaging/linux/install-desktop-entry.sh pkg/mfr-studio/
+          tar -C pkg -czf dist/MFR-Studio-linux-x64.tar.gz mfr-studio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  publish:
+    name: Sign and publish release
+    needs: [macos, windows, linux]
+    # minisign 2 (post-quantum keys) comes from Homebrew.
+    runs-on: macos-14
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign assets for the updater
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          brew install minisign
+          umask 077
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          cd dist
+          printf '{"version":"%s","tag":"%s"}\n' "${GITHUB_REF_NAME#v}" "$GITHUB_REF_NAME" > latest.json
+          for f in MFR-Studio-*; do
+            # The updater requires this exact trusted comment (asset name + tag).
+            minisign -S -s "$key" -m "$f" -x "$f.minisig" -t "$f $GITHUB_REF_NAME" < /dev/null
+          done
+          rm -f "$key"
+          shasum -a 256 MFR-Studio-*.zip MFR-Studio-*.tar.gz > SHA256SUMS.txt
+          ls -l
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "MFR Studio ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+      - name: Redeploy the website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main

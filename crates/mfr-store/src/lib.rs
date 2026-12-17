@@ -87,6 +87,8 @@ pub struct AppSettings {
     pub dark_mode: bool,
     /// First-run setup wizard progress (absent in older databases -> `NotStarted`).
     pub setup_status: SetupStatus,
+    /// Desktop release builds check GitHub for updates and install them (Settings -> Updates).
+    pub auto_update: bool,
 }
 
 impl Default for AppSettings {
@@ -105,6 +107,7 @@ impl Default for AppSettings {
             show_page_numbers_on_two_page: false,
             dark_mode: true,
             setup_status: SetupStatus::NotStarted,
+            auto_update: true,
         }
     }
 }
@@ -268,4 +271,17 @@ mod sqlite_contract {
 #[cfg(test)]
 mod kv_contract {
     store_contract_tests!(crate::kv::KvStore, crate::kv::KvStore::open_in_memory().unwrap());
+}
+
+#[cfg(test)]
+mod settings_compat {
+    use super::*;
+
+    #[test]
+    fn settings_saved_before_auto_update_default_to_on() {
+        let mut json = serde_json::to_value(AppSettings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("auto_update");
+        let loaded: AppSettings = serde_json::from_value(json).unwrap();
+        assert!(loaded.auto_update);
+    }
 }
