@@ -262,9 +262,10 @@ mod tests {
             std::hint::black_box(lint_document(&doc, &metrics));
         }
         let avg = start.elapsed() / iterations;
-        // Release target is < 1 ms; debug builds are far slower, so only gate loosely there.
+        // Release target is < 1 ms. Debug builds are far slower and shared CI runners run tests
+        // in parallel, so the debug gate only catches algorithmic blowups.
         let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_millis(25)
+            std::time::Duration::from_millis(100)
         } else {
             std::time::Duration::from_millis(1)
         };

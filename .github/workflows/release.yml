@@ -36,7 +36,7 @@ jobs:
   macos:
     name: macOS (universal)
     needs: version
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -124,7 +124,7 @@ jobs:
     name: Sign and publish release
     needs: [macos, windows, linux]
     # minisign 2 (post-quantum keys) comes from Homebrew.
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
       actions: write
