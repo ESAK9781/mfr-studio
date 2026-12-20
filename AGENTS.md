@@ -32,7 +32,7 @@ When the user assigns you a tasker number (e.g., *"Do tasker 01"* or *"Complete 
 │   ├── MCP.md          # MCP server tools/resources/prompts reference
 │   ├── planning/       # Tasker history: TODO.txt (01..25), TASKS.md, AGENT_PROMPTS.md, UI_AUDIT.md
 │   └── reference/      # afh33-337.pdf — official Tongue and Quill (27 May 2015)
-├── site/               # GitHub Pages landing page (the browser build is deployed under /app/)
+├── site/               # GitHub Pages about/landing page (deployed at /about/; browser app at /)
 ├── packaging/          # Release-archive extras (Linux desktop-entry installer)
 ├── .github/workflows/  # ci.yml, release.yml (tag vX.Y.Z -> signed desktop builds), pages.yml
 ├── scripts/            # bundle_macos.sh (.app bundling), build_web.sh (browser build)
@@ -106,7 +106,7 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 4. **Automated pipeline**: pushing the tag triggers `.github/workflows/release.yml`, which:
    - Builds macOS (universal), Windows (x64), and Linux (x64) release archives with `MFR_UPDATE_CHANNEL=github`.
    - Signs each archive with minisign (trusted comment `"<asset> <tag>"`), generates `SHA256SUMS.txt` and `latest.json` (`{"version":"X.Y.Z","tag":"vX.Y.Z"}`), and publishes the GitHub Release.
-   - Triggers `.github/workflows/pages.yml` to rebuild the WASM web app and redeploy GitHub Pages (`https://esak9781.github.io/mfr-studio/` and `/app/`).
+   - Triggers `.github/workflows/pages.yml` to rebuild the WASM web app and redeploy GitHub Pages (`https://esak9781.github.io/mfr-studio/` for the app and `/about/` for the about page).
 5. **Post-release check**: confirm `https://github.com/ESAK9781/mfr-studio/releases/latest/download/latest.json` reflects `X.Y.Z` and all three archives + `.minisig` files are attached. Installed desktop apps will pick up the update automatically on their next check (or via `Settings → Updates` / `mfr-app --update`).
 
 ### Release & Updater Invariants

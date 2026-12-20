@@ -38,7 +38,7 @@ async function waitForFile(dir, suffix, timeoutMs = 10_000) {
 }
 
 async function main() {
-  // MFR_WEB_URL=https://esak9781.github.io/mfr-studio/app/ checks a deployed build instead.
+  // MFR_WEB_URL=https://esak9781.github.io/mfr-studio/ checks a deployed build instead.
   const remote = process.env.MFR_WEB_URL;
   if (!remote && !existsSync(join(DIST, 'index.html'))) throw new Error('run scripts/build_web.sh first');
   const server = remote ? null : await serve(DIST);

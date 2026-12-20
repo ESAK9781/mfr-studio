@@ -284,7 +284,7 @@ pub enum ExternalSyncOutcome {
 /// Selects the initial document on startup:
 /// 1. Crash-recovery autosave snapshot (if any),
 /// 2. Most recently saved document in the library, or
-/// 3. A fresh default-author-prefilled MFR (saved into the store if available).
+/// 3. An unsaved in-memory placeholder MFR (never persisted to the store).
 pub fn startup_document(
     store: Option<&LocalStore>,
     default_author: Option<&PersonRecord>,
@@ -299,12 +299,16 @@ pub fn startup_document(
             return latest;
         }
     }
-    let mut doc = instantiate_builtin_with_author("mfr-meeting", default_author);
-    if let Some(s) = store {
-        if let Ok(settings) = s.get_app_settings() {
-            settings.apply_to_document(&mut doc);
-        }
-        let _ = s.save_document(&doc);
+    let template = if cfg!(feature = "parity") {
+        "mfr-meeting"
+    } else {
+        "mfr-blank"
+    };
+    let mut doc = instantiate_builtin_with_author(template, default_author);
+    if let Some(s) = store
+        && let Ok(settings) = s.get_app_settings()
+    {
+        settings.apply_to_document(&mut doc);
     }
     doc
 }
@@ -452,9 +456,6 @@ pub struct WorkspaceView {
     _settings_modal_sub: Option<Subscription>,
     pub setup_wizard: Option<Entity<SetupWizard>>,
     _setup_wizard_sub: Option<Subscription>,
-    /// The untouched starter document created on a fresh install (id, `updated_at`), replaced
-    /// by a personalized one when setup finishes.
-    pristine_starter: Option<(Uuid, chrono::DateTime<Utc>)>,
     people_status: Option<String>,
     /// Persistence / auto-save / live MCP sync state.
     doc_dirty: bool,
@@ -559,13 +560,7 @@ impl WorkspaceView {
             screen = WorkspaceScreen::Document;
         }
 
-        let fresh_install = document.is_none()
-            && store.as_ref().is_some_and(|s| {
-                s.load_latest_autosave().ok().flatten().is_none()
-                    && s.list_documents().map(|d| d.is_empty()).unwrap_or(false)
-            });
         let document = document.unwrap_or_else(|| startup_document(store.as_ref(), default_author));
-        let pristine_starter = fresh_install.then_some((document.id, document.updated_at));
 
         // Installs from before the wizard existed that already chose a default author are
         // treated as set up rather than being re-prompted.
@@ -590,7 +585,7 @@ impl WorkspaceView {
         let recent_documents = store
             .as_ref()
             .and_then(|s| s.list_documents().ok())
-            .unwrap_or_else(|| vec![document.clone()]);
+            .unwrap_or_default();
         let last_data_version = store
             .as_ref()
             .and_then(|s| s.data_version().ok())
@@ -685,7 +680,6 @@ impl WorkspaceView {
             _settings_modal_sub: None,
             setup_wizard: None,
             _setup_wizard_sub: None,
-            pristine_starter,
             people_status: None,
             doc_dirty: false,
             local_edit_seq: 0,
@@ -1188,28 +1182,6 @@ impl WorkspaceView {
         }
         self.app_settings = settings;
         self.theme = if self.app_settings.dark_mode { Theme::dark() } else { Theme::light() };
-
-        let pristine = self
-            .pristine_starter
-            .take()
-            .is_some_and(|(id, at)| id == self.document.id && at == self.document.updated_at);
-        if pristine {
-            let old_id = self.document.id;
-            let mut doc = instantiate_builtin_with_author("mfr-meeting", Some(&person));
-            self.app_settings.apply_to_document(&mut doc);
-            if let Some(store) = &self.store {
-                let _ = store.delete_document(old_id);
-                let _ = store.save_document(&doc);
-            }
-            self.recent_documents.retain(|d| d.id != old_id);
-            self.recent_documents.insert(0, doc.clone());
-            let subject = doc.subject.clone();
-            self.document = doc;
-            self.history.reset(&self.document);
-            self.doc_dirty = false;
-            self.recompute_clean();
-            self.title_input.update(cx, |i, cx| i.set_text(subject, cx));
-        }
         self.sync_people_modal(cx);
     }
 
@@ -1701,7 +1673,8 @@ impl WorkspaceView {
     }
 
     /// Deletes a document from the library. If it was the active document, switches to the
-    /// next most recent document or creates a fresh default-author MFR (when on Document screen).
+    /// next most recent document or returns to [`WorkspaceScreen::Landing`] without creating
+    /// a replacement document in the store.
     pub fn delete_recent_document(&mut self, id: Uuid) {
         if let Some(store) = &self.store {
             let _ = store.delete_document(id);
@@ -1713,15 +1686,14 @@ impl WorkspaceView {
             self.autosave_task = None;
             if let Some(next) = self.recent_documents.first().cloned() {
                 self.document = next;
-            } else if self.screen == WorkspaceScreen::Document {
+            } else {
                 let author = self.default_author().cloned();
                 let mut fresh = instantiate_builtin_with_author("mfr-blank", author.as_ref());
                 self.apply_default_settings(&mut fresh);
-                if let Some(store) = &self.store {
-                    let _ = store.save_document(&fresh);
-                }
                 self.document = fresh;
-                self.refresh_recent_documents();
+                if self.screen == WorkspaceScreen::Document {
+                    self.screen = WorkspaceScreen::Landing;
+                }
             }
             self.highlighted_target = None;
             self.history.reset(&self.document);
@@ -4468,7 +4440,7 @@ mod tests {
         let store = LocalStore::open_in_memory().unwrap();
         let author = sample_author();
 
-        // Empty store -> fresh doc with default author pre-filled and persisted.
+        // Empty store -> in-memory doc with default author pre-filled, NOT persisted to the store.
         let initial = startup_document(Some(&store), Some(&author));
         assert!(
             initial
@@ -4476,7 +4448,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.name_line.contains("JORDAN A. VANCE"))
         );
-        assert_eq!(store.list_documents().unwrap().len(), 1);
+        assert!(store.list_documents().unwrap().is_empty());
 
         // Saving a newer document makes startup open the most recent saved MFR.
         let mut newer = MfrDocument::new_mfr("Quarterly Training Plan");
@@ -4491,6 +4463,11 @@ mod tests {
         store.save_autosave(&recovered).unwrap();
         let from_autosave = startup_document(Some(&store), Some(&author));
         assert_eq!(from_autosave.subject, "Quarterly Training Plan (Recovered)");
+
+        // Deleting the last document keeps the library empty on subsequent startups.
+        store.delete_document(newer.id).unwrap();
+        let _ = startup_document(Some(&store), Some(&author));
+        assert!(store.list_documents().unwrap().is_empty());
     }
 
     #[test]
