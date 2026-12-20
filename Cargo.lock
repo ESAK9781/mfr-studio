@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui",
@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-export"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mfr-core",
  "mfr-layout",
@@ -3440,7 +3440,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "mfr-core",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-lint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mfr-core",
  "mfr-layout",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "mfr-core",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-sign"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "core-foundation",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "mfr-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mfr-app",
  "wasm-bindgen",

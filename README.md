@@ -33,12 +33,12 @@ Write Memorandums for Record (MFRs) and Official Memorandums in strict complianc
 
 Use MFR Studio directly in your browser with nothing to install, or download the native desktop app for CAC/PIV signing and local MCP integration. See the [**About & Downloads**](https://esak9781.github.io/mfr-studio/about) page for platform setup tips (macOS Gatekeeper, Windows SmartScreen, etc.).
 
-| Platform | Link | Notes |
+| Platform | Download | Notes |
 | --- | --- | --- |
 | **Browser** | [**esak9781.github.io/mfr-studio**](https://esak9781.github.io/mfr-studio/) | Zero install; runs locally in Chrome, Edge, Safari, or Firefox (`localStorage`) |
-| **macOS** | [MFR-Studio-macos-universal.zip](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.zip) | macOS 13+ Universal (Apple silicon + Intel) |
-| **Windows** | [MFR-Studio-windows-x64.zip](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64.zip) | Windows 10/11 (x64) |
-| **Linux** | [MFR-Studio-linux-x64.tar.gz](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz) | x64 (X11 / Wayland) |
+| **macOS** | [MFR-Studio-macos-universal.pkg](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.pkg) | macOS 13+ Universal installer wizard (Apple silicon + Intel) |
+| **Windows** | [MFR-Studio-windows-x64-setup.exe](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64-setup.exe) | Windows 10/11 (x64) guided setup wizard (per-user, no admin required) |
+| **Linux** | [MFR-Studio-linux-x64.deb](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.deb) | Debian/Ubuntu x64 package (portable [`.tar.gz`](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz) also available) |
 
 Desktop builds include automatic updates: MFR Studio checks GitHub Releases periodically, verifies downloads against the compiled-in minisign public key, and prompts to restart (`Settings → Updates` or `mfr-app --update`).
 

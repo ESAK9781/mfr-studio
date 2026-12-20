@@ -111,7 +111,7 @@ This project prioritizes **sub-50ms startup, minimal RAM, fast compile times, an
 
 ### Release & Updater Invariants
 
-- **Never rename release assets** (`MFR-Studio-macos-universal.zip`, `MFR-Studio-windows-x64.zip`, `MFR-Studio-linux-x64.tar.gz`): the landing page and `updater::asset_name` depend on them, and shipped apps look for them forever.
+- **Never rename release assets** (`MFR-Studio-macos-universal.zip`, `MFR-Studio-windows-x64.zip`, `MFR-Studio-linux-x64.tar.gz` for the self-updater; `MFR-Studio-macos-universal.pkg`, `MFR-Studio-windows-x64-setup.exe`, `MFR-Studio-linux-x64.deb` for user installers): the landing page and `updater::asset_name` depend on them, and shipped apps look for the archives forever.
 - `crates/mfr-app/src/updater.rs` downloads with the system `curl` and unpacks with `ditto`/`tar`; don't add an HTTP/TLS crate for it. Only builds compiled with `MFR_UPDATE_CHANNEL=github` update themselves; `mfr-app --update` updates from the command line.
 - The minisign public key is compiled into `updater.rs`; the secret key is the `MINISIGN_SECRET_KEY` repo secret. Rotating it strands installed apps on their current version (they can't verify new releases), so ship the new key in a release signed with the old one first.
 

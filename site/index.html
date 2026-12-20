@@ -136,18 +136,18 @@
         <div class="downloads">
           <div class="dl" data-os="mac">
             <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-1.9-.9-3.2-.8-1.6 0-3.1 1-4 2.4-1.7 3-.4 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.4 1.2 0 1.7-.8 3.1-.8 1.5 0 1.9.8 3.2.8 1.3 0 2.1-1.2 2.9-2.4.9-1.4 1.3-2.7 1.3-2.8 0 0-2.4-.9-2.4-3.9zM14 5.5c.7-.8 1.1-1.9 1-3-1 0-2.1.7-2.8 1.5-.6.7-1.2 1.8-1 2.9 1.1.1 2.1-.6 2.8-1.4z"/></svg>macOS</h3>
-            <p>macOS 13 Ventura or later. One download for Apple silicon and Intel Macs.</p>
-            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.zip">Download for macOS</a>
+            <p>macOS 13 Ventura or later (Apple silicon &amp; Intel). Run the installer wizard — places MFR Studio in Applications.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.pkg">Download Installer (.pkg)</a>
           </div>
           <div class="dl" data-os="windows">
             <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.4 4.5v7H3zM11.4 4.3 21 3v8.5h-9.6zM3 12.5h7.4v7L3 18.5zM11.4 12.5H21V21l-9.6-1.3z"/></svg>Windows</h3>
-            <p>Windows 10 or 11, 64-bit. Unzip and run <code>MFR Studio.exe</code>.</p>
-            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64.zip">Download for Windows</a>
+            <p>Windows 10 or 11, 64-bit. Guided setup wizard — no admin rights needed, with automatic updates.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64-setup.exe">Download Installer (.exe)</a>
           </div>
           <div class="dl" data-os="linux">
             <h3><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c-2.2 0-3.6 1.9-3.6 4.5 0 1.3.3 2.2-.4 3.4-.9 1.5-2.8 3.6-2.8 6.4 0 .7.1 1.3.4 1.8-.8.5-1.6 1.2-1.6 2 0 1.1 1.6 1.4 3 1.6 1 .2 1.8.8 2.6.8.9 0 1.3-.6 2.4-.6s1.5.6 2.4.6c.8 0 1.6-.6 2.6-.8 1.4-.2 3-.5 3-1.6 0-.8-.8-1.5-1.6-2 .3-.5.4-1.1.4-1.8 0-2.8-1.9-4.9-2.8-6.4-.7-1.2-.4-2.1-.4-3.4C15.6 3.9 14.2 2 12 2z"/></svg>Linux</h3>
-            <p>64-bit x86, X11 or Wayland. Unpack and run <code>./mfr-studio</code>.</p>
-            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz">Download for Linux</a>
+            <p>64-bit x86 (Ubuntu/Debian/Mint). Double-click to install, or grab the <a href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz">portable .tar.gz</a>.</p>
+            <a class="btn primary" href="https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.deb">Download Installer (.deb)</a>
           </div>
           <div class="dl web" data-os="web">
             <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Browser</h3>
@@ -157,17 +157,17 @@
         </div>
 
         <details class="help" id="mac-help">
-          <summary>macOS says the app “can’t be opened” or is from an unidentified developer</summary>
-          <p>MFR Studio isn't notarized by Apple yet, so macOS asks before opening it the first time:</p>
+          <summary>macOS says the installer “can’t be opened” or is from an unidentified developer</summary>
+          <p>MFR Studio isn't notarized by Apple yet, so macOS asks before opening the installer the first time:</p>
           <ol>
-            <li>Unzip the download and drag <strong>MFR Studio</strong> into your <strong>Applications</strong> folder. Automatic updates need it there.</li>
-            <li>Open it. When macOS blocks it, go to <strong>System Settings → Privacy &amp; Security</strong>, scroll down and click <strong>Open Anyway</strong>.</li>
+            <li>Right-click (or Control-click) <strong>MFR-Studio-macos-universal.pkg</strong> in Finder and choose <strong>Open</strong>, then click <strong>Open</strong> in the prompt.</li>
+            <li>If macOS still blocks it, go to <strong>System Settings → Privacy &amp; Security</strong>, scroll down and click <strong>Open Anyway</strong>.</li>
           </ol>
-          <p>Or run this in Terminal once: <code>xattr -dr com.apple.quarantine "/Applications/MFR Studio.app"</code></p>
+          <p>Or run this in Terminal after installing: <code>xattr -dr com.apple.quarantine "/Applications/MFR Studio.app"</code></p>
         </details>
         <details class="help">
           <summary>Windows SmartScreen says it “protected your PC”</summary>
-          <p>The app isn't code-signed yet. Click <strong>More info</strong>, then <strong>Run anyway</strong>. Keep the unzipped folder somewhere you can write to, such as your Documents folder, so the app can update itself.</p>
+          <p>The installer isn't code-signed yet. Click <strong>More info</strong>, then <strong>Run anyway</strong> to launch the setup wizard. It installs per-user so automatic updates work without admin prompts.</p>
         </details>
         <details class="help">
           <summary>Updates and older versions</summary>
