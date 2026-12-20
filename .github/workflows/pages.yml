@@ -61,11 +61,11 @@ jobs:
         run: ./scripts/build_web.sh
       - name: Assemble the site
         run: |
-          mkdir -p _site
-          cp -R site/. _site/
-          cp -R "${{ steps.src.outputs.dir }}/crates/mfr-web/dist" _site/app
+          mkdir -p _site _site/about
+          cp -R "${{ steps.src.outputs.dir }}/crates/mfr-web/dist/." _site/
+          cp -R site/. _site/about/
           touch _site/.nojekyll
-          du -sh _site _site/app
+          du -sh _site _site/about
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
