@@ -57,13 +57,13 @@ jobs:
             lipo -create -output "target/release/$bin" \
               "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
           done
-      - name: Bundle, ad-hoc sign, zip and build installer (.pkg)
+      - name: Bundle, ad-hoc sign, zip and build disk image (.dmg)
         run: |
           ./scripts/bundle_macos.sh --skip-build
           codesign --force --deep --sign - "target/release/MFR Studio.app"
           mkdir -p dist
           ditto -c -k --keepParent "target/release/MFR Studio.app" dist/MFR-Studio-macos-universal.zip
-          ./packaging/macos/build_pkg.sh "${GITHUB_REF_NAME#v}" "target/release/MFR Studio.app" dist/MFR-Studio-macos-universal.pkg
+          ./packaging/macos/build_dmg.sh "target/release/MFR Studio.app" dist/MFR-Studio-macos-universal.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -157,7 +157,7 @@ jobs:
             minisign -S -s "$key" -m "$f" -x "$f.minisig" -t "$f $GITHUB_REF_NAME" < /dev/null
           done
           rm -f "$key"
-          shasum -a 256 MFR-Studio-*.pkg MFR-Studio-*.exe MFR-Studio-*.deb MFR-Studio-*.zip MFR-Studio-*.tar.gz > SHA256SUMS.txt
+          shasum -a 256 MFR-Studio-*.dmg MFR-Studio-*.exe MFR-Studio-*.deb MFR-Studio-*.zip MFR-Studio-*.tar.gz > SHA256SUMS.txt
           ls -l
       - name: Create release
         env:

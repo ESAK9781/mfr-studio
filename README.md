@@ -36,7 +36,7 @@ Use MFR Studio directly in your browser with nothing to install, or download the
 | Platform | Download | Notes |
 | --- | --- | --- |
 | **Browser** | [**esak9781.github.io/mfr-studio**](https://esak9781.github.io/mfr-studio/) | Zero install; runs locally in Chrome, Edge, Safari, or Firefox (`localStorage`) |
-| **macOS** | [MFR-Studio-macos-universal.pkg](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.pkg) | macOS 13+ Universal installer wizard (Apple silicon + Intel) |
+| **macOS** | [MFR-Studio-macos-universal.dmg](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-macos-universal.dmg) | macOS 13+ Universal disk image (Apple silicon + Intel) |
 | **Windows** | [MFR-Studio-windows-x64-setup.exe](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-windows-x64-setup.exe) | Windows 10/11 (x64) guided setup wizard (per-user, no admin required) |
 | **Linux** | [MFR-Studio-linux-x64.deb](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.deb) | Debian/Ubuntu x64 package (portable [`.tar.gz`](https://github.com/ESAK9781/mfr-studio/releases/latest/download/MFR-Studio-linux-x64.tar.gz) also available) |
 
